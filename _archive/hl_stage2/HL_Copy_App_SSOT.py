@@ -1109,9 +1109,7 @@ def _send_mode(live_config: Dict[str, Any]) -> str:
         return raw
     if raw in {"CLOSE", "CLOSE ONLY", "CLO"}:
         return "CLOSE"
-    if isinstance(live_config, dict) and "auto_send_enabled" in live_config:
-        return "ON" if parse_bool(live_config.get("auto_send_enabled")) else "OFF"
-    return "ON" if parse_bool(_local_env_value("HL_LIVE_AUTO_SEND_ENABLED") or "0") else "OFF"
+    return "OFF"
 
 
 def _master_switch_on(live_config: Dict[str, Any]) -> bool:
