@@ -7973,11 +7973,14 @@ async def set_global_controls(req: Request):
     try:
         body = await req.json()
         config = _load_live_copy_config()
-        raw_config = json.loads(LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8-sig")) if LIVE_COPY_CONFIG_FILE.exists() else {}
-        raw_controls = raw_config.get("global_controls") if isinstance(raw_config, dict) else {}
-        kept = {k: v for k, v in raw_controls.items() if k not in _GLOBAL_CONTROLS_DEFAULTS and k != "marketable_slippage_pct"} if isinstance(raw_controls, dict) else {}
+        kept = dict(config.get("global_controls") or {})
         submitted = {k: v for k, v in body.items() if k in _GLOBAL_CONTROLS_DEFAULTS or k == "marketable_slippage_pct"} if isinstance(body, dict) else {}
-        config["global_controls"] = {**kept, **_normalise_global_controls(submitted)}
+        if isinstance(body, dict) and body.get("confirmed") is True and "send_mode" in body:
+            raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
+            kept["send_mode"] = "CLOSE" if raw_mode in {"CLOSE", "CLOSE ONLY", "CLO"} else raw_mode if raw_mode in {"OFF", "ON"} else "OFF"
+        normalised = _normalise_global_controls(submitted)
+        updates = {"marketable_bps" if k == "marketable_slippage_pct" else k: normalised["marketable_bps" if k == "marketable_slippage_pct" else k] for k in submitted}
+        config["global_controls"] = {**kept, **updates, "send_mode": kept.get("send_mode", "OFF")}
         _save_live_copy_config(config)
         return JSONResponse({"ok": True, "global_controls": _global_controls_for_ui(config["global_controls"])})
     except Exception as exc:
