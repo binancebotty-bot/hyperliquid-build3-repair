@@ -62,6 +62,67 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertEqual(intent.copy_size, 0.0)
         self.assertFalse(intent.reduce_only_intended)
 
+    def test_malformed_start_position_exit_fill_output_unchanged(self):
+        # Pins cdea30d2 EXIT behaviour: the opening-fill guard must not change reduce/close reason or notes.
+        builder = self.setup_builder(10.0)
+        fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "NaN", "dir": "Close Long"})
+        intent = builder.build(fill)
+        self.assertEqual(intent.reason, "UNRESOLVED: reduction fraction unavailable; startPosition malformed")
+        self.assertEqual(intent.notes, "lifecycle=EXIT;UNRESOLVED_START_POSITION")
+
+    def test_huge_exit_start_position_fails_closed_in_build_and_build_all(self):
+        for build_all in (False, True):
+            with self.subTest(build_all=build_all):
+                builder = self.setup_builder(10.0)
+                fill = c.LeaderFill("huge-exit", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
+                                    {"startPosition": 10**400, "dir": "Close Long"})
+                intent = (builder.build_all(fill)[0] if build_all else builder.build(fill))
+                self.assertEqual(intent.decision, "UNRESOLVED")
+                self.assertEqual(intent.copy_size, 0.0)
+                self.assertFalse(intent.reduce_only_intended)
+
+    def test_exit_boolean_start_position_with_partial_fill_fails_closed(self):
+        for build_all in (False, True):
+            with self.subTest(build_all=build_all):
+                builder = self.setup_builder(10.0)
+                fill = c.LeaderFill("bool-exit", W, "BTC", "SELL", 100.0, 0.5, c.utc_now_ms(), "TEST", 0,
+                                    {"startPosition": True, "dir": "Close Long"})
+                intent = (builder.build_all(fill)[0] if build_all else builder.build(fill))
+                self.assertEqual(intent.decision, "UNRESOLVED")
+                self.assertEqual(intent.copy_size, 0.0)
+                self.assertFalse(intent.reduce_only_intended)
+
+    def test_every_malformed_start_position_shape_opens_fail_closed(self):
+        builder = self.setup_builder(0.0)
+        shapes = ["not-a-position", "", "NaN", "inf", True, False, {}, [], 10**400, object()]
+        for shape in shapes:
+            with self.subTest(start_position=repr(shape)):
+                fill = c.LeaderFill("bad-open", W, "BTC", "BUY", 100.0, 1.0, c.utc_now_ms(), "TEST", 0,
+                                    {"startPosition": shape, "dir": "Open Long"})
+                intents = builder.build_all(fill)
+                self.assertEqual(len(intents), 1)
+                self.assertEqual(intents[0].decision, "UNRESOLVED")
+                self.assertEqual(intents[0].copy_size, 0.0)
+                self.assertFalse(intents[0].reduce_only_intended)
+
+    def test_missing_start_position_open_is_still_allowed(self):
+        builder = self.setup_builder(0.0)
+        fill = c.LeaderFill("open-no-start", W, "BTC", "BUY", 100.0, 1.0, c.utc_now_ms(), "TEST", 0,
+                            {"dir": "Open Long"})
+        intent = builder.build_all(fill)[0]
+        self.assertNotEqual(intent.decision, "UNRESOLVED")
+
+    def test_malformed_start_position_blocks_an_open_too(self):
+        builder = self.setup_builder(0.0)
+        fill = c.LeaderFill("bad-open", W, "BTC", "BUY", 100.0, 1.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "not-a-position", "dir": "Open Long"})
+        intent = builder.build_all(fill)[0]
+        self.assertEqual(intent.decision, "UNRESOLVED")
+        self.assertEqual(intent.copy_size, 0.0)
+        self.assertEqual(intent.copy_notional, 0.0)
+        self.assertFalse(intent.reduce_only_intended)
+
     def test_flip_build_all_returns_reduce_then_fixed_notional_open(self):
         builder = self.setup_builder(10.0)
         fill = c.LeaderFill("flip", W, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
@@ -72,6 +133,58 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertTrue(intents[0].reduce_only_intended)
         self.assertEqual(intents[1].copy_notional, 12.0)
         self.assertFalse(intents[1].reduce_only_intended)
+
+    def test_production_fill_handler_processes_and_sends_flip_intents_in_order(self):
+        builder = self.setup_builder(10.0)
+        fill = c.LeaderFill("flip", W, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "4", "dir": "Open Short"})
+        close_open = []
+        sent = []
+        class Builder:
+            def build_all(self, _fill): return builder.build_all(_fill)
+            def build(self, _fill): return builder.build(_fill)
+            def blocked_locally(self, *_args): return ""
+        class Audit:
+            def append_order_intent(self, intent): close_open.append(("persist", intent.reduce_only_intended))
+            def has_fill_row(self, _fill_id): return True
+        class Dedupe:
+            live_start_ms = 0
+            processed = set()
+            def accept_leader(self, _fid): return True
+            def confirm_leader(self, _fid): pass
+        class Sender:
+            def resting_entries_against(self, _fill): return []
+            def cancel_resting_entries_against(self, _fill): return []
+            def send_if_allowed(self, intent, _reason):
+                sent.append(intent.reduce_only_intended)
+                return False, "BLOCKED_TEST"
+        core = c.LiveCopyCore.__new__(c.LiveCopyCore)
+        core.intent_builder = Builder()
+        core.intents_by_id = {}
+        core.dedupe = Dedupe()
+        core.audit = Audit()
+        core.sender = Sender()
+        core._intent_inserts = 0
+        core._past_send_keys = set()
+        core._guard_key = lambda _fill: "guard"
+        core._defer_unreadable_truth = lambda *_args: False
+        core._append_send_terminal = lambda *_args: None
+        core._process_leader_fill = lambda *_args: None
+        # Exercise the production caller directly with its lock and lifecycle dependencies bypassed.
+        core._send_lock = __import__("threading").Lock()
+        core._idem_lock = __import__("threading").Lock()
+        core._idem_accepted = set()
+        core._idem_duplicate_audited = set()
+        core._leader_fill_seen_locked = lambda *_args: False
+        core.cfg = type("Cfg", (), {"send_mode_now": lambda _self: "OFF"})()
+        core.ledger = type("Ledger", (), {"classify_leader_side_for_wallet": lambda *_args: ("OPEN", "")})()
+        core._prewarm_with_parity = lambda *_args: None
+        core._read_fills_of_withdrawn_limits = lambda *_args: None
+        core._apply_fills_of_withdrawn_limits = lambda *_args: None
+        core._send_lock = type("Lock", (), {"__enter__": lambda _s: None, "__exit__": lambda *_a: None})()
+        result = core._handle_leader_fill(fill, None, "", "guard", [], False, set())
+        self.assertEqual(close_open, [("persist", True), ("persist", False)])
+        self.assertEqual(sent, [True, False])
 
     def test_reversal_does_not_close_follower_more_than_leader_reduction(self):
         builder = self.setup_builder(10.0)
