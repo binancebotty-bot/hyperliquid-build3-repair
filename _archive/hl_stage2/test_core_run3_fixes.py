@@ -76,7 +76,7 @@ def main() -> None:
 
     # ---- S: defaults ---------------------------------------------------------------------------------
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
-    check("S_THIRTY_TWO_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 32 and len(core._hot_queues) == 32, str(core.hot_send_workers))
+    check("S_TWENTY_FOUR_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 24 and len(core._hot_queues) == 24, str(core.hot_send_workers))
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
     check("S_ORDER_GAP_DEFAULT_250_MS", 'fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)' in src)
     check("S_LOOP_MODE_SENDS_POLLED_FILLS_TO_WORKERS", "core.async_dispatch = bool(args.loop)" in src)
