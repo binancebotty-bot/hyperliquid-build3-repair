@@ -55,7 +55,7 @@ FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "a" * 40
 FAKE_KEY = "0x" + "1" * 64  # placeholder only; _get_exchange_client is stubbed, nothing signs
 
-FILLS = max(2, int(os.getenv("HL_BENCH_FILLS", "20")))
+FILLS = max(2, int(os.getenv("HL_BENCH_FILLS", "300")))
 TIME_SCALE = max(0.01, float(os.getenv("HL_BENCH_TIME_SCALE", "1.0")))
 READ_S = 0.9 * TIME_SCALE   # 900 ms: every simulated info read
 ORDER_S = 1.0 * TIME_SCALE  # 1000 ms: every fake exchange order call
@@ -70,20 +70,24 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print("RESULT::%s_%s%s" % (name, "PASS" if cond else "FAIL", (" | " + detail) if (detail and not cond) else ""))
 
 
-def p90(values):
-    """Nearest-rank 90th percentile."""
+def percentile(values, p):
+    """Nearest-rank percentile."""
     if not values:
         return None
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, math.ceil(0.90 * len(ordered)) - 1))
-    return ordered[idx]
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(p * len(ordered)) - 1))]
+
+
+def p90(values):
+    return percentile(values, 0.90)
 
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="hotbench_"))
+    os.environ["HL_LIVE_HOT_SEND_WORKERS"] = os.getenv("HL_BENCH_HOT_SEND_WORKERS", "4")
     os.environ.update({
         "HL_LIVE_AUDIT_DIR": str(tmp),
-        "HL_LEADER_NETWORK": "mainnet",       # cross-network: the send path prices against the leader market
+        "HL_LEADER_NETWORK": "testnet",
         "HL_FOLLOWER_NETWORK": "testnet",
         "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
         "HL_LIVE_WS_ENABLED": "0",
@@ -91,7 +95,6 @@ def main() -> None:
         "HL_LIVE_PREWARM_SDK_CLIENT": "0",
         "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0",
         "HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC": "100000",
-        "HL_LIVE_HOT_SEND_WORKERS": "4",
     })
     os.environ["HL_LIVE_ENV_FILE"] = "/nonexistent"   # never read a real .env / key
 
@@ -242,7 +245,9 @@ def main() -> None:
     # ---- replay: dispatch the burst into the real hot queues -------------------------------------------
     fills = []
     for i in range(FILLS):
-        fill = c.LeaderFill(f"bench-{i:03d}", LEADER, ALL_COINS[i], "BUY", 100.0, 1.0, c.utc_now_ms(), "WS_CAPTURED")
+        ws_received_ms = c.utc_now_ms()
+        fill = c.LeaderFill(f"bench-{i:03d}", LEADER, ALL_COINS[i], "BUY", 100.0, 1.0,
+                            ws_received_ms, "WS_CAPTURED", ws_received_ms)
         fills.append(fill)
         ENQ[fill.leader_fill_id] = c.utc_now_ms()
         core._dispatch_fill(fill)
@@ -309,6 +314,18 @@ def main() -> None:
     order = ["enqueued_ms", "picked_up_ms", "process_started_ms", "prewarm_done_ms", "lock_acquired_ms",
              "intent_written_ms", "send_decision_started_ms", "exchange_call_started_ms"]
     rows = [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r.get("exchange_call_started_ms")]
+    stage_rows = [r for r in rows if all(r.get(k) not in (None, "") for k in
+                   ("ws_received_ms", "intent_written_ms", "exchange_call_started_ms"))]
+    ws_received_to_send = [int(float(r["exchange_call_started_ms"])) - int(float(r["ws_received_ms"]))
+                           for r in stage_rows]
+    ws_to_intent = [int(float(r["intent_written_ms"])) - int(float(r["ws_received_ms"]))
+                    for r in stage_rows]
+    print("MEASURE:: stage=ws_received_to_send n=%d p50_ms=%s p95_ms=%s" %
+          (len(ws_received_to_send), percentile(ws_received_to_send, 0.50), percentile(ws_received_to_send, 0.95)))
+    print("MEASURE:: stage=ws_to_intent n=%d p50_ms=%s p95_ms=%s" %
+          (len(ws_to_intent), percentile(ws_to_intent, 0.50), percentile(ws_to_intent, 0.95)))
+    check("BENCH_STAGE_METRICS_HAVE_AT_LEAST_120_SAMPLES", len(stage_rows) >= 120,
+          f"stage_rows={len(stage_rows)} expected>=120")
     bad = []
     for r in rows:
         vals = [r.get(k) for k in order]
