@@ -84,7 +84,11 @@ def p90(values):
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="hotbench_"))
-    os.environ["HL_LIVE_HOT_SEND_WORKERS"] = os.getenv("HL_BENCH_HOT_SEND_WORKERS", "4")
+    bench_workers = os.getenv("HL_BENCH_HOT_SEND_WORKERS")
+    if bench_workers is None:
+        os.environ.pop("HL_LIVE_HOT_SEND_WORKERS", None)
+    else:
+        os.environ["HL_LIVE_HOT_SEND_WORKERS"] = bench_workers
     os.environ.update({
         "HL_LIVE_AUDIT_DIR": str(tmp),
         "HL_LEADER_NETWORK": "testnet",
@@ -181,6 +185,7 @@ def main() -> None:
     c.HLAccount, c.HLExchange = object, object           # non-None so _send_real proceeds to the stubbed client
 
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
+    print(f"MEASURE:: workers={core.hot_send_workers}")
 
     # isolate the send path exactly like the other test files: symbol resolution, the exchange client
     # and the pre-exchange gates are stubbed; the real reads we want to measure stay in place.
