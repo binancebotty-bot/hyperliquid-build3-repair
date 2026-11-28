@@ -7875,7 +7875,7 @@ class WSManager:
                 if not isinstance(raw, dict):
                     continue
                 raw_with_receive = dict(raw)
-                raw_with_receive.setdefault("ws_received_ms", received_ms)
+                raw_with_receive["ws_received_ms"] = received_ms
                 fill = self.ingestor.parse_fill(channel_wallet, raw_with_receive, source)
                 if fill:
                     w = fill.leader_wallet
