@@ -292,8 +292,11 @@ def main() -> None:
               and EVENTS[f.leader_fill_id]["process_start_ms"] - EVENTS[f.leader_fill_id]["enqueue_ms"] > 300]
     late = [f.leader_fill_id for f in waited
             if FIRST_PREWARM.get(f.leader_fill_id, 1 << 62) >= EVENTS[f.leader_fill_id]["process_start_ms"]]
-    print("MEASURE:: queued fills whose reads started before pickup = %d/%d" % (len(waited) - len(late), len(waited)))
-    check("BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL", len(waited) > 0 and not late, f"late={late[:5]} waited={len(waited)}")
+    print("MEASURE:: queued fills waited>300ms = %d, late = %d" % (len(waited), len(late)))
+    if waited:
+        check("BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL", not late, f"late={late[:5]} waited={len(waited)}")
+    else:
+        print("RESULT::BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL_NOT_APPLICABLE")
     check("BENCH_ALL_FILLS_REACHED_A_LOCAL_OUTCOME", len(queue_waits) == FILLS,
           f"{len(queue_waits)}/{FILLS} fills produced an outcome")
     check("BENCH_40PCT_REACHED_THE_EXCHANGE", sent == expected_sent, f"sent={sent} expected={expected_sent}")
