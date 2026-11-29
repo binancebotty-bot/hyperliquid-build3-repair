@@ -6093,8 +6093,34 @@ class SenderGateway:
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
             return False, 0.0, f"owned close rounds to nothing (this close {delta})"
+        if ex_net * delta < 0 and new_size > abs(ex_net):
+            # Edge of line 9 (coordinator ruling 23:46Z): on the closing side of a READABLE net, a close above the net
+            # would flip the account. The net part goes out reduce-only (it cannot flip); the excess is not sent and is
+            # recorded as owed until the account is flat in this coin.
+            net_part = self._floor_wire_size(round(abs(ex_net), 10), sz_dec)
+            excess = round(new_size - net_part, 10)
+            self._owe_close_excess(intent, ex_net, net_part, excess)
+            if net_part <= 0:
+                return False, 0.0, f"readable net {ex_net} is below one size step; owed {excess} not sent"
+            return True, net_part, ""
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
         return pure_reduce, new_size, ""
+
+    def _owe_close_excess(self, intent: Intent, ex_net: float, net_part: float, excess: float) -> None:
+        """Record the part of a close that is above the readable net as owed until flat. Never sent by this path; alerts."""
+        try:
+            wallet = normalise_wallet(intent.fill.leader_wallet)
+            key = canonical_coin_key(intent.fill.coin)
+            log_error("close_excess_owed", RuntimeError(f"OWED_CLOSE_EXCESS coin={key} wallet={wallet} exchange_net={ex_net} "
+                                                        f"sent_reduce_only={net_part} owed={excess} intent={intent.intent_id}"))
+            self.audit.append_reconciliation(
+                "OWED_CLOSE_EXCESS", "OPEN_UNTIL_FLAT", leader_wallet=wallet, coin=key, manual_net=ex_net,
+                exchange_net=ex_net, action="HOLD_EXCESS", terminal_state="OWED_UNTIL_FLAT",
+                engine_can_close="False", engine_can_send="False",
+                notes=f"owned close above the readable net {ex_net}: sent reduce-only {net_part}, owed {excess} not sent; "
+                      f"intent_id={intent.intent_id}")
+        except Exception as exc:
+            log_error("owe_close_excess", exc)
 
     def _repair_ledger_if_exchange_flat(self, intent: Intent, exchange_error: str) -> str:
         """The exchange refused a reduce-only close because it holds nothing to reduce (outage tests: 24 of 318 rejects in 24 h, RESOLV
