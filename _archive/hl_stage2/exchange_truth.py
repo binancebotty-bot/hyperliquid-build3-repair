@@ -177,6 +177,10 @@ DEX_ENUM_UNAVAILABLE, SCOPE_UNAVAILABLE = "DEX_ENUM_UNAVAILABLE", "SCOPE_UNAVAIL
 TRUTH_UNAVAILABLE, SETTLE_UNKNOWN = "TRUTH_UNAVAILABLE", "SETTLEMENT_UNKNOWN"
 SETTLE_FULL, SETTLE_PARTIAL, SETTLE_NONE, SETTLE_REJECTED = "SETTLED_FULL", "SETTLED_PARTIAL", "UNSETTLED", "TERMINAL_REJECT_NO_FILL"
 
+def normalise_symbol(value) -> str:
+    return str(value or "").strip().upper()
+
+
 def valid_address(value) -> bool:
     return bool(_ADDR.match(str(value or "").strip()))
 

@@ -3214,16 +3214,16 @@ class ConfigManager:
         return max(0.0, fnum(self.global_controls.get("max_close_adverse_diff_pct"), 0.0))  # 0/missing = OFF
 
     def is_symbol_allowed(self, coin: str) -> Tuple[bool, str]:
-        coin = str(coin or "").upper()
+        coin = _XNET.normalise_symbol(coin)
         allow = (self.global_controls.get("symbol_allowlist") or
                  self.global_controls.get("allow_symbols") or
                  self.global_controls.get("allowlist"))
         block = (self.global_controls.get("symbol_blocklist") or
                  self.global_controls.get("block_symbols") or
                  self.global_controls.get("blocklist"))
-        if isinstance(block, list) and coin in {str(x).upper() for x in block}:
+        if isinstance(block, list) and coin in {_XNET.normalise_symbol(x) for x in block}:
             return False, "SYMBOL_BLOCKED"
-        if isinstance(allow, list) and allow and coin not in {str(x).upper() for x in allow}:
+        if isinstance(allow, list) and allow and coin not in {_XNET.normalise_symbol(x) for x in allow}:
             return False, "SYMBOL_NOT_ALLOWED"
         return True, ""
 

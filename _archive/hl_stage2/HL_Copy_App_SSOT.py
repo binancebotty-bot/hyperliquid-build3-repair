@@ -887,7 +887,7 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
         if k in raw:
             if isinstance(default, list):
                 val = raw[k]
-                out[k] = [str(s).strip().upper() for s in val] if isinstance(val, list) else []
+                out[k] = [_XNET.normalise_symbol(s) for s in val] if isinstance(val, list) else []
             else:
                 out[k] = max(0.0, fnum(raw[k]))
     if "marketable_slippage_pct" in raw:
