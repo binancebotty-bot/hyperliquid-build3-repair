@@ -286,7 +286,15 @@ def main() -> None:
     with c._PROF_LOCK:
         c._PROF.clear()
     c._drain_status_write_workers()
-    st2 = new.copy_poll_once(hot=True)
+    # Every section of this poll is kept, not only the 8 slowest: with the profile emptied, most sections are 0 ms and
+    # ties at the cut-off would otherwise decide whether copy_fill_apply makes the list. The engine's own top-8 is
+    # unchanged; only this check widens the window for its one poll.
+    _real_prof_take = c.prof_take
+    c.prof_take = lambda top=8: _real_prof_take(top=10 ** 6)
+    try:
+        st2 = new.copy_poll_once(hot=True)
+    finally:
+        c.prof_take = _real_prof_take
     check("P1_HOT_POLL_LEAVES_THE_RUNTIME_STATE_ALONE", c.CORE_RUNTIME_STATE_FILE.stat().st_mtime_ns == rt_mtime)
     check("P2_POLL_RECORDS_ITS_SLOWEST_SECTIONS", isinstance(st2.get("slowest_sections"), list)
           and any(s["section"] == "send_lock:copy_fill_apply" for s in st2["slowest_sections"])
