@@ -14,7 +14,7 @@ class CrashNow(BaseException):
     """The process dies here: not an Exception, so no handler inside the engine catches it."""
 
 
-def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refusal=""):
+def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refusal="", refuse_lifecycles=()):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir: calling it again with the same dir is the
     restarted process. Only I/O boundaries (exchange, audit, prewarm) are stubbed."""
     cfg = c.ConfigManager()
@@ -48,8 +48,8 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
             if crash_at == "send_after_call":  # the order call was made, then the reply plumbing raised
                 intent.exchange_touched = True
                 raise RuntimeError("exchange call made, then the reply raised")
-            if refusal:  # refused before the exchange: no order was placed
-                return False, refusal
+            if refusal and (not refuse_lifecycles or c.classify_send_lifecycle(intent) in refuse_lifecycles):
+                return False, refusal  # refused before the exchange: no order was placed
             sent.append((intent.copy_side, intent.copy_size, intent.reduce_only_intended))
             return True, "SENT"
 
@@ -75,6 +75,12 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
     core._read_fills_of_withdrawn_limits = lambda *_a: None
     core._apply_fills_of_withdrawn_limits = lambda *_a: None
     return core
+
+
+def flip_fill(fid, wallet):
+    """The leader flips: one fill closes the 10 long and opens the opposite side (close intent, then entry)."""
+    return c.LeaderFill(fid, wallet, "BTC", "SELL", 100.0, 16.0, c.utc_now_ms(), "TEST", 0,
+                        {"startPosition": "10", "dir": "Close Long"})
 
 
 def exit_fill(fid, wallet):
@@ -226,6 +232,22 @@ class ExitIdPersistence(unittest.TestCase):
         ok, status = gw.send_if_allowed(intent, "")
         self.assertEqual((ok, status), (False, "INTENT_NOT_SEND_ALLOWED"))
         self.assertFalse(getattr(intent, "exchange_touched", False), "a pre-call refusal stays untouched")
+
+    def test_refused_close_on_a_flip_is_replayed_without_resending_the_open(self):
+        # a flip fill is [close, replacement entry]: the refused close is still owed, the sent entry is not
+        w, fid, sent = "0x" + "8" * 40, "flip-1", []
+        first = make_core(self.d, sent, w, 10.0, refusal="SEND_BLOCKED_SENDER_KEY_NOT_VALID",
+                          refuse_lifecycles=("EXIT", "REDUCE"))
+        first._process_leader_fill_inner(flip_fill(fid, w), None, "")
+        self.assertEqual([s[2] for s in sent], [False], f"only the replacement entry is sent: {sent}")
+        first.dedupe.flush_jsonl()
+        sent.clear()
+        restarted = make_core(self.d, sent, w, 10.0)
+        restarted._process_leader_fill_inner(flip_fill(fid, w), None, "")
+        closes = [s for s in sent if s[2]]
+        opens = [s for s in sent if not s[2]]
+        self.assertEqual(len(closes), 1, f"the refused close is replayed exactly once: {sent}")
+        self.assertEqual(opens, [], f"the sent entry is never re-sent: {sent}")
 
 
 if __name__ == "__main__":
