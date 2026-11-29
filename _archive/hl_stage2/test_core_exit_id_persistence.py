@@ -14,7 +14,7 @@ class CrashNow(BaseException):
     """The process dies here: not an Exception, so no handler inside the engine catches it."""
 
 
-def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at=""):
+def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refusal=""):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir: calling it again with the same dir is the
     restarted process. Only I/O boundaries (exchange, audit, prewarm) are stubbed."""
     cfg = c.ConfigManager()
@@ -45,6 +45,8 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at=""):
         def send_if_allowed(self, intent, _reason):
             if crash_at == "send":
                 raise CrashNow()
+            if refusal:  # refused before the exchange: no order was placed
+                return False, refusal
             sent.append((intent.copy_side, intent.copy_size, intent.reduce_only_intended))
             return True, "SENT"
 
@@ -123,6 +125,23 @@ class ExitIdPersistence(unittest.TestCase):
         restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
         self.assertEqual(sent, [], "a confirmed exit is not offered to the sender again, so a flat sleeve cannot flip")
         self.assertIn(fid, confirmed_ids(self.d), "the id was on the confirm JSONL before the restart")
+
+    def test_exit_refused_before_exchange_is_replayed_after_restart(self):
+        # A refusal from the sender's own gates (master real-orders off, sender key invalid) never reaches the
+        # exchange, so the close is still owed: it must not be confirmed, and a restart must replay it.
+        for refusal in ("SEND_BLOCKED_SENDER_KEY_NOT_VALID", "MASTER_REAL_ORDERS_OFF"):
+            with self.subTest(refusal=refusal):
+                d = Path(tempfile.mkdtemp(prefix="exitid_refused_"))
+                w, fid, sent = "0x" + "4" * 40, "exit-refused-" + refusal, []
+                first = make_core(d, sent, w, 10.0, refusal=refusal)
+                first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+                self.assertEqual(sent, [], "a pre-exchange refusal places no order")
+                first.dedupe.flush_jsonl()
+                on_disk = confirmed_ids(d)
+                restarted = make_core(d, sent, w, 10.0)
+                restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+                self.assertEqual(len(sent), 1, "an exit refused before the exchange is replayed, not lost")
+                self.assertNotIn(fid, on_disk, "a close that never reached the exchange is not confirmed")
 
 
 if __name__ == "__main__":
