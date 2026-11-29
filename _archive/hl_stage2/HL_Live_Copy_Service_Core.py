@@ -3329,6 +3329,7 @@ class DedupeStore:
         # accepted in memory but not yet durable: an id is only persisted once its work is on record (confirm_*), so a
         # crash between acceptance and the intent/ledger write replays the fill on restart instead of losing it
         self._pending_leader: set = set()
+        self._confirmed_leader: set = set()  # ids whose intent is on record: never released for a re-offer
         self._pending_copy: set = set()
         # insertion-order recency windows: the JSON tail must keep the MOST RECENT ids, and an
         # exchange fill id does not sort by time, so sorted()[-N:] was an arbitrary subset
@@ -3356,6 +3357,7 @@ class DedupeStore:
             if fill_id not in self._pending_leader:
                 return
             self._pending_leader.discard(fill_id)
+            self._confirmed_leader.add(fill_id)
             self._recent_leader.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
@@ -3363,7 +3365,7 @@ class DedupeStore:
     def release_leader(self, fill_id: str) -> None:
         """Offer the fill again (nothing reached the exchange): forget it everywhere, including the persist queue."""
         with self._lock:
-            if fill_id not in self._pending_leader:  # confirmed: its intent is on record, so it is never offered again
+            if fill_id in self._confirmed_leader:  # its intent is on record: never offered again (exits/reduces are not confirmed, so they are re-offered)
                 return
             self.processed.discard(fill_id)
             self._pending_leader.discard(fill_id)

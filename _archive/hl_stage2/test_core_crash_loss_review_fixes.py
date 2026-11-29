@@ -23,37 +23,56 @@ class ExceptionAfterIntentWrite(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
 
-    def test_exception_after_intent_write_never_releases_or_resends(self):
+    def test_exception_after_intent_write_takes_the_terminal_path_and_never_resends(self):
+        import threading, time
         fill = fill_for("review-after-intent", "BUY", "Open Long", "4")
         sent = []
         core = make_core(self.d, sent)
         core.dedupe.live_start_ms = 1 << 62  # every fill is "pre-cutover": the code after the intent write raises
-        terminal = []
-        def raising_append(kind, *a, **k):
+        # deferral machinery: a live thread stands in so no retry thread starts; the defer path would release the id
+        core._deferred_lock = threading.Lock()
+        core._deferred = {}
+        core._deferred_thread = threading.Thread(target=time.sleep, args=(60,), daemon=True)
+        core._deferred_thread.start()
+        rows = []
+        def recording_append(kind, *a, **k):
             if kind == "SEND_TERMINAL" and a and a[0] == "PRE_CUTOVER_NOT_SENT":
                 raise RuntimeError("boom after intent write")
-            if kind == "SEND_TERMINAL":
-                terminal.append(a[0] if a else k.get("terminal_state"))
-        core.audit.append_reconciliation = raising_append
+            if kind in ("SEND_TERMINAL", "REPLAY_DEFERRED"):
+                rows.append((kind, a[0] if a else ""))
+        core.audit.append_reconciliation = recording_append
         with self.assertRaises(RuntimeError):
             core._process_leader_fill_inner(fill, None, "")
+        core._terminal_after_exception(fill, RuntimeError("boom after intent write"))
+        self.assertIn(("SEND_TERMINAL", "BLOCKED_PROCESS_EXCEPTION"), rows,
+                      "past the intent write the error must take the terminal path (only the past-send branch writes this row)")
+        self.assertNotIn(("REPLAY_DEFERRED", "REPLAY_DEFERRED_PROCESS_EXCEPTION"), rows, "must not be deferred for re-offer")
         self.assertIn(fill.leader_fill_id, core.dedupe.processed)
-        core._terminal_after_exception(fill, RuntimeError("boom after intent write"))  # what the wrapper does next
-        self.assertIn("BLOCKED_PROCESS_EXCEPTION", terminal, "a terminal row must be written")
-        self.assertIn(fill.leader_fill_id, core.dedupe.processed, "confirmed id must not be released")
         core.dedupe.flush_jsonl()
         restarted = make_core(self.d, sent)
         self.assertFalse(restarted.dedupe.accept_leader(fill.leader_fill_id), "after restart the intent owns the fill")
         self.assertEqual(sent, [], "nothing sent")
 
-    def test_release_after_confirm_is_a_no_op_on_disk(self):
-        st = c.DedupeStore({}, state_dir=Path(tempfile.mkdtemp()))
-        self.assertTrue(st.accept_leader("review-fill-2"))
-        st.confirm_leader("review-fill-2")
-        st.release_leader("review-fill-2")
+
+class ReleaseRules(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def test_released_exit_id_is_offered_again(self):
+        st = c.DedupeStore({}, state_dir=self.d)
+        st.processed.add("review-exit-1")  # exits and reduces enter processed directly and are never confirmed
+        st.release_leader("review-exit-1")
+        self.assertNotIn("review-exit-1", st.processed)
+        self.assertTrue(st.accept_leader("review-exit-1"), "a close must be re-attempted")
+
+    def test_released_confirmed_entry_id_is_kept(self):
+        st = c.DedupeStore({}, state_dir=self.d)
+        self.assertTrue(st.accept_leader("review-entry-1"))
+        st.confirm_leader("review-entry-1")
+        st.release_leader("review-entry-1")
         st.flush_jsonl()
-        again = c.DedupeStore({}, state_dir=st._state_dir)
-        self.assertIn("review-fill-2", again.processed)
+        self.assertIn("review-entry-1", st.processed)
+        self.assertIn("review-entry-1", c.DedupeStore({}, state_dir=self.d).processed)
 
 
 if __name__ == "__main__":
