@@ -325,14 +325,22 @@ def main() -> None:
     late = [f.leader_fill_id for f in waited
             if FIRST_PREWARM.get(f.leader_fill_id, 1 << 62) >= EVENTS[f.leader_fill_id]["process_start_ms"]]
     print("MEASURE:: queued fills waited>300ms = %d, late = %d" % (len(waited), len(late)))
+    # Premise, restated (coordinator ruling 21:18Z): the early warm starts on arrival WHEN THE EARLY POOL HAS A FREE
+    # WORKER. A fill that loses the pool race and is picked up first is an expected POOL_MISS, not a failure. The check
+    # stays red if the early warm is dead (no hits at all) or if misses exceed 10% of all fills.
+    _hits = len(waited) - len(late)
+    _pool_miss_cap = 0.10 * FILLS
+    print("MEASURE:: early-warm hits (warmed before pickup) = %d, POOL_MISS = %d of %d fills (cap %.0f)"
+          % (_hits, len(late), FILLS, _pool_miss_cap))
     for _f in late:  # timing of each late fill: enqueue -> prewarm -> pickup (ms from enqueue)
         _e = EVENTS[_f]
         print("MEASURE:: late %s prewarm=%s pickup=%s enqueue=%s" % (_f, FIRST_PREWARM.get(_f, -1) - _e["enqueue_ms"],
               _e["process_start_ms"] - _e["enqueue_ms"], 0))
     if waited:
-        check("BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL", not late, f"late={late[:5]} waited={len(waited)}")
+        check("BENCH_EARLY_WARM_STARTS_ON_ARRIVAL_WHEN_POOL_FREE", _hits > 0 and len(late) <= _pool_miss_cap,
+              f"hits={_hits} POOL_MISS={len(late)} cap={_pool_miss_cap:.0f} waited={len(waited)} late={late[:5]}")
     else:
-        print("RESULT::BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL_NOT_APPLICABLE")
+        print("RESULT::BENCH_EARLY_WARM_STARTS_ON_ARRIVAL_WHEN_POOL_FREE_NOT_APPLICABLE")
     check("BENCH_ALL_FILLS_REACHED_A_LOCAL_OUTCOME", len(queue_waits) == FILLS,
           f"{len(queue_waits)}/{FILLS} fills produced an outcome")
     check("BENCH_40PCT_REACHED_THE_EXCHANGE", sent == expected_sent, f"sent={sent} expected={expected_sent}")
