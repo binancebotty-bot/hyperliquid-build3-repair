@@ -249,6 +249,21 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
 
 
+    def test_zero_crossing_leader_fill_gives_a_capped_close_and_a_separate_open(self):
+        # candidate-15 (review D1): a leader fill that crosses zero is a reduce plus a new open. The close is capped at the
+        # follower's own sleeve (+4 here) and is reduce-only; the open is a separate intent at the fixed $12.
+        builder = self.setup_builder(4.0)
+        fill = c.LeaderFill("zc", W, "BTC", "SELL", 100.0, 10.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "4.0", "dir": "Close Long"})
+        close_intent, open_intent = builder.build_all(fill)
+        self.assertEqual(close_intent.decision, "EXIT_ALLOWED")
+        self.assertEqual(close_intent.copy_size, 4.0)
+        self.assertTrue(close_intent.reduce_only_intended)
+        self.assertEqual(open_intent.copy_side, "SELL")
+        self.assertAlmostEqual(open_intent.copy_notional, 12.0)
+        self.assertFalse(open_intent.reduce_only_intended)
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProportionalReductionRegression)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

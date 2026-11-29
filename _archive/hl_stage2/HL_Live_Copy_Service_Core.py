@@ -6087,6 +6087,11 @@ class SenderGateway:
             return False, 0.0, (f"exchange net {ex_net} is already at or past the target {led_net + delta} "
                                 f"(ledger net {led_net}, this close {delta})")
         new_size = self._floor_wire_size(round(min(abs(delta), abs(need)), 10), sz_dec)
+        if ex_net * delta < 0:
+            # Candidate-15 (review D1): a close never crosses zero. When it reduces the exchange net, it is capped at
+            # that net, so it ends at flat and never flips the follower. The part past flat is not sent here: a close
+            # is not blocked or lost by the cap, it is only never more than what the exchange holds in that direction.
+            new_size = min(new_size, self._floor_wire_size(round(abs(ex_net), 10), sz_dec))
         if new_size <= 0:
             return False, 0.0, f"close to target rounds to nothing (need {need}, this close {delta})"
         if new_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(new_size)):
