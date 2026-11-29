@@ -348,8 +348,16 @@ def main() -> None:
     check("BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT", a90 is not None and a90 <= a_limit, f"p90={a90} limit={a_limit}")
     for k, rows in classes.items():
         print("MEASURE:: %s = %d %s" % (k, len(rows), rows[:10]))
-    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not offenders,
-          f"{len(offenders)} sent fills read info after the intent: {offenders[:5]}")
+    # Rule (coordinator, 16:04Z): a read whose follower mid cache is older than the TTL but within the bound is
+    # REQUIRED and allowed; AVOIDABLE, STALE and unclassified reads fail the bench.
+    _failing = len(classes["AVOIDABLE"]) + len(classes["STALE"]) + len(classes["NO_MID_READ"])
+    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", _failing == 0,
+          f"{_failing} sent fills read info after the intent that are not REQUIRED: "
+          f"{[fid for k in ('AVOIDABLE', 'STALE', 'NO_MID_READ') for fid, _a in classes[k]][:5]}")
+    # self-check of the rule itself: REQUIRED passes, AVOIDABLE and STALE fail
+    check("BENCH_ZERO_INFO_RULE_ALLOWS_REQUIRED_ONLY",
+          classify_mid_age(2001, 2000, 5000) == "REQUIRED" and classify_mid_age(2000, 2000, 5000) == "AVOIDABLE"
+          and classify_mid_age(5001, 2000, 5000) == "STALE")
     # informational only: the breakdown of those reads by follower mid cache age. It never excuses a read.
     print("INFO:: offending reads by mid cache age: REQUIRED=%d STALE=%d AVOIDABLE=%d NO_MID_READ=%d"
           % (len(classes["REQUIRED"]), len(classes["STALE"]), len(classes["AVOIDABLE"]), len(classes["NO_MID_READ"])))
