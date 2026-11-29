@@ -6248,20 +6248,37 @@ class SenderGateway:
         if key:
             self.__dict__.setdefault("_book_watch", {})[key] = utc_now_ms()
 
-    def refresh_watched_books(self, window_ms: int = 60_000) -> int:
-        """Cycle-side prefetch: refresh the book of each coin a fill named within window_ms. Returns the number read."""
+    def refresh_watched_books(self, window_ms: int = 60_000, budget_sec: float = 2.0) -> int:
+        """Refresh the book of each coin a fill named within window_ms. No new read starts after budget_sec, so one
+        slow info endpoint cannot hold the caller. Returns the number of coins attempted."""
         now = utc_now_ms()
         watch = self.__dict__.get("_book_watch", {})
         coins = [k for k, seen in list(watch.items()) if now - seen <= window_ms]
         for k in list(watch):
             if now - watch[k] > window_ms:
                 watch.pop(k, None)
+        deadline = time.monotonic() + max(0.0, budget_sec)
+        attempted = 0
         for coin in coins:
+            if time.monotonic() >= deadline:
+                break
+            attempted += 1
             try:
                 self._refresh_book_sides(coin)
             except Exception as exc:
                 log_error("book_side_refresh", exc)
-        return len(coins)
+        return attempted
+
+    def kick_watched_books(self) -> bool:
+        """Start one background refresh of the watched books. Returns at once; a refresh still running is not doubled.
+        Returns True when a new refresh was started."""
+        running = self.__dict__.get("_book_kick_thread")
+        if running is not None and running.is_alive():
+            return False
+        t = threading.Thread(target=self.refresh_watched_books, name="book-side-refresh", daemon=True)
+        self.__dict__["_book_kick_thread"] = t
+        t.start()
+        return True
 
     def _cached_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
         """Cache-only read for the send window: no network. None when there is no entry or it is older than 5 s."""
@@ -9737,7 +9754,7 @@ class LiveCopyCore:
         self.intent_builder.prewarm(fill, local_block=local_block)
         if parity_warm is not None:
             parity_warm.result()
-        # book_warm is not awaited: the guard reads whatever the cache holds in the send window (a miss allows the send)
+        # The guard reads only the book cache, which the cycle refreshes (kick_watched_books). A miss allows the send.
 
     def _early_prewarm(self, fill: LeaderFill) -> None:
         """Start the reads when the fill ARRIVES, so they overlap the queue wait (PC run on 5e88e89: 371 ms from receipt to
@@ -11382,8 +11399,8 @@ class LiveCopyCore:
             try:
                 self.sender.prune_standing_closes()
                 self.sender.escalate_stale_closes()
-                self.sender.refresh_watched_books()
                 self.sender.guard_standing_closes()
+                self.sender.kick_watched_books()  # after the closes are guarded; never blocks the cycle
             except Exception as exc:
                 log_error("prune_standing_closes", exc)
             if self.sender.resting_entries():

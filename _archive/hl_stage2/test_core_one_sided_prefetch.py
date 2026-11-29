@@ -66,6 +66,37 @@ class OneSidedGuardPrefetch(unittest.TestCase):
         self.assertEqual(self.reads, [])
 
 
+    def test_kick_returns_at_once_even_when_the_book_endpoint_is_slow(self):
+        import time as _t
+        c.BOOK_SIDES_FETCHER = lambda payload: (_t.sleep(1.0) or (3, 3))
+        self.gw.note_book_coin("SOL")
+        t0 = _t.monotonic()
+        self.assertTrue(self.gw.kick_watched_books())
+        self.assertLess(_t.monotonic() - t0, 0.3)
+
+    def test_kick_does_not_double_up_a_refresh_still_running(self):
+        import threading as _th
+        gate = _th.Event()
+        c.BOOK_SIDES_FETCHER = lambda payload: (gate.wait(5) or (3, 3))
+        self.gw.note_book_coin("SOL")
+        self.assertTrue(self.gw.kick_watched_books())
+        self.assertFalse(self.gw.kick_watched_books())
+        gate.set()
+        self.gw.__dict__["_book_kick_thread"].join(5)
+
+    def test_budget_stops_new_reads_once_spent(self):
+        for coin in ("A1", "B2", "C3"):
+            self.gw.note_book_coin(coin)
+        self.assertEqual(self.gw.refresh_watched_books(budget_sec=0.0), 0)
+        self.assertEqual(self.reads, [])
+
+    def test_cache_older_than_five_seconds_lets_the_send_through(self):
+        self.gw._refresh_book_sides("BTC")
+        self.gw.__dict__["_book_sides_cache"]["BTC"] = (c.utc_now_ms() - 5001, (3, 0))
+        self.assertEqual(self.gw._cached_book_sides("BTC"), None)
+        self.assertEqual(self.gw._one_sided_book_block(self.intent), "")
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(OneSidedGuardPrefetch)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
