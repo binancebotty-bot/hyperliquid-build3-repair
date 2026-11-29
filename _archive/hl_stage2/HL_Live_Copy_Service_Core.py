@@ -6216,10 +6216,10 @@ class SenderGateway:
         return False, "ADD_HELD_PENDING_CLOSE"
 
     def _refresh_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
-        """Read the coin's L2 book into the cache. Called from prewarm (before the intent is written), never from the
-        send window. Refreshes when the cached entry is older than 1 s. A failed read is not cached."""
+        """Read the coin's L2 book into the cache. Called by the cycle (refresh_watched_books), never from the send
+        window. Refreshes when the cached entry is older than 1 s. A failed read is not cached. Sending must be ON."""
         key = str(coin or "").strip()
-        if not key or (BOOK_SIDES_FETCHER is None and (requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False))):
+        if not key or not self._book_reads_allowed() or (BOOK_SIDES_FETCHER is None and (requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False))):
             return None  # mock sends never touch the network
         cache = self.__dict__.setdefault("_book_sides_cache", {})
         now = utc_now_ms()
@@ -6242,10 +6242,17 @@ class SenderGateway:
         cache[key] = (now, sides)
         return sides
 
+    def _book_reads_allowed(self) -> bool:
+        """Book reads only while sending is ON. With sending OFF or CLOSE ONLY no entry is guarded, so no info read is made."""
+        try:
+            return self.cfg.send_mode_now() == "ON"
+        except Exception:
+            return False
+
     def note_book_coin(self, coin: str) -> None:
         """Remember a coin that fills recently, so the cycle keeps its book cached. No network."""
         key = str(coin or "").strip()
-        if key:
+        if key and self._book_reads_allowed():
             self.__dict__.setdefault("_book_watch", {})[key] = utc_now_ms()
 
     def refresh_watched_books(self, window_ms: int = 60_000, budget_sec: float = 2.0) -> int:
@@ -6272,6 +6279,8 @@ class SenderGateway:
     def kick_watched_books(self) -> bool:
         """Start one background refresh of the watched books. Returns at once; a refresh still running is not doubled.
         Returns True when a new refresh was started."""
+        if not self._book_reads_allowed():
+            return False  # sending is not ON: no book read
         running = self.__dict__.get("_book_kick_thread")
         if running is not None and running.is_alive():
             return False
