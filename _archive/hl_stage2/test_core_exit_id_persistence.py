@@ -45,6 +45,9 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
         def send_if_allowed(self, intent, _reason):
             if crash_at == "send":
                 raise CrashNow()
+            if crash_at == "send_after_call":  # the order call was made, then the reply plumbing raised
+                intent.exchange_touched = True
+                raise RuntimeError("exchange call made, then the reply raised")
             if refusal:  # refused before the exchange: no order was placed
                 return False, refusal
             sent.append((intent.copy_side, intent.copy_size, intent.reduce_only_intended))
@@ -78,6 +81,39 @@ def exit_fill(fid, wallet):
     """The leader's close of a 10-long position: 6 of it."""
     return c.LeaderFill(fid, wallet, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
                         {"startPosition": "10", "dir": "Close Long"})
+
+
+RESOLVED_WIRE = {"ok": True, "sdk_coin": "ZWIRE", "sz_decimals": 2, "price_max_decimals": 4, "perp_dexs": [""],
+                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
+
+
+def exit_intent(wallet, sleeve):
+    """A real EXIT intent for a `sleeve` long position, built by the real IntentBuilder."""
+    cfg = c.ConfigManager()
+    cfg.wallet_cfg = lambda _w: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12.0}
+    cfg.wallet_enabled = lambda _w: True
+    cfg.wallet_mode = lambda _w: "ON"
+    cfg.copy_mode = lambda _w: "fixed"
+    cfg.fixed_notional = lambda _w: 12.0
+    cfg.is_symbol_allowed = lambda _coin: (True, "")
+    ledger = c.ManualLedger()
+    row = ledger.sleeve(wallet, "BTC")
+    row.update({"signed_size": sleeve, "direction": "LONG", "position_id": "p", "opened_by_intent_id": "i"})
+    fill = c.LeaderFill("wire-exit", wallet, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
+                        {"startPosition": "10", "dir": "Close Long"})
+    return c.IntentBuilder(cfg, ledger).build(fill)
+
+
+def real_gateway(exchange):
+    """The real SenderGateway with only the exchange boundary and wire validation stubbed (the seam the core
+    self-test uses), so _send_real runs for real."""
+    gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+    gw._resolve_coin = lambda coin: dict(RESOLVED_WIRE)
+    gw._get_exchange_client = lambda *a, **k: exchange
+    gw._exchange_client_has_symbol = lambda *a, **k: True
+    gw._validate_final_wire_order = lambda *a, **k: (True, {})
+    gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+    return gw
 
 
 def confirmed_ids(state_dir):
@@ -142,6 +178,54 @@ class ExitIdPersistence(unittest.TestCase):
                 restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
                 self.assertEqual(len(sent), 1, "an exit refused before the exchange is replayed, not lost")
                 self.assertNotIn(fid, on_disk, "a close that never reached the exchange is not confirmed")
+
+    def test_exception_after_the_physical_call_confirms_the_exit(self):
+        # the order may exist although the call raised: the close is owned, so it is never replayed
+        w, fid, sent = "0x" + "5" * 40, "exit-touched-1", []
+        first = make_core(self.d, sent, w, 10.0, crash_at="send_after_call")
+        first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        first.dedupe.flush_jsonl()
+        restarted = make_core(self.d, sent, w, 10.0)
+        restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "no second close after an order call that raised")
+        self.assertIn(fid, confirmed_ids(self.d), "a close whose order call was made is confirmed")
+
+    def test_real_send_marks_the_intent_before_the_physical_call(self):
+        intent = exit_intent("0x" + "6" * 40, 10.0)
+        seen = []
+
+        class Exchange:
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+                seen.append(bool(getattr(intent, "exchange_touched", False)))
+                raise RuntimeError("reply plumbing failed after the order call")
+
+        gw = real_gateway(Exchange())
+        os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
+        saved = c.HLAccount, c.HLExchange
+        saved_mid, saved_mark = c.follower_mid, c.follower_position_mark
+        c.HLAccount, c.HLExchange = object, object
+        c.follower_mid = lambda _coin: 2.4  # the wire price source, stubbed: no network in a unit test
+        c.follower_position_mark = lambda _coin: 2.4
+        try:
+            gw._send_real(intent)
+        finally:
+            c.HLAccount, c.HLExchange = saved
+            c.follower_mid, c.follower_position_mark = saved_mid, saved_mark
+            os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+        self.assertEqual(seen, [True], "the intent is marked before exchange.order is called")
+
+    def test_pre_exchange_refusal_does_not_touch_the_intent(self):
+        intent = exit_intent("0x" + "7" * 40, 10.0)
+        intent.decision = "UNRESOLVED"  # refused by the sender's first gate: send_allowed is False
+
+        class Exchange:
+            def order(self, *a, **k):
+                raise AssertionError("a refused intent must not reach the exchange")
+
+        gw = real_gateway(Exchange())
+        ok, status = gw.send_if_allowed(intent, "")
+        self.assertEqual((ok, status), (False, "INTENT_NOT_SEND_ALLOWED"))
+        self.assertFalse(getattr(intent, "exchange_touched", False), "a pre-call refusal stays untouched")
 
 
 if __name__ == "__main__":
