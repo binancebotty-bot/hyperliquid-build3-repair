@@ -134,3 +134,24 @@ def test_on_requires_confirmed_post(tmp_path, monkeypatch):
         assert confirmed.json()["send_mode"] == "ON"
         assert json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))["global_controls"]["send_mode"] == "ON"
 
+
+
+if __name__ == "__main__":
+    # Run as a script it used to exit 0 with no output, so its result was unknown. Now it prints the same summary line
+    # as the other suites: one TOTAL/FAILED line, and the process exit code is pytest's.
+    import pytest
+
+    class _Count:
+        passed = 0
+        failed = 0
+
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call" and report.passed:
+                self.passed += 1
+            elif report.failed:
+                self.failed += 1
+
+    counter = _Count()
+    rc = pytest.main(["-q", __file__, "-p", "no:cacheprovider"], plugins=[counter])
+    print(f"TOTAL={counter.passed + counter.failed} FAILED={counter.failed}")
+    raise SystemExit(int(rc))
