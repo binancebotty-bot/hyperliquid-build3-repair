@@ -346,16 +346,23 @@ def main() -> None:
     # ---- M7: polling backstop ---------------------------------------------------------------------------
     starts = []
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: starts.append(s) or ([], "POLL_OK")
+    c._drain_status_write_workers()  # a late status write from an earlier cycle must not move the cursor under this test
     state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     state["last_leader_poll_cursor_ms"] = {LEADER: now - 3 * 86400000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
     core.run_cycle(use_source_csv=False, poll_live=True)
     check("M7_THREE_DAY_GAP_CAUGHT_UP_FROM_LAST_GOOD_POLL",
           starts and abs(starts[-1] - (now - 3 * 86400000 - c.LEADER_POLL_OVERLAP_MS)) < 60000, f"{starts} now={now}")
+    c._drain_status_write_workers()
     state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     state["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 9 * 86400000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
+    # the leader poll is paced (30 s while the feed is open): the previous cycle just polled, so this cycle is only due if
+    # the pace is reset. Without the reset the cycle skips the poll and no gap row is written, depending on the feed state.
+    core._last_leader_poll_ms = 0
+    c._drain_status_write_workers()
     core.run_cycle(use_source_csv=False, poll_live=True)
+    c._drain_status_write_workers()
     rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r.get("status") == "LEADER_HISTORY_GAP"]
     check("M7_GAP_BEYOND_7_DAYS_REPORTED", rows and rows[-1]["event"] == "SEND_TERMINAL"
           and "MANUAL_REVIEW" in rows[-1]["action"], str(rows[-1:])[:200])
@@ -602,13 +609,17 @@ def main() -> None:
     _real_utc_now_ms = c.utc_now_ms
     c.utc_now_ms = lambda: _frozen_now
     _b_before = _frozen_now - 3600000
+    # cycle state is written on the status worker: drain it before this test writes its cursor, and after the cycle
+    c._drain_status_write_workers()
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 3600000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
     before = st["last_leader_poll_cursor_ms"][LEADER]
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: ([], "POLL_OK")
     core.sender.sender_key_invalid = "User or API Wallet does not exist"
+    core._last_leader_poll_ms = 0  # the poll is paced on the (frozen) clock: reset the pace so this cycle polls
     core.run_cycle(use_source_csv=False, poll_live=True)
+    c._drain_status_write_workers()
     cur = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_leader_poll_cursor_ms", {}).get(LEADER)
     check("R7_KEY_STOP_HOLDS_LEADER_CURSOR_FOR_REPLAY", cur == before, f"{cur} {before}")
     core.sender.sender_key_invalid = ""

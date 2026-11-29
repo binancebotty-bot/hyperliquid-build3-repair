@@ -280,6 +280,12 @@ def main() -> None:
     rt_mtime = c.CORE_RUNTIME_STATE_FILE.stat().st_mtime_ns
     oid2, side2 = engine_order()
     land(oid2, side2)
+    # The section profile is process-wide and the poll keeps only the 8 slowest sections of ALL threads, and any poll
+    # on any thread clears it. Start from an empty profile and no pending status write, so this poll's own sections are
+    # the only ones recorded and copy_fill_apply is not cut from the top 8 by other threads' timings.
+    with c._PROF_LOCK:
+        c._PROF.clear()
+    c._drain_status_write_workers()
     st2 = new.copy_poll_once(hot=True)
     check("P1_HOT_POLL_LEAVES_THE_RUNTIME_STATE_ALONE", c.CORE_RUNTIME_STATE_FILE.stat().st_mtime_ns == rt_mtime)
     check("P2_POLL_RECORDS_ITS_SLOWEST_SECTIONS", isinstance(st2.get("slowest_sections"), list)
