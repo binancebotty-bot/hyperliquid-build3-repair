@@ -230,8 +230,10 @@ def main() -> None:
            for i in range(7)]
     plan = core._plan_batch(run)
     amounts = [core.intent_builder._copy_notional(A, p) for p in plan]
+    # expected values come from the fixture: 7 leader fills, 3 orders, $12 each, so $36 in total
     check("F1_FIXED_RUN_SENT_AS_FEWER_ORDERS_SAME_AMOUNT",
-          len(plan) == 3 and abs(sum(amounts) - len(plan) * 12.0) < 1e-9 and max(amounts) <= 50, f"{len(plan)} {amounts}")
+          len(run) == 7 and len(plan) == 3 and sum(int(p.raw.get("merged_fill_count", 1)) for p in plan) == len(run)
+          and abs(sum(amounts) - 3 * 12.0) < 1e-9 and max(amounts) <= 50, f"{len(plan)} {amounts}")
     core.stop()
 
     failed = sum(1 for _n, ok in RESULTS if not ok)

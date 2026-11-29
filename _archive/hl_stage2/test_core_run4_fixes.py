@@ -199,8 +199,12 @@ def main() -> None:
     fixed_run = [fill(oid="557", d="Open Long", ts=c.utc_now_ms() - 400000 + i) for i in range(5)]
     fixed_plan = core._plan_batch(fixed_run)
     fixed_amounts = [core.intent_builder._copy_notional(A, p) for p in fixed_plan]
+    # expected values come from the fixture, not from the plan under test: 5 leader fills, one order, one $12 amount
+    fixed_expected_orders, fixed_expected_total = 1, 12.0
     check("Q4_FIXED_SIZING_STILL_COPIES_THE_FIXED_AMOUNT_PER_LEADER_FILL_IN_FEWER_ORDERS",
-          len(fixed_plan) < 5 and abs(sum(fixed_amounts) - len(fixed_plan) * 12.0) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
+          len(fixed_plan) == fixed_expected_orders and len(fixed_run) == 5
+          and sum(int(p.raw.get("merged_fill_count", 1)) for p in fixed_plan) == len(fixed_run)
+          and abs(sum(fixed_amounts) - fixed_expected_total) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
     boom = core._plan_batch
     core._plan_batch = lambda b: (_ for _ in ()).throw(RuntimeError("plan failed"))
     got = []
