@@ -875,7 +875,7 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "marketable_bps": 20.0,  # Boss's default slippage, 0.2 % (2026-10-09)
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
-    "symbol_blocklist": [],
+    "symbol_blocklist": ["XYZ:MRVL"],
 }
 
 
