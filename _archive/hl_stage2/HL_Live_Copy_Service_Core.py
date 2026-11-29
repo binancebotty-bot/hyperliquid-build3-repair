@@ -6489,7 +6489,8 @@ class SenderGateway:
                     if rec and rec.get("intent_id") == intent.intent_id:
                         rec["in_flight"] = False
                         rec["last_status"] = locals().get("send_status", "SEND_EXCEPTION")
-        if result.get("exchange_called"):
+        intent.exchange_called = bool(result.get("exchange_called"))  # the core persists an exit id only if its order may exist
+        if intent.exchange_called:
             self._append_real_attempt(intent, send_status, result)
             reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
             if reduced_ms and send_status == "ORDER_FILLED":
@@ -10623,6 +10624,7 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
+        _attempted = False  # set once the sender reports the order reached the exchange (not on its own gates)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
@@ -10643,6 +10645,7 @@ class LiveCopyCore:
             try:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
             except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
+                _attempted = _attempted or bool(getattr(intent, "exchange_called", False))
                 log_error("send_if_allowed", exc)
                 try:
                     self.audit.append_reconciliation(
@@ -10655,6 +10658,8 @@ class LiveCopyCore:
                     log_error("send_exception_audit", exc2)
                 result = (False, "SEND_EXCEPTION", intent)
                 continue
+            # the sender reports whether the order actually reached the exchange: only then is the close owned
+            _attempted = _attempted or bool(sent) or bool(getattr(intent, "exchange_called", False))
             if sent:
                 if summary is not None:
                     summary.leader_sends_attempted += 1
@@ -10670,8 +10675,11 @@ class LiveCopyCore:
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
-        if _is_exit_or_reduce:  # the close's send attempt is on record (sent, or a terminal row): now it is persisted
-            self.dedupe.confirm_leader(fill.leader_fill_id)
+        if _is_exit_or_reduce:
+            if _attempted:  # the exchange was called: the close is owned, so it is persisted and never replayed
+                self.dedupe.confirm_leader(fill.leader_fill_id)
+            else:  # refused before the exchange (master gate, sender key, intent not allowed): still owed, replay it
+                self.dedupe.release_leader(fill.leader_fill_id)
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
