@@ -70,6 +70,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print("RESULT::%s_%s%s" % (name, "PASS" if cond else "FAIL", (" | " + detail) if (detail and not cond) else ""))
 
 
+def classify_mid_age(age_ms: float, ttl_ms: float, bound_ms: float) -> str:
+    """Class of one offending read by the follower mid cache age at that read.
+    A read is REQUIRED only when the cache is older than the TTL: at exactly the TTL it is still AVOIDABLE."""
+    if age_ms > bound_ms:
+        return "STALE"
+    if age_ms > ttl_ms:
+        return "REQUIRED"
+    return "AVOIDABLE"
+
+
 def percentile(values, p):
     """Nearest-rank percentile."""
     if not values:
@@ -297,12 +307,7 @@ def main() -> None:
             classes["NO_MID_READ"].append((fid, None))
             continue
         age = max(ages)
-        if age > bound_ms:
-            classes["STALE"].append((fid, age))
-        elif age > ttl_ms:
-            classes["REQUIRED"].append((fid, age))
-        else:
-            classes["AVOIDABLE"].append((fid, age))
+        classes[classify_mid_age(age, ttl_ms, bound_ms)].append((fid, age))
 
     print("MEASURE:: burst=%d fills, workers=%d, read=%.0f ms, order=%.0f ms, scale=%.2f"
           % (FILLS, core.hot_send_workers, READ_S * 1000, ORDER_S * 1000, TIME_SCALE))
