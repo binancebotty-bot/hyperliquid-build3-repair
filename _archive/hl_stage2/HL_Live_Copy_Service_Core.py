@@ -4112,7 +4112,12 @@ class IntentBuilder:
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
-        if lifecycle == "EXIT":
+        if lifecycle == "EXIT" and (fill.raw or {}).get("converge_reason") and (fill.raw or {}).get("startPosition") is None:
+            # A converge close is a full close of the engine sleeve by construction: the leader is flat or already on the
+            # other side, so there is no reduction fraction to establish. Closes are never blocked for a missing fraction.
+            copy_size = min(abs(before), round(abs(fill.size), 8))
+            copy_notional = copy_size * fill.price
+        elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
             if raw_start is None:
                 return Intent(
