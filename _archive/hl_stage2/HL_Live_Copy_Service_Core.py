@@ -3363,6 +3363,8 @@ class DedupeStore:
     def release_leader(self, fill_id: str) -> None:
         """Offer the fill again (nothing reached the exchange): forget it everywhere, including the persist queue."""
         with self._lock:
+            if fill_id not in self._pending_leader:  # confirmed: its intent is on record, so it is never offered again
+                return
             self.processed.discard(fill_id)
             self._pending_leader.discard(fill_id)
             try:
@@ -9518,6 +9520,7 @@ class LiveCopyCore:
             self.sender.warm_exchange_client()
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
+        self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
         self.intent_builder.resting_exposure = self.sender.resting_entry_exposure
@@ -10413,6 +10416,8 @@ class LiveCopyCore:
                 self.audit.append_order_intent(_built)
         # the intents are durably on record: only now is the leader fill id persisted (once, before any send).
         self.dedupe.confirm_leader(fill.leader_fill_id)
+        # from here the fill is owned by its intent: an error after this point must not release it for a re-offer
+        self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
