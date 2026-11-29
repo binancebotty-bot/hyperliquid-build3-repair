@@ -312,6 +312,16 @@ class ExitIdPersistence(unittest.TestCase):
         restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
         self.assertEqual(sent, [], "the durable send row owns the close: no second send")
 
+    def test_a_flip_sends_its_replacement_entry_in_the_same_pass_as_the_close(self):
+        # the close and its replacement entry belong to one first pass: neither may be refused as a replay
+        w, fid, sent, rows = "0x" + "b" * 40, "flip-normal-1", [], []
+        d = Path(tempfile.mkdtemp(prefix="flipnormal_"))
+        core = make_core(d, sent, w, 10.0, rows=rows)
+        core._process_leader_fill_inner(flip_fill(fid, w), None, "")
+        self.assertEqual(sent, [("SELL", 10.0, True), ("SELL", 0.12, False)],
+                         f"the close and its replacement entry are both sent: {sent}")
+        self.assertEqual([k.get("terminal_state") for _a, k in rows], [], "nothing is refused on a first pass")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ExitIdPersistence)
