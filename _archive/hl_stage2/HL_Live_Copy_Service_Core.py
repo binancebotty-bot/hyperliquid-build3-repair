@@ -6215,8 +6215,9 @@ class SenderGateway:
                 notes=f"severity=CRITICAL; {reason}; held for {age_ms / 1000:.1f}s (limit {max_sec:g}s)")
         return False, "ADD_HELD_PENDING_CLOSE"
 
-    def _fetch_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
-        """(bid levels, ask levels) of the coin's L2 book, cached ~1s. None when the book cannot be read."""
+    def _refresh_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
+        """Read the coin's L2 book into the cache. Called from prewarm (before the intent is written), never from the
+        send window. Refreshes when the cached entry is older than 1 s. A failed read is not cached."""
         key = str(coin or "").strip()
         if not key or (BOOK_SIDES_FETCHER is None and (requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False))):
             return None  # mock sends never touch the network
@@ -6241,15 +6242,22 @@ class SenderGateway:
         cache[key] = (now, sides)
         return sides
 
+    def _cached_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
+        """Cache-only read for the send window: no network. None when there is no entry or it is older than 5 s."""
+        hit = self.__dict__.get("_book_sides_cache", {}).get(str(coin or "").strip())
+        if not hit or utc_now_ms() - hit[0] > 5000:
+            return None
+        return hit[1]
+
     def _one_sided_book_block(self, intent: Intent) -> str:
         """Non-empty reason when an ENTRY/ADD must not be sent because the coin's book has no bids or no asks.
         Never applied to closes/exits (callers only ask for ENTRY/ADD). An unreadable book is not treated as
         one-sided: the normal send path decides. HL_LIVE_ONE_SIDED_BOOK_GUARD=0 disables."""
         if not bval(os.getenv("HL_LIVE_ONE_SIDED_BOOK_GUARD"), True):
             return ""
-        sides = self._fetch_book_sides(intent.fill.coin)
+        sides = self._cached_book_sides(intent.fill.coin)  # cache only: prewarm refreshes it before the intent
         if sides is None:
-            return ""
+            return ""  # no fresh book on record: allowed, as c0fa1d1f does for a failed fetch
         bids, asks = sides
         if bids > 0 and asks > 0:
             return ""
@@ -9703,6 +9711,11 @@ class LiveCopyCore:
                 except Exception as exc:
                     log_error("liq_parity_prewarm", exc)
             parity_warm = _PREWARM_POOL.submit(_warm_parity)
+        if not local_block and not _fill_dir(fill).startswith(("close", "liquidat")):
+            try:
+                self.sender._refresh_book_sides(fill.coin)  # the one-sided guard reads this cache in the send window
+            except Exception as exc:
+                log_error("book_side_prewarm", exc)
         self.intent_builder.prewarm(fill, local_block=local_block)
         if parity_warm is not None:
             parity_warm.result()

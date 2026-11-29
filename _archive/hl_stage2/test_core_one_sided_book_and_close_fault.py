@@ -45,7 +45,8 @@ class Base(unittest.TestCase):
         s._append_local_block_reconciliation = lambda i, st, d: rows.append(("BLOCK", st, d))
         s._fresh_exchange_net = lambda _c: None
         s.audit = SimpleNamespace(append_reconciliation=lambda *a, **kw: rows.append(("AUDIT", a, kw)))
-        s._fetch_book_sides = lambda _coin: book
+        # the guard reads the cache only; prewarm fills it. Seed it as a fresh entry for BTC.
+        s.__dict__["_book_sides_cache"] = {"BTC": (c.utc_now_ms(), book)}
         return s, rows
 
     def send(self, s, intent):
@@ -86,12 +87,12 @@ class OneSidedBookTest(Base):
         with patch.dict(os.environ, {"HL_LIVE_ONE_SIDED_BOOK_GUARD": "0", "HL_LIVE_MOCK_SEND": "1"}):
             self.assertEqual(s.send_if_allowed(make_intent()), (True, "MOCK_ORDER_SENT"))
 
-    def test_book_fetch_counts_levels(self):
+    def test_refresh_book_counts_levels(self):
         s, _ = self.sender()
-        del s.__dict__["_fetch_book_sides"]
+        s.__dict__["_book_sides_cache"] = {}
         resp = SimpleNamespace(json=lambda: {"levels": [[{"px": "1"}], []]})
         with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "0"}), patch.object(c.requests, "post", return_value=resp):
-            self.assertEqual(s._fetch_book_sides("BTC"), (1, 0))
+            self.assertEqual(s._refresh_book_sides("BTC"), (1, 0))
 
 
 class CloseFaultTest(Base):
