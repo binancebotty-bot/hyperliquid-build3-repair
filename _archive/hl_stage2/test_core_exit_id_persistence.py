@@ -3,7 +3,7 @@ that never reached the exchange and never replays one that did. The DedupeStore 
 only the exchange call, the audit files, the prewarm reads and (T3 only) the ledger lifecycle are stubbed.
 Run (from _archive/hl_stage2): python -u test_core_exit_id_persistence.py
 """
-import json, os, tempfile, threading, unittest
+import csv, json, os, tempfile, threading, unittest
 from pathlib import Path
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env",
                    "HL_LIVE_SCOPE_SWEEP_THREAD": "0"})
@@ -14,7 +14,7 @@ class CrashNow(BaseException):
     """The process dies here: not an Exception, so no handler inside the engine catches it."""
 
 
-def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refusal="", refuse_lifecycles=()):
+def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refusal="", refuse_lifecycles=(), rows=None):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir: calling it again with the same dir is the
     restarted process. Only I/O boundaries (exchange, audit, prewarm) are stubbed."""
     cfg = c.ConfigManager()
@@ -37,7 +37,9 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
 
     class Audit:
         def append_order_intent(self, _intent): pass
-        def append_reconciliation(self, *_a, **_k): pass
+        def append_reconciliation(self, *a, **k):
+            if rows is not None:
+                rows.append((a, k))
         def has_fill_row(self, _f): return True
 
     class Sender:
@@ -48,6 +50,10 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
             if crash_at == "send_after_call":  # the order call was made, then the reply plumbing raised
                 intent.exchange_touched = True
                 raise RuntimeError("exchange call made, then the reply raised")
+            if crash_at == "kill_after_call":  # the order call was made, the process died before the confirm
+                intent.exchange_touched = True
+                record_send_attempt(intent.fill.leader_fill_id, intent.copy_side, intent.reduce_only_intended)
+                raise CrashNow()
             if refusal and (not refuse_lifecycles or c.classify_send_lifecycle(intent) in refuse_lifecycles):
                 return False, refusal  # refused before the exchange: no order was placed
             sent.append((intent.copy_side, intent.copy_size, intent.reduce_only_intended))
@@ -71,6 +77,13 @@ def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at="", refu
     core._idem_lock = threading.Lock()
     core._idem_accepted = set()
     core._idem_duplicate_audited = set()
+    core._attempted_orders = set()
+    for _row in c.iter_csv_rows(c.SEND_ATTEMPTS_CSV):  # the durable record the startup seeding reads
+        _afid = str(_row.get("leader_fill_id") or "").strip()
+        if _afid:
+            core._idem_accepted.add(_afid)
+            core._attempted_orders.add((_afid, str(_row.get("side") or "").strip().upper(),
+                                        str(_row.get("reduce_only_sent") or "").strip().lower() in {"true", "1"}))
     core._prewarm_with_parity = lambda *_a: None
     core._read_fills_of_withdrawn_limits = lambda *_a: None
     core._apply_fills_of_withdrawn_limits = lambda *_a: None
@@ -81,6 +94,24 @@ def flip_fill(fid, wallet):
     """The leader flips: one fill closes the 10 long and opens the opposite side (close intent, then entry)."""
     return c.LeaderFill(fid, wallet, "BTC", "SELL", 100.0, 16.0, c.utc_now_ms(), "TEST", 0,
                         {"startPosition": "10", "dir": "Close Long"})
+
+
+def record_send_attempt(fid, side, reduce_only):
+    """The send_attempts row the real sender writes before the physical call (T1a pending_send)."""
+    path = Path(c.SEND_ATTEMPTS_CSV)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = not path.exists() or path.stat().st_size == 0
+    with path.open("a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["leader_fill_id", "side", "reduce_only_sent"])
+        if header:
+            w.writeheader()
+        w.writerow({"leader_fill_id": fid, "side": side, "reduce_only_sent": "True" if reduce_only else "False"})
+
+
+def flip_cross_fill(fid, wallet):
+    """The reviewer's flip-cross reproduction: one SELL closes a 2 long and opens the other way."""
+    return c.LeaderFill(fid, wallet, "BTC", "SELL", 100.0, 16.0, c.utc_now_ms(), "TEST", 0,
+                        {"startPosition": "2", "dir": "Close Long"})
 
 
 def exit_fill(fid, wallet):
@@ -248,6 +279,38 @@ class ExitIdPersistence(unittest.TestCase):
         opens = [s for s in sent if not s[2]]
         self.assertEqual(len(closes), 1, f"the refused close is replayed exactly once: {sent}")
         self.assertEqual(opens, [], f"the sent entry is never re-sent: {sent}")
+
+    def test_flip_replay_with_a_flipped_sleeve_never_resends_the_entry_or_sends_an_add(self):
+        # reviewer reproduction: PASS1 sleeve +2 (close refused, entry sent and recorded), PASS2 sleeve -4
+        w, fid, sent, rows = "0x" + "9" * 40, "flip-cross-1", [], []
+        d = Path(tempfile.mkdtemp(prefix="flipcross_"))
+        first = make_core(d, sent, w, 2.0, refusal="SEND_BLOCKED_SENDER_KEY_NOT_VALID",
+                          refuse_lifecycles=("EXIT", "REDUCE"), rows=rows)
+        first._process_leader_fill_inner(flip_cross_fill(fid, w), None, "")
+        self.assertEqual(sent, [("SELL", 0.12, False)], "PASS1: the close is refused, only the entry is sent")
+        first.dedupe.flush_jsonl()
+        sent.clear()
+        rows.clear()
+        restarted = make_core(d, sent, w, -4.0, rows=rows)
+        restarted._process_leader_fill_inner(flip_cross_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "PASS2: no second entry and no add for an order already on record")
+        states = {k.get("terminal_state") for _a, k in rows}
+        self.assertTrue(states & {"ORDER_ALREADY_ON_RECORD", "CLOSE_REPLAY_REFUSED_NOT_REDUCE_ONLY"},
+                        f"the refused order is recorded: {rows}")
+        self.assertIn(fid + "#sell#entry", confirmed_ids(d), "the entry order key is durable and role-based")
+
+    def test_crash_after_the_call_before_the_settle_never_sends_again(self):
+        # the pending_send row is written before the call, so a restart can tell the order may exist
+        w, fid, sent = "0x" + "a" * 40, "exit-durable-1", []
+        d = Path(tempfile.mkdtemp(prefix="exitdurable_"))
+        first = make_core(d, sent, w, 10.0, crash_at="kill_after_call")
+        with self.assertRaises(CrashNow):
+            first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "the process died at the call")
+        self.assertNotIn(fid, confirmed_ids(d), "no dedupe confirm was written before the crash")
+        restarted = make_core(d, sent, w, 10.0)  # seeds from send_attempts.csv, as the real startup does
+        restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "the durable send row owns the close: no second send")
 
 
 if __name__ == "__main__":
