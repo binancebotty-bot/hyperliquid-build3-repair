@@ -30,14 +30,34 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertTrue(intent.reduce_only_intended)
         self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
 
-    def test_missing_start_position_skips_reduction(self):
-        builder = self.setup_builder(10.0)
-        fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
-                            {"dir": "Close Long"})
+    def test_missing_exit_start_position_closes_engine_sleeve_reduce_only(self):
+        for build_all in (False, True):
+            with self.subTest(build_all=build_all):
+                builder = self.setup_builder(10.0)
+                fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
+                                    {"dir": "Close Long"})
+                intent = builder.build_all(fill)[0] if build_all else builder.build(fill)
+                self.assertEqual(intent.decision, "EXIT_ALLOWED")
+                self.assertEqual(intent.copy_size, 10.0)
+                self.assertTrue(intent.reduce_only_intended)
+                self.assertTrue(intent.send_allowed)
+                self.assertIn("CLOSE_SIZE_FALLBACK_INVALID_START_POSITION", intent.notes)
+
+    def test_exit_fallback_never_closes_more_than_engine_sleeve(self):
+        builder = self.setup_builder(3.0)
+        fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 9.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "NaN", "dir": "Close Long"})
         intent = builder.build(fill)
-        self.assertEqual(intent.decision, "UNRESOLVED")
+        self.assertEqual(intent.copy_size, 3.0)
+        self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
+
+    def test_exit_fallback_with_no_engine_sleeve_closes_nothing(self):
+        builder = self.setup_builder(0.0)
+        fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
+                            {"startPosition": "NaN", "dir": "Close Long"})
+        intent = builder.build(fill)
         self.assertEqual(intent.copy_size, 0.0)
-        self.assertFalse(intent.reduce_only_intended)
+        self.assertFalse(intent.send_allowed)
 
     def test_reduction_never_crosses_zero(self):
         builder = self.setup_builder(3.0)

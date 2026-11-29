@@ -4242,17 +4242,7 @@ class IntentBuilder:
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
-            if raw_start is None:
-                return Intent(
-                    intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
-                    fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
-                    wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
-                    reason="UNRESOLVED: reduction fraction unavailable; startPosition missing",
-                    sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
-                    wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
-                    reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
-                    notes="lifecycle=EXIT;UNRESOLVED_START_POSITION",
-                )
+            # A missing startPosition parses to NaN and takes the same reduce-only sleeve fallback as a malformed one.
             leader_start = _parse_leader_start(raw_start)
             if not math.isfinite(leader_start):
                 # The EXIT lifecycle is already proven by the owned sleeve and closing side. Without a usable
