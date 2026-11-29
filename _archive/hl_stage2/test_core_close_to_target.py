@@ -60,6 +60,15 @@ check("SHORT_SLEEVE_BUY_CLOSE", plan("BUY", 10, -10, -10, min_ok=OK) == (True, 1
 check("PURE_REDUCTION_OPPOSING_WITHIN_NET_REDUCE_ONLY", plan("SELL", 5, 20, 20, min_ok=OK) == (True, 5.0, ""))
 check("OVERSIZED_CLOSE_PRESERVES_NETTING_BEHAVIOR", plan("SELL", 12, 0, 8, min_ok=OK) == (False, 12.0, ""))
 check("SAME_SIDE_CLOSE_PRESERVES_EXISTING_BEHAVIOR", plan("BUY", 5, 20, 10, min_ok=OK) == (False, 5.0, ""))
+# ---- Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z "WE COPY THE LEADER"), pinned exactly ----
+# "A close sends the fill-proven owned size, NOT clamped to the exchange net. Unreadable net: re-read once, then send
+#  the owned size, not reduce-only. Readable flat net: send nothing."
+check("LINE9_OWNED_SIZE_NOT_CLAMPED_TO_EXCHANGE_NET", plan("SELL", 10, 10, 4, min_ok=OK) == (False, 10.0, ""),
+      str(plan("SELL", 10, 10, 4, min_ok=OK)))
+check("LINE9_READABLE_FLAT_NET_SENDS_NOTHING", plan("SELL", 10, 10, 0.0, min_ok=OK)[1] == 0.0)
+check("LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, readable=False) == (False, 10.0, ""),
+      str(plan("SELL", 10, 10, 10, readable=False)))
+
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
 raise SystemExit(1 if failed else 0)
