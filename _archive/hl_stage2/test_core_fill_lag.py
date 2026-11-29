@@ -180,10 +180,13 @@ def main() -> None:
     gate = threading.Event()
     blocked = threading.Event()
 
-    def stuck_integrity(*a, **k):
+    # The integrity write now runs on its own status worker, so it no longer holds the cycle. A synchronous step at
+    # the top of run_cycle stands in for the stuck cycle: the cycle blocks there and the copy thread must still own fills.
+    def stuck_cycle_step(*a, **k):
         blocked.set()
         gate.wait(60)
-    c.write_live_integrity_status = stuck_integrity
+    _real_refresh_universe = new.sender.refresh_asset_universe
+    new.sender.refresh_asset_universe = stuck_cycle_step
     cyc = threading.Thread(target=lambda: new.run_cycle(use_source_csv=False, poll_live=False, poll_copy=False), daemon=True)
     cyc.start()
     blocked.wait(30)
@@ -196,6 +199,7 @@ def main() -> None:
           and str(oid1) in {r.get("exchange_order_id") for r in c.read_csv_rows(c.LIVE_FILLS_CSV)})
     gate.set()
     cyc.join(30)
+    new.sender.refresh_asset_universe = _real_refresh_universe
     c.write_live_integrity_status = heavy_integrity
 
     # ---- D2: no exchange read while a send worker holds the send lock ---------------------------------------------
@@ -267,6 +271,8 @@ def main() -> None:
     # ---- S: state write keeps the copy thread's fields; export while adding is safe -----------------------------
     before = c.load_json(c.COPY_POLL_STATE_FILE, {})
     new.state_writer.write(c.CycleSummary(), new.dedupe, new.cfg)
+    # the cycle state write runs on the status worker: wait for it, or the checks read the file before it lands
+    assert new.state_writer._worker.join_until(time.monotonic() + 10), 'state write did not finish'
     check("S1_CYCLE_STATE_WRITE_KEEPS_COPY_CURSOR_AND_LAG_RECORD",
           c.load_json(c.COPY_POLL_STATE_FILE, {}) == before
           and c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_copy_poll_ms") == before.get("last_copy_poll_ms"))
