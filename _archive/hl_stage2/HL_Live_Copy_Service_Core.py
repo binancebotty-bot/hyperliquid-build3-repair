@@ -10674,6 +10674,10 @@ class LiveCopyCore:
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         _exit_all_owned = True  # an exit fill is done only when every one of its orders is on record
+        # orders of this fill that were already on record BEFORE this pass: only those are replays, so only they
+        # can be refused as a non-reduce-only rebuild (a first pass sends its own close and its own entry)
+        _prior_orders = {self._order_dedupe_key(fill, _i.copy_side, _ro) for _i in intents
+                         for _ro in (True, False)} & self.dedupe.processed
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
@@ -10704,7 +10708,7 @@ class LiveCopyCore:
                     self.dedupe.accept_leader(_ikey)
                     self.dedupe.confirm_leader(_ikey)  # the durable send row owns it: record that ownership
                 continue
-            if (self._order_dedupe_key(fill, intent.copy_side, True) in self.dedupe.processed
+            if (self._order_dedupe_key(fill, intent.copy_side, True) in _prior_orders
                     and not intent.reduce_only_intended):
                 # this fill's close is on record: a rebuilt non-reduce-only order for it would add to the position
                 self._row_order_refused(fill, intent, "CLOSE_REPLAY_REFUSED_NOT_REDUCE_ONLY",
