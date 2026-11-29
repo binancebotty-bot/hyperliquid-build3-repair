@@ -152,6 +152,8 @@ def main() -> None:
 
     c.MIDS_FETCHER = slow("mids", lambda _p: dict(MIDS))
     c.LEADER_MIDS_FETCHER = slow("leader_mids", lambda _p: dict(MIDS))
+    # every ENTRY/ADD one-sided book check reads the coin book through the bench's instrumented fetcher
+    c.BOOK_SIDES_FETCHER = slow("l2Book", lambda _p: (3, 3))
     c.EXPOSURE_FETCHER = slow("exposure", lambda p: [] if p.get("type") == "perpDexs" else dict(EXP_PAYLOAD))
     c.LEADER_FETCHER = slow("leader", lambda p: [] if p.get("type") == "perpDexs" else dict(EXP_PAYLOAD))
 
