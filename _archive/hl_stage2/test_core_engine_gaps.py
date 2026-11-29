@@ -68,9 +68,10 @@ def main() -> None:
 
     seq = [0]
 
-    def fill(side="BUY", price=100.0, size=1.0):
+    def fill(side="BUY", price=100.0, size=1.0, start=None):
         seq[0] += 1
-        return c.LeaderFill(f"g{seq[0]}", LEADER, "BTC", side, price, size, c.utc_now_ms(), "TEST")
+        raw = {} if start is None else {"startPosition": str(start)}
+        return c.LeaderFill(f"g{seq[0]}", LEADER, "BTC", side, price, size, c.utc_now_ms(), "TEST", 0, raw)
 
     # ---- O: one physical order site -------------------------------------------------------
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
@@ -113,7 +114,7 @@ def main() -> None:
     real_place = gw._place_order
     gw._place_order = lambda *a, **k: used.append(a[5]) or real_place(*a, **k)
     config()
-    intent = c.IntentBuilder(c.ConfigManager(), gw.ledger).build(fill("SELL"))
+    intent = c.IntentBuilder(c.ConfigManager(), gw.ledger).build(fill("SELL", start=1.0))  # leader flat: the close is provable
     fake = FakeExchange()
     os.environ["HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"] = "0"
     gw.cfg.master_switch_now = lambda: True   # sending on: a standing close is never placed while it is off (run 4)
@@ -207,7 +208,7 @@ def main() -> None:
           and "leader equity unavailable" in i.reason, f"{i.copy_notional} {i.decision} {i.reason}")
     led = c.ManualLedger(path=tmp / "e3.json")
     led.sleeve(LEADER, "BTC")["signed_size"] = 3.0
-    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", price=100.0, size=1000.0))
+    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", price=100.0, size=1000.0, start=1000.0))
     check("E3_FULL_CLOSE_STILL_ALLOWED_WITHOUT_EQUITY", i.decision == "EXIT_ALLOWED" and abs(i.copy_size - 3.0) < 1e-9,
           f"{i.decision} {i.copy_size}")
     requests.post = offline
