@@ -182,7 +182,7 @@ class ProportionalReductionRegression(unittest.TestCase):
         core._read_fills_of_withdrawn_limits = lambda *_args: None
         core._apply_fills_of_withdrawn_limits = lambda *_args: None
         core._send_lock = type("Lock", (), {"__enter__": lambda _s: None, "__exit__": lambda *_a: None})()
-        result = core._handle_leader_fill(fill, None, "", "guard", [], False, set())
+        result = core._process_leader_fill_inner(fill, None, "")
         self.assertEqual(close_open, [("persist", True), ("persist", False)])
         self.assertEqual(sent, [True, False])
 
