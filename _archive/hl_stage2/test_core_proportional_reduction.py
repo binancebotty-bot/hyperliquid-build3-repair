@@ -30,34 +30,14 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertTrue(intent.reduce_only_intended)
         self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
 
-    def test_missing_exit_start_position_closes_engine_sleeve_reduce_only(self):
-        for build_all in (False, True):
-            with self.subTest(build_all=build_all):
-                builder = self.setup_builder(10.0)
-                fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
-                                    {"dir": "Close Long"})
-                intent = builder.build_all(fill)[0] if build_all else builder.build(fill)
-                self.assertEqual(intent.decision, "EXIT_ALLOWED")
-                self.assertEqual(intent.copy_size, 10.0)
-                self.assertTrue(intent.reduce_only_intended)
-                self.assertTrue(intent.send_allowed)
-                self.assertIn("CLOSE_SIZE_FALLBACK_INVALID_START_POSITION", intent.notes)
-
-    def test_exit_fallback_never_closes_more_than_engine_sleeve(self):
-        builder = self.setup_builder(3.0)
-        fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 9.0, c.utc_now_ms(), "TEST", 0,
-                            {"startPosition": "NaN", "dir": "Close Long"})
-        intent = builder.build(fill)
-        self.assertEqual(intent.copy_size, 3.0)
-        self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
-
-    def test_exit_fallback_with_no_engine_sleeve_closes_nothing(self):
-        builder = self.setup_builder(0.0)
+    def test_missing_start_position_skips_reduction(self):
+        builder = self.setup_builder(10.0)
         fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
-                            {"startPosition": "NaN", "dir": "Close Long"})
+                            {"dir": "Close Long"})
         intent = builder.build(fill)
+        self.assertEqual(intent.decision, "UNRESOLVED")
         self.assertEqual(intent.copy_size, 0.0)
-        self.assertFalse(intent.send_allowed)
+        self.assertFalse(intent.reduce_only_intended)
 
     def test_reduction_never_crosses_zero(self):
         builder = self.setup_builder(3.0)
@@ -73,10 +53,29 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertEqual(full.copy_size, 10.0)
         self.assertTrue(full.reduce_only_intended)
 
-    def test_malformed_exit_start_position_falls_back_to_full_reduce_only_close(self):
+    def flat_exit(self, builder, start_position, leader_size, raw_extra=None, side="SELL"):
+        raw = {"startPosition": start_position, "dir": "Close Long"}
+        raw.update(raw_extra or {})
+        fill = c.LeaderFill("bad-exit", W, "BTC", side, 100.0, leader_size, c.utc_now_ms(), "TEST", 0, raw)
+        return builder.build(fill)
+
+    def test_malformed_exit_start_position_without_flat_proof_stays_fail_closed(self):
         for start_position in ("not-a-position", "NaN", "inf", 10**400, True, {}, []):
             with self.subTest(start_position=repr(start_position)):
-                intent = self.intent(self.setup_builder(10.0), start_position, 2.0)
+                intent = self.flat_exit(self.setup_builder(10.0), start_position, 2.0)
+                self.assertEqual(intent.decision, "UNRESOLVED")
+                self.assertEqual(intent.copy_size, 0.0)
+                self.assertFalse(intent.send_allowed)
+                self.assertFalse(intent.reduce_only_intended)
+                self.assertIn("UNRESOLVED_START_POSITION", intent.notes)
+
+    def test_leader_flat_with_bad_start_closes_engine_sleeve_reduce_only(self):
+        for build_all in (False, True):
+            with self.subTest(build_all=build_all):
+                builder = self.setup_builder(10.0)
+                fill = c.LeaderFill("flat-exit", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
+                                    {"startPosition": "NaN", "dir": "Close Long", "leader_flat": True})
+                intent = builder.build_all(fill)[0] if build_all else builder.build(fill)
                 self.assertEqual(intent.decision, "EXIT_ALLOWED")
                 self.assertEqual(intent.copy_size, 10.0)
                 self.assertEqual(intent.copy_notional, 1000.0)
@@ -84,29 +83,40 @@ class ProportionalReductionRegression(unittest.TestCase):
                 self.assertTrue(intent.send_allowed)
                 self.assertIn("CLOSE_SIZE_FALLBACK_INVALID_START_POSITION", intent.notes)
 
-    def test_huge_exit_start_position_falls_back_in_build_and_build_all(self):
-        for build_all in (False, True):
-            with self.subTest(build_all=build_all):
-                builder = self.setup_builder(10.0)
-                fill = c.LeaderFill("huge-exit", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0,
-                                    {"startPosition": 10**400, "dir": "Close Long"})
-                intent = (builder.build_all(fill)[0] if build_all else builder.build(fill))
-                self.assertEqual(intent.decision, "EXIT_ALLOWED")
-                self.assertEqual(intent.copy_size, 10.0)
-                self.assertTrue(intent.reduce_only_intended)
-                self.assertTrue(intent.send_allowed)
+    def test_leader_position_after_zero_is_a_flat_proof(self):
+        fill_raw = {"startPosition": 10**400, "dir": "Close Long", "leader_position_after": "0"}
+        fill = c.LeaderFill("flat-after", W, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0, fill_raw)
+        intent = self.setup_builder(10.0).build(fill)
+        self.assertEqual(intent.decision, "EXIT_ALLOWED")
+        self.assertEqual(intent.copy_size, 10.0)
 
-    def test_exit_boolean_start_position_with_partial_fill_closes_full_sleeve(self):
+    def test_partial_reduction_with_bad_start_sends_nothing_and_flags_the_intent(self):
+        intent = self.flat_exit(self.setup_builder(10.0), "NaN", 0.5)
+        self.assertEqual(intent.decision, "UNRESOLVED")
+        self.assertEqual(intent.copy_size, 0.0)
+        self.assertFalse(intent.send_allowed)
+        self.assertIn("UNRESOLVED_START_POSITION", intent.notes)
+
+    def test_leader_flat_fallback_never_closes_more_than_engine_sleeve(self):
+        intent = self.flat_exit(self.setup_builder(3.0), "NaN", 9.0, {"leader_flat": True})
+        self.assertEqual(intent.copy_size, 3.0)
+        self.assertLessEqual(intent.copy_size, abs(intent.wallet_position_before))
+
+    def test_leader_flat_fallback_with_no_engine_sleeve_closes_nothing(self):
+        intent = self.flat_exit(self.setup_builder(0.0), "NaN", 2.0, {"leader_flat": True})
+        self.assertEqual(intent.copy_size, 0.0)
+        self.assertFalse(intent.send_allowed)
+
+    def test_exit_boolean_start_position_without_flat_proof_stays_fail_closed(self):
         for build_all in (False, True):
             with self.subTest(build_all=build_all):
                 builder = self.setup_builder(10.0)
                 fill = c.LeaderFill("bool-exit", W, "BTC", "SELL", 100.0, 0.5, c.utc_now_ms(), "TEST", 0,
                                     {"startPosition": True, "dir": "Close Long"})
                 intent = (builder.build_all(fill)[0] if build_all else builder.build(fill))
-                self.assertEqual(intent.decision, "EXIT_ALLOWED")
-                self.assertEqual(intent.copy_size, 10.0)
-                self.assertTrue(intent.reduce_only_intended)
-                self.assertTrue(intent.send_allowed)
+                self.assertEqual(intent.decision, "UNRESOLVED")
+                self.assertEqual(intent.copy_size, 0.0)
+                self.assertFalse(intent.reduce_only_intended)
 
     def test_every_malformed_start_position_shape_opens_fail_closed(self):
         builder = self.setup_builder(0.0)

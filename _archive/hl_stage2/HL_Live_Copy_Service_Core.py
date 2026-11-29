@@ -716,6 +716,21 @@ def fnum(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _leader_flat_proven(fill) -> bool:
+    """True only when the fill itself carries proof that the leader is flat after it."""
+    raw = fill.raw or {}
+    if raw.get("leader_flat") is True:
+        return True
+    after = raw.get("leader_position_after")
+    if after is None or isinstance(after, bool):
+        return False
+    try:
+        value = float(after)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(value) and abs(value) <= POSITION_EPSILON
+
+
 def _parse_leader_start(value: Any) -> float:
     if isinstance(value, bool):
         return math.nan
@@ -4242,11 +4257,33 @@ class IntentBuilder:
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
-            # A missing startPosition parses to NaN and takes the same reduce-only sleeve fallback as a malformed one.
+            if raw_start is None:
+                return Intent(
+                    intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                    fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                    wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
+                    reason="UNRESOLVED: reduction fraction unavailable; startPosition missing",
+                    sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
+                    wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
+                    reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                    notes="lifecycle=EXIT;UNRESOLVED_START_POSITION",
+                )
             leader_start = _parse_leader_start(raw_start)
             if not math.isfinite(leader_start):
-                # The EXIT lifecycle is already proven by the owned sleeve and closing side. Without a usable
-                # startPosition the reduction fraction is unknowable, so close that sleeve in full, reduce-only.
+                if not _leader_flat_proven(fill):
+                    # Without a usable startPosition the reduction fraction is unknown. Only a fill that proves the
+                    # leader is flat may close the engine sleeve; otherwise stay fail-closed for reconcile/converge.
+                    return Intent(
+                        intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                        fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                        wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
+                        reason="UNRESOLVED: reduction fraction unavailable; startPosition malformed",
+                        sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
+                        wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
+                        reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                        notes="lifecycle=EXIT;UNRESOLVED_START_POSITION",
+                    )
+                # The fill proves the leader is flat, so the whole engine sleeve closes, reduce-only.
                 copy_size = abs(before)
                 copy_notional = copy_size * fill.price
                 close_size_fallback = True
