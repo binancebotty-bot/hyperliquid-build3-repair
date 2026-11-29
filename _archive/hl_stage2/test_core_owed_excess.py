@@ -1,6 +1,7 @@
-"""Owed excess of an owned close above a readable net (coordinator 23:48Z): the net part is sent reduce-only, the excess
-is never sent, and nothing is left long. Run from _archive/hl_stage2: HL_LIVE_ENV_FILE=/nonexistent python -u test_core_owed_excess.py"""
-import os, sys, math
+"""Owed excess of an owned close above a readable net (line 18 split, coordinator 23:53Z). Each case asserts the EXCHANGE net
+after the sends and the ledger after the repair. Run from _archive/hl_stage2: HL_LIVE_ENV_FILE=/nonexistent python -u test_core_owed_excess.py"""
+import os, sys, tempfile
+from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import HL_Live_Copy_Service_Core as c
@@ -10,47 +11,86 @@ def check(n, ok, d=""):
     R.append((n, bool(ok))); print(("PASS" if ok else "FAIL"), n, d); print("RESULT::%s_%s" % (n, "PASS" if ok else "FAIL"))
 
 OK = lambda s: True
+A = "0x" + "a" * 40          # the leader whose close we are sizing
+D = "0x" + "d" * 40          # another leader sharing the coin
+c.USER_WALLET = "0x" + "c" * 40
+TMP = Path(tempfile.mkdtemp())
+_n = [0]
 
-def make(ex_net, owed_log, ledger_data=None):
-    me = SimpleNamespace(ledger=SimpleNamespace(coin_net=lambda k: ex_net, data=ledger_data or {}),
-                         cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
-    me._reduce_only_for_intent = lambda i: True
-    me._fresh_exchange_net = lambda coin: ex_net
-    me._floor_wire_size = lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d
-    me._owe_close_excess = lambda intent, ex, net_part, excess: owed_log.append((ex, net_part, excess))
-    return me
+def world(sleeves, net):
+    """A real ledger with the given {wallet: signed_size} sleeves on BTC, and an exchange net the test moves."""
+    _n[0] += 1
+    led = c.ManualLedger(path=TMP / ("l%d.json" % _n[0]))
+    for w, size in sleeves.items():
+        led.sleeve(w, "BTC")["signed_size"] = size
+    led._recompute_net(led.data)
+    gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    st = {"net": net}
+    gw._fresh_exchange_net = lambda coin: st["net"]
+    return gw, led, st
 
-def intent(side, size, wallet="0xabc"):
-    return SimpleNamespace(fill=SimpleNamespace(leader_wallet=wallet, coin="RESOLV"), copy_side=side, copy_size=size,
-                           notes="", reason="REDUCE", wallet_position_before=size, intent_id="owed")
+def it(side, size, wallet=A):
+    return SimpleNamespace(fill=SimpleNamespace(leader_wallet=wallet, coin="BTC", leader_fill_id="lf-owed"), leader_fill_id="lf-owed", copy_side=side, copy_size=size,
+                           notes="", reason="REDUCE", wallet_position_before=size, intent_id="owed-%s-%s" % (side, size),
+                           reduce_only_intended=True)
 
-def plan(side, size, ex_net, owed_log, ledger_data=None):
-    return c.SenderGateway._close_wire_plan(make(ex_net, owed_log, ledger_data), intent(side, size), size, 2, OK, {}, False)
+def send(gw, side, size, wallet=A):
+    return gw._close_wire_plan(it(side, size, wallet), size, 2, OK, {}, False)
 
-# (1) net 10, owned 12: the capped close sends 10 reduce-only, the account goes flat, the 2 is only ledger over-count
-owed = []
-sent = plan("SELL", 12, 10, owed)
-check("CAP_SENDS_NET_PART_REDUCE_ONLY", sent == (True, 10.0, ""), str(sent))
-check("CAP_EXCESS_RECORDED_AS_OWED_NOT_SENT", owed == [(10, 10.0, 2.0)], str(owed))
-# once that 10 has filled the exchange is flat: any later close of the 2 is held (nothing to close), never sent long
-owed2 = []
-after = plan("SELL", 2, 0.0, owed2)
-check("AFTER_FILL_FLAT_RESIDUAL_CLOSE_SENDS_NOTHING", after[1] == 0.0 and after[2] and owed2 == [], str(after))
+def ours(led, wallet=A):
+    return led.sleeve(wallet, "BTC")["signed_size"]
 
-# (2) other leaders share the coin: the plan sizes from the intent only and never writes any other sleeve
-ledger = {"by_wallet": {"0xabc": {"RESOLV": {"signed_size": 12.0}}, "0xdef": {"RESOLV": {"signed_size": -2.0}}}}
-before = repr(ledger)
-owed3 = []
-shared = plan("SELL", 12, 10, owed3, ledger_data=ledger)
-check("SHARED_COIN_CLOSE_IS_OUR_INTENT_ONLY", shared == (True, 10.0, "") and repr(ledger) == before, str(shared))
-check("SHARED_COIN_OTHER_LEADER_SLEEVE_UNCHANGED", ledger["by_wallet"]["0xdef"]["RESOLV"]["signed_size"] == -2.0)
+# 1) sole sleeve, net 10, owned 12: send 10 reduce-only; the exchange goes flat; the repair clears our phantom 2
+gw, led, st = world({A: 12.0}, 10.0)
+r = send(gw, "SELL", 12)
+check("SOLE_10_12_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
+st["net"] -= r[1]                                   # the 10 fills on the exchange
+check("SOLE_10_12_EXCHANGE_ENDS_FLAT", abs(st["net"]) < 1e-9, str(st["net"]))
+led.sleeve(A, "BTC")["signed_size"] = 12.0 - r[1]; led._recompute_net(led.data)   # the fill is matched: our sleeve is 2
+rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "owed excess")
+check("SOLE_10_12_REPAIR_CLEARS_PHANTOM_2", abs(ours(led)) < 1e-9 and bool(rep), f"ledger={ours(led)} note={rep[:60]}")
 
-# (3) residual of our own sleeve after the leader is flat: the close path sends the readable net, or nothing when flat.
-# converge_once (line 8) queues that residual as an ordinary leader close; the flat-net skip is the case that repairs the
-# ledger. Here the residual is 2 and the exchange still holds 2 (the cap did not fill): it closes reduce-only.
-owed4 = []
-resid = plan("SELL", 2, 2, owed4)
-check("RESIDUAL_OWN_SLEEVE_CLOSES_REDUCE_ONLY_WHEN_NET_HOLDS_IT", resid == (True, 2.0, "") and owed4 == [], str(resid))
+# 2) shared coin: ours +12, another leader -2, exchange +10: the owned 12 goes out not reduce-only and nets to -2
+gw, led, st = world({A: 12.0, D: -2.0}, 10.0)
+r = send(gw, "SELL", 12)
+check("SHARED_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", r == (False, 12.0, ""), str(r))
+st["net"] -= r[1]
+check("SHARED_EXCHANGE_ENDS_AT_OTHER_LEADER_SLEEVE", abs(st["net"] - (-2.0)) < 1e-9, str(st["net"]))
+led.sleeve(A, "BTC")["signed_size"] = 0.0; led._recompute_net(led.data)
+check("SHARED_OTHER_LEADER_SLEEVE_UNTOUCHED", abs(led.sleeve(D, "BTC")["signed_size"] + 2.0) < 1e-9)
+
+# 3) sole, net 10, owned 4: unchanged, reduce-only 4
+gw, led, st = world({A: 4.0}, 10.0)
+r = send(gw, "SELL", 4)
+check("SOLE_10_4_UNCHANGED", r == (True, 4.0, ""), str(r))
+
+# 4) short mirror, sole: ours -12, net -10, BUY 12 -> reduce-only 10; the exchange ends flat
+gw, led, st = world({A: -12.0}, -10.0)
+r = send(gw, "BUY", 12)
+check("SHORT_MIRROR_SOLE_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
+st["net"] += r[1]
+check("SHORT_MIRROR_EXCHANGE_ENDS_FLAT", abs(st["net"]) < 1e-9, str(st["net"]))
+
+# 5) short mirror, shared: ours -12, another leader +2, net -10: BUY 12 goes out as owned size, the exchange ends at +2
+gw, led, st = world({A: -12.0, D: 2.0}, -10.0)
+r = send(gw, "BUY", 12)
+check("SHORT_MIRROR_SHARED_SENDS_OWNED_SIZE", r == (False, 12.0, ""), str(r))
+st["net"] += r[1]
+check("SHORT_MIRROR_SHARED_EXCHANGE_ENDS_AT_OTHER_SLEEVE", abs(st["net"] - 2.0) < 1e-9, str(st["net"]))
+
+# 6) readable flat net sends nothing, sole or shared
+gw, led, st = world({A: 12.0}, 0.0)
+r = send(gw, "SELL", 12)
+check("READABLE_FLAT_SENDS_NOTHING", r[1] == 0.0 and r[2], str(r))
+gw, led, st = world({A: 12.0, D: -2.0}, 0.0)
+r = send(gw, "SELL", 12)
+check("READABLE_FLAT_SHARED_SENDS_NOTHING", r[1] == 0.0 and r[2], str(r))
+
+# 7) converge residual through the gateway: a sole residual 2 with the exchange flat is held, and the repair clears it
+gw, led, st = world({A: 2.0}, 0.0)
+r = send(gw, "SELL", 2)
+rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "converge residual")
+check("CONVERGE_RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
 
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))

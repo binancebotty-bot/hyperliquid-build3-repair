@@ -6093,10 +6093,12 @@ class SenderGateway:
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
             return False, 0.0, f"owned close rounds to nothing (this close {delta})"
-        if ex_net * delta < 0 and new_size > abs(ex_net):
-            # Edge of line 9 (coordinator ruling 23:46Z): on the closing side of a READABLE net, a close above the net
-            # would flip the account. The net part goes out reduce-only (it cannot flip); the excess is not sent and is
-            # recorded as owed until the account is flat in this coin.
+        if ex_net * delta < 0 and new_size > abs(ex_net) and self._sole_sleeve_on_coin(intent):
+            # Line 18 (ops/BOSS_RULES_CHECKLIST.md, 30 Oct 11:41Z: "whole asset position if we own no other sleeve"):
+            # we own the whole asset position, so a close above the readable net is a ledger over-count. The net part goes
+            # out reduce-only (it cannot flip); the excess is not sent and is recorded as owed until the account is flat.
+            # When other leaders' sleeves share the coin, the owned size goes out as the leader sized it (below), so
+            # their net is preserved.
             net_part = self._floor_wire_size(round(abs(ex_net), 10), sz_dec)
             excess = round(new_size - net_part, 10)
             self._owe_close_excess(intent, ex_net, net_part, excess)
@@ -6105,6 +6107,13 @@ class SenderGateway:
             return True, net_part, ""
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
         return pure_reduce, new_size, ""
+
+    def _sole_sleeve_on_coin(self, intent: Intent) -> bool:
+        """True when this leader's sleeve is the only live sleeve on the coin (line 18: the whole asset position is ours)."""
+        wallet = normalise_wallet(intent.fill.leader_wallet)
+        others = [w for w, s in self._manual_sleeves_for_coin(intent.fill.coin)
+                  if normalise_wallet(w) != wallet and abs(fnum((s or {}).get("signed_size"), 0.0)) > POSITION_EPSILON]
+        return not others
 
     def _owe_close_excess(self, intent: Intent, ex_net: float, net_part: float, excess: float) -> None:
         """Record the part of a close that is above the readable net as owed until flat. Never sent by this path; alerts."""
