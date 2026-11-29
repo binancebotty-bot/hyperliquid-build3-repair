@@ -23,6 +23,7 @@ def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, 
     me._fresh_exchange_net = lambda coin: (ex if readable else None)
     me._floor_wire_size = lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d
     me._owe_close_excess = lambda intent, ex, net_part, excess: OWED.append((ex, net_part, excess))
+    me._sole_sleeve_on_coin = lambda intent: True   # these cases are the sole sleeve on the coin (line 18)
     intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xabc", coin="RESOLV"), copy_side=side, copy_size=size)
     timing = {"dust_close_below_min_notional": "x"} if dust else {}
     old = os.environ.get("HL_LIVE_CLOSE_TO_TARGET")
