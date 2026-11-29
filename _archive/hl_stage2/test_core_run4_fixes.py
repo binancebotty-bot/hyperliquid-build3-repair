@@ -376,9 +376,10 @@ def main() -> None:
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     fake.calls.clear()
     ok, status, res = send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P5_CANCEL_FAILED_STANDING_CLOSE_KEEPS_WORKING_NO_SECOND_CLOSE",
-          not fake.calls and status == "SEND_NOT_ATTEMPTED_STANDING_CLOSE_IN_PLACE"
-          and res.get("terminal_state") == "PENDING_EXIT_GUARD_ACTIVE", f"{status} {fake.calls}")
+    # cancel failed: the standing 1.5 stays live and this close sends only the 0.5 remainder (2.0 total), reduce-only
+    check("P5_CANCEL_FAILED_CLOSE_SENDS_ONLY_THE_REMAINDER_REDUCE_ONLY",
+          len(fake.calls) == 1 and abs(fake.calls[0]["size"] - 0.5) < 1e-9 and fake.calls[0]["reduce_only"]
+          and abs(fake.calls[0]["size"] + 1.5 - 2.0) < 1e-9, f"{status} {fake.calls}")
     c.OPEN_ORDERS_FETCHER = lambda payload: []
     for row in g._standing_closes.values():
         row["placed_ms"] = 1
