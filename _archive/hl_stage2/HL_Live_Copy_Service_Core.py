@@ -731,6 +731,25 @@ def _leader_flat_proven(fill) -> bool:
     return math.isfinite(value) and abs(value) <= POSITION_EPSILON
 
 
+def _order_cap_refusal(lifecycle: str, raw_cap: Any, wire_notional: float) -> str:
+    """Refusal reason for an ENTRY/ADD over the order cap, or "" when the send may go on.
+    0 (or unset) means the cap is off, as the app default says. A present value that cannot be read as a
+    finite non-negative number fails closed for ENTRY/ADD. Closes are never blocked here."""
+    if lifecycle not in {"ENTRY", "ADD"} or raw_cap is None:
+        return ""
+    if isinstance(raw_cap, bool):
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    try:
+        cap = float(raw_cap)
+    except (OverflowError, TypeError, ValueError):
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    if not math.isfinite(cap) or cap < 0:
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    if cap > 0 and wire_notional > cap + 1e-9:
+        return "MAX_ORDER_NOTIONAL_EXCEEDED_AT_WIRE"
+    return ""
+
+
 def _parse_leader_start(value: Any) -> float:
     if isinstance(value, bool):
         return math.nan
@@ -6659,10 +6678,11 @@ class SenderGateway:
         # Runs after exchange client creation so sdk_coin/wire_size/limit_px are
         # all final. Catches: raw numbered assets that slipped through resolution,
         # and EXIT closes whose notional dusted below the exchange minimum.
-        _max_order = self.cfg.max_order_notional()
-        if lifecycle in {"ENTRY", "ADD"} and _max_order > 0 and abs(wire_size * limit_px) > _max_order + 1e-9:
-            detail = (f"final wire notional {abs(wire_size * limit_px):.6f} > max order {_max_order}; "
-                      f"sdk_coin={sdk_coin}; intent_id={intent.intent_id}")
+        _cap_raw = self.cfg.global_controls.get("max_order_notional_usd")
+        _cap_reason = _order_cap_refusal(lifecycle, _cap_raw, abs(wire_size * limit_px))
+        if _cap_reason:
+            detail = (f"{_cap_reason}: final wire notional {abs(wire_size * limit_px):.6f}; "
+                      f"max_order_notional_usd={_cap_raw!r}; sdk_coin={sdk_coin}; intent_id={intent.intent_id}")
             return False, "SEND_NOT_ATTEMPTED_MAX_ORDER_NOTIONAL", {
                 "status": "MAX_ORDER_NOTIONAL_EXCEEDED_AT_WIRE", "error": detail, "exchange_response": {}, "oid": "",
                 "exchange_called": False, "write_send_attempt": True, "notes": detail,
