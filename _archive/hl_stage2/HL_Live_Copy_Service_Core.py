@@ -10577,11 +10577,10 @@ class LiveCopyCore:
                                f"{_sl.get('position_id')} size {_sl.get('signed_size')} ({_lc}): never opened or added to"))
                     return False, "CONVERGE_CLOSE_DROPPED_SLEEVE_CHANGED", None
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
-            if _is_exit_or_reduce:
-                # Always re-attempt exits across session restarts. Track in processed so the
-                # fill isn't endlessly retried — one attempt per session is enough.
-                self.dedupe.processed.add(fill.leader_fill_id)
-            elif not self.dedupe.accept_leader(fill.leader_fill_id):
+            # An exit is accepted exactly like an entry: in memory only. So a close that never reached the exchange
+            # is re-offered after a restart (a missed exit is never lost), while one whose send attempt is on record
+            # is persisted (confirm below) and never replayed: a second close on an already-flat sleeve would flip it.
+            if not self.dedupe.accept_leader(fill.leader_fill_id):
                 if summary is not None:
                     summary.leader_fills_deduped += 1
                 if guard_key not in self._idem_duplicate_audited:  # a fill that stops here leaves a row (once)
@@ -10616,7 +10615,10 @@ class LiveCopyCore:
             for _built in intents:
                 self.audit.append_order_intent(_built)
         # the intents are durably on record: only now is the leader fill id persisted (once, before any send).
-        self.dedupe.confirm_leader(fill.leader_fill_id)
+        # An exit is the exception: its id is persisted after its send attempt is on record (below), so a close
+        # that never reached the exchange is still replayed after a restart instead of being lost.
+        if not _is_exit_or_reduce:
+            self.dedupe.confirm_leader(fill.leader_fill_id)
         # from here the fill is owned by its intent: an error after this point must not release it for a re-offer
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
@@ -10668,6 +10670,8 @@ class LiveCopyCore:
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
+        if _is_exit_or_reduce:  # the close's send attempt is on record (sent, or a terminal row): now it is persisted
+            self.dedupe.confirm_leader(fill.leader_fill_id)
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
