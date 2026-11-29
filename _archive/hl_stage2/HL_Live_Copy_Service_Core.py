@@ -6070,8 +6070,12 @@ class SenderGateway:
         key = canonical_coin_key(intent.fill.coin)
         delta = ManualLedger.signed_delta(intent.copy_side, abs(size))
         ex_net, led_net = self._fresh_exchange_net(intent.fill.coin), self.ledger.coin_net(key)
-        if ex_net is None:  # always read the exchange itself: a stale snapshot could hide a hand-closed position
-            return True, size, ""
+        if ex_net is None:
+            # Boss 18 Nov 13:10Z (ops/BOSS_RULES_CHECKLIST.md line 9): unreadable net = re-read once, then send the owned
+            # size, NOT reduce-only. Still unreadable after the re-read: the owned size goes out, not reduce-only.
+            ex_net = self._fresh_exchange_net(intent.fill.coin)
+            if ex_net is None:
+                return False, size, ""
         if ledger_may_lag:  # the ledger may not hold the part already filled: size from the exchange alone, never past flat
             if ex_net * delta >= 0 or abs(ex_net) <= POSITION_EPSILON:
                 return False, 0.0, f"exchange net {ex_net} has nothing left to close in the direction of this close ({delta})"
@@ -6082,15 +6086,13 @@ class SenderGateway:
                 return True, size, ""
             pure_reduce = ex_net * delta < 0 and lag_size <= abs(ex_net)
             return pure_reduce, lag_size, ""
-        need = led_net + delta - ex_net
-        if need * delta <= 0 or abs(need) <= POSITION_EPSILON:
-            return False, 0.0, (f"exchange net {ex_net} is already at or past the target {led_net + delta} "
-                                f"(ledger net {led_net}, this close {delta})")
-        new_size = self._floor_wire_size(round(min(abs(delta), abs(need)), 10), sz_dec)
+        # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
+        # owned size, NOT clamped to the exchange net. A readable flat net sends nothing.
+        if abs(ex_net) <= POSITION_EPSILON:
+            return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
+        new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
-            return False, 0.0, f"close to target rounds to nothing (need {need}, this close {delta})"
-        if new_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(new_size)):
-            return True, size, ""  # the trimmed order would fall under the minimum: keep the full size, reduce-only
+            return False, 0.0, f"owned close rounds to nothing (this close {delta})"
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
         return pure_reduce, new_size, ""
 
