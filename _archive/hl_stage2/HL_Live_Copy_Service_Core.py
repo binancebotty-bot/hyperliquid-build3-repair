@@ -10192,9 +10192,6 @@ class LiveCopyCore:
         with prof("intent_append"):
             for _built in intents:
                 self.audit.append_order_intent(_built)
-        # the intents are durably on record: only now is the leader fill id persisted. A crash before this point replays
-        # the fill on restart (it was accepted in memory only); after it the fill is owned by its intent/terminal rows.
-        self.dedupe.confirm_leader(fill.leader_fill_id)
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
