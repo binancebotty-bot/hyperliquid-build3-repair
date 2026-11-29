@@ -4257,6 +4257,7 @@ class IntentBuilder:
         copy_notional = self._copy_notional(wallet, fill)
         copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
         close_size_fallback = False
+        unproven_start = False
         sleeve_id = self.ledger.sleeve_id(wallet, coin)
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
@@ -4269,36 +4270,25 @@ class IntentBuilder:
         elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
             if raw_start is None:
-                return Intent(
-                    intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
-                    fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
-                    wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
-                    reason="UNRESOLVED: reduction fraction unavailable; startPosition missing",
-                    sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
-                    wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
-                    reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
-                    notes="lifecycle=EXIT;UNRESOLVED_START_POSITION",
-                )
-            leader_start = _parse_leader_start(raw_start)
-            if not math.isfinite(leader_start):
+                # No startPosition: the reduction fraction is unknown. Closes are never blocked, so a reduce-only close
+                # goes out capped at the follower's own position (never more than the sleeve, never an open).
+                copy_size = abs(before)
+                copy_notional = copy_size * fill.price
+                close_size_fallback = True
+                unproven_start = True
+            leader_start = _parse_leader_start(raw_start) if raw_start is not None else float("nan")
+            if raw_start is not None and not math.isfinite(leader_start):
                 if not _leader_flat_proven(fill):
-                    # Without a usable startPosition the reduction fraction is unknown. Only a fill that proves the
-                    # leader is flat may close the engine sleeve; otherwise stay fail-closed for reconcile/converge.
-                    return Intent(
-                        intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
-                        fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
-                        wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
-                        reason="UNRESOLVED: reduction fraction unavailable; startPosition malformed",
-                        sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
-                        wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
-                        reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
-                        notes="lifecycle=EXIT;UNRESOLVED_START_POSITION",
-                    )
+                    # Malformed startPosition and no flat proof: same rule as a missing one, a reduce-only close capped
+                    # at the follower's own position.
+                    copy_size = abs(before)
+                    copy_notional = copy_size * fill.price
+                    unproven_start = True
                 # The fill proves the leader is flat, so the whole engine sleeve closes, reduce-only.
                 copy_size = abs(before)
                 copy_notional = copy_size * fill.price
                 close_size_fallback = True
-            else:
+            elif raw_start is not None:
                 leader_start_abs = abs(leader_start)
                 leader_fill_abs = abs(fill.size)
                 leader_reduction = (leader_start_abs > POSITION_EPSILON and leader_fill_abs > 0
@@ -4373,6 +4363,7 @@ class IntentBuilder:
             reduce_only_sent_planned=reduce_only_sent_planned,
             created_at_ms=utc_now_ms(),
             notes=f"lifecycle={lifecycle}" + (";CLOSE_SIZE_FALLBACK_INVALID_START_POSITION" if close_size_fallback else "")
+                  + (";CLOSE_UNPROVEN_START_CAPPED_AT_FOLLOWER_POSITION" if unproven_start else "")
                   + (";rebuild_origin=true" if fill.source.upper() in {"WS_SNAPSHOT", "REBUILD", "REPLAY"} else "")
                   + (f";merged_leader_fills={fill.raw.get('merged_fill_count')}:{','.join(fill.raw.get('merged_fill_ids') or [])}"
                      if (fill.raw or {}).get("merged_fill_ids") else ""),

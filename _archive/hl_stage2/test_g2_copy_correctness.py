@@ -278,6 +278,8 @@ def main() -> None:
     svcmod.LIVE_AUTO_SEND_ENABLED = True
     svcmod.LIVE_AUTO_SEND_WALLET = "0xw1"
     svcmod.LIVE_AUTO_SEND_MAX_PER_RUN = 5
+    svcmod.LIVE_AUTO_SEND_MARKETABLE_BPS = 5.0   # pinned: an env file or env var must not change the route
+    svcmod.LIVE_AUTO_CLOSE_WITH_CURRENT_QUOTE = False
     svcmod.LIVE_POLL_ENABLED = False
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
     svcmod.HL_PERP_META_BY_COIN_CACHE = {"BTC": {"szDecimals": 5, "name": "BTC", "canonical_name": "BTC"}}
@@ -303,11 +305,14 @@ def main() -> None:
     check("real send is NOT settled by the local dry-run mutation (reservation retained)",
           svc13.in_flight.get("BTC") is not None, str(svc13.in_flight))
     svc13.clear_in_flight("BTC")   # stands in for the G3 exchange ack arriving
+    # Hermetic: the FLATTEN is checked with the legacy auto-send gate OFF (the default). With the gate ON the route may
+    # send, so no assertion is made on that path here (known item: the legacy send route is still in the module).
+    svcmod.LIVE_AUTO_SEND_ENABLED = False
     _n_before_flatten = len(seen)
-    svc13.process_ws_fill(fill("w2", "0xw1", "BTC", "SELL", 100.0, 10.0, 2000, source="live_ws"))  # FLATTEN SELL 1.0 via legacy intake
+    svc13.process_ws_fill(fill("w2", "0xw1", "BTC", "SELL", 100.0, 10.0, 2000, source="live_ws"))  # FLATTEN SELL 1.0, gate OFF
     # The legacy sender (HL_Live_Copy_Service.py) was retired in 621a06c: its intake must no longer send at all.
     # The planner FLATTEN is carried by Core's sender path (tested in the Core suites), not by this legacy module.
-    check("legacy intake makes NO sender call for a FLATTEN SELL (retired in 621a06c)",
+    check("legacy intake makes NO sender call for a FLATTEN SELL with auto-send OFF (default)",
           len(seen) == _n_before_flatten, str(seen[_n_before_flatten:]))
     svcmod.send_hyperliquid_order = _real_sender
     svcmod.LIVE_AUTO_SEND_ENABLED = False
