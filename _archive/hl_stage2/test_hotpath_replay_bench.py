@@ -346,9 +346,11 @@ def main() -> None:
     check("BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT", a90 is not None and a90 <= a_limit, f"p90={a90} limit={a_limit}")
     for k, rows in classes.items():
         print("MEASURE:: %s = %d %s" % (k, len(rows), rows[:10]))
-    bad = classes["AVOIDABLE"] + classes["STALE"] + classes["NO_MID_READ"]
-    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not bad,
-          f"{len(offenders)} sent fills read info after the intent; avoidable/stale/unclassified: {bad[:5]}")
+    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not offenders,
+          f"{len(offenders)} sent fills read info after the intent: {offenders[:5]}")
+    # informational only: the breakdown of those reads by follower mid cache age. It never excuses a read.
+    print("INFO:: offending reads by mid cache age: REQUIRED=%d STALE=%d AVOIDABLE=%d NO_MID_READ=%d"
+          % (len(classes["REQUIRED"]), len(classes["STALE"]), len(classes["AVOIDABLE"]), len(classes["NO_MID_READ"])))
 
     # stage stamps: every sent attempt carries the stamps, in order along the hot path
     order = ["enqueued_ms", "picked_up_ms", "process_started_ms", "prewarm_done_ms", "lock_acquired_ms",
