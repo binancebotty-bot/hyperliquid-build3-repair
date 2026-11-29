@@ -74,11 +74,42 @@ def main() -> None:
     result = g.send_if_allowed(intent)
     measuring["active"] = False
 
+    # Positive control (coordinator F-b): the same close with the switch ON must send exactly one reduce-only order.
+    # Without it, the zero-calls result above proves nothing about the send path.
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {
+        "global_controls": {"send_mode": "ON"}, "auto_send_enabled": True,
+        "wallets": {A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
+    })
+    counts_on = {"order_calls": 0}
+    sent_payloads = []
+
+    def record_order_on(*args, **kwargs):
+        counts_on["order_calls"] += 1
+        sent_payloads.append(args[:1] + tuple(kwargs.items()))
+        return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "test-only-on"}}]}}}
+    g_on = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger)
+    g_on._pre_send_ownership_gate = lambda it: (True, {})
+    g_on.leader_reduced_since = lambda f: 0
+    g_on._place_order = record_order_on
+    # the positive control needs a resolvable symbol and a configured key; the key is a dummy and the order call is stubbed
+    g_on._resolve_coin = lambda coin: {"ok": True, "status": "OK", "sdk_coin": "BTC", "sz_decimals": 5, "name": "BTC",
+                                       "price_max_decimals": 6, "perp_dexs": [""], "sdk_order_compatible": True}
+    os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
+    # the SDK (eth_account) is not needed for the stubbed order call; stub the account and exchange classes
+    c.HLAccount = type("StubAccount", (), {"from_key": staticmethod(lambda k: object())})
+    c.HLExchange = lambda *a, **k: object()
+    c.HL_SDK_IMPORT_ERROR = None
+    on_intent = builder.build(c.LeaderFill("unproven-close-on", A, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0, {"dir": "Close Long"}))
+    on_result = g_on.send_if_allowed(on_intent)
+    positive_ok = counts_on["order_calls"] == 1 and on_result[0] is True and on_intent.reduce_only_intended
+
     results = [
         ("UNPROVEN_CLOSE_IS_A_REDUCE_ONLY_CAPPED_INTENT", intent_ok, str(intent.decision)),
         ("SEND_OFF_NO_ORDER_CALL", counts["order_calls"] == 0, str(counts)),
         ("SEND_OFF_NO_POST_INTENT_INFO_READS", counts["info_reads"] == 0, str(counts)),
         ("SEND_OFF_RESULT_IS_BLOCKED", result[0] is False, str(result)),
+        ("POSITIVE_CONTROL_SEND_ON_SENDS_ONE_REDUCE_ONLY_CLOSE", positive_ok,
+         f"calls={counts_on['order_calls']} result={on_result} reduce_only={on_intent.reduce_only_intended}"),
     ]
     failed = 0
     for name, ok, detail in results:
