@@ -70,6 +70,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print("RESULT::%s_%s%s" % (name, "PASS" if cond else "FAIL", (" | " + detail) if (detail and not cond) else ""))
 
 
+def classify_mid_age(age_ms: float, ttl_ms: float, bound_ms: float) -> str:
+    """Class of one offending read by the follower mid cache age at that read.
+    A read is REQUIRED only when the cache is older than the TTL: at exactly the TTL it is still AVOIDABLE."""
+    if age_ms > bound_ms:
+        return "STALE"
+    if age_ms > ttl_ms:
+        return "REQUIRED"
+    return "AVOIDABLE"
+
+
 def percentile(values, p):
     """Nearest-rank percentile."""
     if not values:
@@ -125,14 +135,16 @@ def main() -> None:
     MIDS["BTC"] = 100.0
     EXP_PAYLOAD = {"assetPositions": [], "marginSummary": {"accountValue": "1000000"}}
 
-    def _note_read_on_current() -> None:
+    def _note_read_on_current(name: str = "") -> None:
         ctx = getattr(cur, "ctx", None)
         if ctx is not None and ctx["intent_written_ms"] and not ctx["order_sent_ms"]:
             ctx["reads_between"] += 1
+            if name == "mids":  # follower mid read: record how old the follower mid cache was at the read
+                ctx.setdefault("mid_ages", []).append(c.utc_now_ms() - int(c._FOLLOWER_MIDS.get("ms", 0) or 0))
 
     def slow(name, fn):
         def fetch(payload):
-            _note_read_on_current()
+            _note_read_on_current(name)
             READS.append((c.utc_now_ms(), name))
             time.sleep(READ_S)
             return fn(payload)
@@ -140,6 +152,8 @@ def main() -> None:
 
     c.MIDS_FETCHER = slow("mids", lambda _p: dict(MIDS))
     c.LEADER_MIDS_FETCHER = slow("leader_mids", lambda _p: dict(MIDS))
+    # every ENTRY/ADD one-sided book check reads the coin book through the bench's instrumented fetcher
+    c.BOOK_SIDES_FETCHER = slow("l2Book", lambda _p: (3, 3))
     c.EXPOSURE_FETCHER = slow("exposure", lambda p: [] if p.get("type") == "perpDexs" else dict(EXP_PAYLOAD))
     c.LEADER_FETCHER = slow("leader", lambda p: [] if p.get("type") == "perpDexs" else dict(EXP_PAYLOAD))
 
@@ -283,6 +297,19 @@ def main() -> None:
     q90 = p90(queue_waits)
     a90 = p90(ack_latencies)
     offenders = [fid for fid, n in reads_after_intent if n > 0]
+    # Classify each offending read by the follower mid cache age at the read (ms):
+    #   REQUIRED  cache older than the 2 s TTL and the fill was sent under the 5 s bound (allowed)
+    #   STALE     cache older than the 5 s bound: the read returns 0 and the send is refused (fail closed; reported)
+    #   AVOIDABLE cache still within the 2 s TTL, yet a read happened (fails the bench)
+    ttl_ms, bound_ms = 2000 * TIME_SCALE, 5000 * TIME_SCALE
+    classes = {"REQUIRED": [], "STALE": [], "AVOIDABLE": [], "NO_MID_READ": []}
+    for fid in offenders:
+        ages = EVENTS[fid].get("mid_ages") or []
+        if not ages:
+            classes["NO_MID_READ"].append((fid, None))
+            continue
+        age = max(ages)
+        classes[classify_mid_age(age, ttl_ms, bound_ms)].append((fid, age))
 
     print("MEASURE:: burst=%d fills, workers=%d, read=%.0f ms, order=%.0f ms, scale=%.2f"
           % (FILLS, core.hot_send_workers, READ_S * 1000, ORDER_S * 1000, TIME_SCALE))
@@ -298,6 +325,10 @@ def main() -> None:
     late = [f.leader_fill_id for f in waited
             if FIRST_PREWARM.get(f.leader_fill_id, 1 << 62) >= EVENTS[f.leader_fill_id]["process_start_ms"]]
     print("MEASURE:: queued fills waited>300ms = %d, late = %d" % (len(waited), len(late)))
+    for _f in late:  # timing of each late fill: enqueue -> prewarm -> pickup (ms from enqueue)
+        _e = EVENTS[_f]
+        print("MEASURE:: late %s prewarm=%s pickup=%s enqueue=%s" % (_f, FIRST_PREWARM.get(_f, -1) - _e["enqueue_ms"],
+              _e["process_start_ms"] - _e["enqueue_ms"], 0))
     if waited:
         check("BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL", not late, f"late={late[:5]} waited={len(waited)}")
     else:
@@ -315,8 +346,13 @@ def main() -> None:
     a_limit = 2000 if strict else float(os.getenv("HL_BENCH_PR1_ACK_P90_MS", "5500")) * TIME_SCALE
     check("BENCH_QUEUE_WAIT_P90_WITHIN_LIMIT", q90 is not None and q90 <= q_limit, f"p90={q90} limit={q_limit}")
     check("BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT", a90 is not None and a90 <= a_limit, f"p90={a90} limit={a_limit}")
+    for k, rows in classes.items():
+        print("MEASURE:: %s = %d %s" % (k, len(rows), rows[:10]))
     check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not offenders,
           f"{len(offenders)} sent fills read info after the intent: {offenders[:5]}")
+    # informational only: the breakdown of those reads by follower mid cache age. It never excuses a read.
+    print("INFO:: offending reads by mid cache age: REQUIRED=%d STALE=%d AVOIDABLE=%d NO_MID_READ=%d"
+          % (len(classes["REQUIRED"]), len(classes["STALE"]), len(classes["AVOIDABLE"]), len(classes["NO_MID_READ"])))
 
     # stage stamps: every sent attempt carries the stamps, in order along the hot path
     order = ["enqueued_ms", "picked_up_ms", "process_started_ms", "prewarm_done_ms", "lock_acquired_ms",
