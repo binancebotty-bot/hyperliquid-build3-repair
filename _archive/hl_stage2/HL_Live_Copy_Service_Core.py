@@ -6087,15 +6087,6 @@ class SenderGateway:
             return False, 0.0, (f"exchange net {ex_net} is already at or past the target {led_net + delta} "
                                 f"(ledger net {led_net}, this close {delta})")
         new_size = self._floor_wire_size(round(min(abs(delta), abs(need)), 10), sz_dec)
-        if ex_net * delta < 0:
-            # Boss rule (30 Oct 11:41Z): a close is never above OUR position for this leader (the sleeve before this
-            # close), and never above what the exchange holds in that direction. Other leaders' sleeves on the coin
-            # are not ours to close. With no other sleeve, our sleeve is the whole asset position; a foreign position
-            # is never touched, because the exchange net cap still applies.
-            own = getattr(intent, "wallet_position_before", None)
-            own_cap = abs(fnum(own, 0.0)) if own is not None else abs(ex_net)
-            cap = min(own_cap, abs(ex_net))
-            new_size = min(new_size, self._floor_wire_size(round(cap, 10), sz_dec))
         if new_size <= 0:
             return False, 0.0, f"close to target rounds to nothing (need {need}, this close {delta})"
         if new_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(new_size)):
