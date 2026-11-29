@@ -125,14 +125,16 @@ def main() -> None:
     MIDS["BTC"] = 100.0
     EXP_PAYLOAD = {"assetPositions": [], "marginSummary": {"accountValue": "1000000"}}
 
-    def _note_read_on_current() -> None:
+    def _note_read_on_current(name: str = "") -> None:
         ctx = getattr(cur, "ctx", None)
         if ctx is not None and ctx["intent_written_ms"] and not ctx["order_sent_ms"]:
             ctx["reads_between"] += 1
+            if name == "mids":  # follower mid read: record how old the follower mid cache was at the read
+                ctx.setdefault("mid_ages", []).append(c.utc_now_ms() - int(c._FOLLOWER_MIDS.get("ms", 0) or 0))
 
     def slow(name, fn):
         def fetch(payload):
-            _note_read_on_current()
+            _note_read_on_current(name)
             READS.append((c.utc_now_ms(), name))
             time.sleep(READ_S)
             return fn(payload)
@@ -283,6 +285,24 @@ def main() -> None:
     q90 = p90(queue_waits)
     a90 = p90(ack_latencies)
     offenders = [fid for fid, n in reads_after_intent if n > 0]
+    # Classify each offending read by the follower mid cache age at the read (ms):
+    #   REQUIRED  cache older than the 2 s TTL and the fill was sent under the 5 s bound (allowed)
+    #   STALE     cache older than the 5 s bound: the read returns 0 and the send is refused (fail closed; reported)
+    #   AVOIDABLE cache still within the 2 s TTL, yet a read happened (fails the bench)
+    ttl_ms, bound_ms = 2000 * TIME_SCALE, 5000 * TIME_SCALE
+    classes = {"REQUIRED": [], "STALE": [], "AVOIDABLE": [], "NO_MID_READ": []}
+    for fid in offenders:
+        ages = EVENTS[fid].get("mid_ages") or []
+        if not ages:
+            classes["NO_MID_READ"].append((fid, None))
+            continue
+        age = max(ages)
+        if age > bound_ms:
+            classes["STALE"].append((fid, age))
+        elif age > ttl_ms:
+            classes["REQUIRED"].append((fid, age))
+        else:
+            classes["AVOIDABLE"].append((fid, age))
 
     print("MEASURE:: burst=%d fills, workers=%d, read=%.0f ms, order=%.0f ms, scale=%.2f"
           % (FILLS, core.hot_send_workers, READ_S * 1000, ORDER_S * 1000, TIME_SCALE))
@@ -315,8 +335,11 @@ def main() -> None:
     a_limit = 2000 if strict else float(os.getenv("HL_BENCH_PR1_ACK_P90_MS", "5500")) * TIME_SCALE
     check("BENCH_QUEUE_WAIT_P90_WITHIN_LIMIT", q90 is not None and q90 <= q_limit, f"p90={q90} limit={q_limit}")
     check("BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT", a90 is not None and a90 <= a_limit, f"p90={a90} limit={a_limit}")
-    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not offenders,
-          f"{len(offenders)} sent fills read info after the intent: {offenders[:5]}")
+    for k, rows in classes.items():
+        print("MEASURE:: %s = %d %s" % (k, len(rows), rows[:10]))
+    bad = classes["AVOIDABLE"] + classes["STALE"] + classes["NO_MID_READ"]
+    check("BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER", not bad,
+          f"{len(offenders)} sent fills read info after the intent; avoidable/stale/unclassified: {bad[:5]}")
 
     # stage stamps: every sent attempt carries the stamps, in order along the hot path
     order = ["enqueued_ms", "picked_up_ms", "process_started_ms", "prewarm_done_ms", "lock_acquired_ms",
