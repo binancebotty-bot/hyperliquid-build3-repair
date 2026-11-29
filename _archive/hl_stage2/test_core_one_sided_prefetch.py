@@ -50,6 +50,22 @@ class OneSidedGuardPrefetch(unittest.TestCase):
         self.assertEqual(self.gw.__dict__.get("_book_sides_cache", {}), {})
 
 
+    def test_cycle_refresh_reads_only_coins_named_by_recent_fills(self):
+        self.gw.note_book_coin("ETH")
+        self.assertEqual(self.gw.refresh_watched_books(), 1)
+        self.assertEqual(self.reads, ["ETH"])
+
+    def test_refresh_drops_coins_not_seen_within_the_window(self):
+        self.gw.__dict__.setdefault("_book_watch", {})["OLD"] = c.utc_now_ms() - 120_000
+        self.assertEqual(self.gw.refresh_watched_books(), 0)
+        self.assertNotIn("OLD", self.gw.__dict__["_book_watch"])
+        self.assertEqual(self.reads, [])
+
+    def test_noting_a_coin_never_reads_the_network(self):
+        self.gw.note_book_coin("BTC")
+        self.assertEqual(self.reads, [])
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(OneSidedGuardPrefetch)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

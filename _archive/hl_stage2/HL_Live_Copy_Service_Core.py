@@ -6242,6 +6242,27 @@ class SenderGateway:
         cache[key] = (now, sides)
         return sides
 
+    def note_book_coin(self, coin: str) -> None:
+        """Remember a coin that fills recently, so the cycle keeps its book cached. No network."""
+        key = str(coin or "").strip()
+        if key:
+            self.__dict__.setdefault("_book_watch", {})[key] = utc_now_ms()
+
+    def refresh_watched_books(self, window_ms: int = 60_000) -> int:
+        """Cycle-side prefetch: refresh the book of each coin a fill named within window_ms. Returns the number read."""
+        now = utc_now_ms()
+        watch = self.__dict__.get("_book_watch", {})
+        coins = [k for k, seen in list(watch.items()) if now - seen <= window_ms]
+        for k in list(watch):
+            if now - watch[k] > window_ms:
+                watch.pop(k, None)
+        for coin in coins:
+            try:
+                self._refresh_book_sides(coin)
+            except Exception as exc:
+                log_error("book_side_refresh", exc)
+        return len(coins)
+
     def _cached_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
         """Cache-only read for the send window: no network. None when there is no entry or it is older than 5 s."""
         hit = self.__dict__.get("_book_sides_cache", {}).get(str(coin or "").strip())
@@ -9712,13 +9733,11 @@ class LiveCopyCore:
                     log_error("liq_parity_prewarm", exc)
             parity_warm = _PREWARM_POOL.submit(_warm_parity)
         if not local_block and not _fill_dir(fill).startswith(("close", "liquidat")):
-            try:
-                self.sender._refresh_book_sides(fill.coin)  # the one-sided guard reads this cache in the send window
-            except Exception as exc:
-                log_error("book_side_prewarm", exc)
+            self.sender.note_book_coin(fill.coin)  # memory only: the cycle refreshes watched books, never the fill path
         self.intent_builder.prewarm(fill, local_block=local_block)
         if parity_warm is not None:
             parity_warm.result()
+        # book_warm is not awaited: the guard reads whatever the cache holds in the send window (a miss allows the send)
 
     def _early_prewarm(self, fill: LeaderFill) -> None:
         """Start the reads when the fill ARRIVES, so they overlap the queue wait (PC run on 5e88e89: 371 ms from receipt to
@@ -11363,6 +11382,7 @@ class LiveCopyCore:
             try:
                 self.sender.prune_standing_closes()
                 self.sender.escalate_stale_closes()
+                self.sender.refresh_watched_books()
                 self.sender.guard_standing_closes()
             except Exception as exc:
                 log_error("prune_standing_closes", exc)
