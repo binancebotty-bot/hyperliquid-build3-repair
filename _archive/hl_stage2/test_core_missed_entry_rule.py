@@ -592,7 +592,16 @@ def main() -> None:
     c.requests.post = offline
     check("R7_COPY_READ_PAGE_CAP_SAYS_PARTIAL", status == "COPY_ACCOUNT_POLL_PARTIAL", status)
 
-    # B while sending is stopped for a bad key the leader cursors stay put, so a restart replays the exits
+    # B while sending is stopped for a bad key the leader cursors stay put, so a restart replays the exits.
+    # INTENT: while held, the persisted cursor is not advanced, but the in-memory _held_read_cursor moves on after each
+    # read (HL_Live_Copy_Service_Core, the poll loop's _hold branch). So the second held read starts where the first one
+    # ended, an hour later here, not from the persisted cursor again. The bug this check is for: every cycle re-reads the
+    # same hour, so the window grows each cycle. The clock is frozen so both starts are exact.
+    # R7_SIMULATE_HELD_CURSOR_BUG=1 makes the in-memory cursor ignore writes, which must turn this check red.
+    _frozen_now = c.utc_now_ms()
+    _real_utc_now_ms = c.utc_now_ms
+    c.utc_now_ms = lambda: _frozen_now
+    _b_before = _frozen_now - 3600000
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 3600000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
@@ -609,12 +618,23 @@ def main() -> None:
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: starts_b.append(s) or ([], "POLL_OK")
     core.sender.sender_key_invalid = "User or API Wallet does not exist"
     core._held_read_cursor.clear()
+    if os.environ.get("R7_SIMULATE_HELD_CURSOR_BUG") == "1":
+        class _IgnoresWrites(dict):
+            def __setitem__(self, k, v):
+                pass
+        core._held_read_cursor = _IgnoresWrites()
+    # the cycle state writes run on the status worker; a late write would put the earlier cursor back over this one
+    c._drain_status_write_workers()
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_leader_poll_cursor_ms"] = {LEADER: before}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
     core.run_cycle(use_source_csv=False, poll_live=True)
     core.run_cycle(use_source_csv=False, poll_live=True)
-    check("R7_HELD_CURSOR_DOES_NOT_GROW_THE_READ_WINDOW", len(starts_b) == 2 and starts_b[1] > starts_b[0] + 1000000, str(starts_b))
+    c._drain_status_write_workers()
+    c.utc_now_ms = _real_utc_now_ms
+    check("R7_HELD_CURSOR_DOES_NOT_GROW_THE_READ_WINDOW",
+          len(starts_b) == 2 and starts_b[1] - starts_b[0] >= 1000000 and starts_b[0] == before - c.LEADER_POLL_OVERLAP_MS,
+          f"starts={starts_b} before={before} expected_first={before - c.LEADER_POLL_OVERLAP_MS}")
     core.sender.sender_key_invalid = ""
     core.run_cycle(use_source_csv=False, poll_live=True)
     cur = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_leader_poll_cursor_ms", {}).get(LEADER)
