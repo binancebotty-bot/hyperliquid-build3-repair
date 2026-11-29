@@ -918,7 +918,11 @@ def _load_live_copy_config() -> Dict[str, Any]:
     cfg["wallets"] = wallets if isinstance(wallets, dict) else {}
     cfg["archived_wallets"] = archived if isinstance(archived, dict) else {}
     gc = cfg.get("global_controls")
-    cfg["global_controls"] = _normalise_global_controls(gc if isinstance(gc, dict) else {})
+    normalised_controls = _normalise_global_controls(gc if isinstance(gc, dict) else {})
+    # send_mode is not a numeric default, so keep its raw value; _send_mode resolves it (missing or invalid = OFF).
+    if isinstance(gc, dict) and "send_mode" in gc:
+        normalised_controls["send_mode"] = gc.get("send_mode")
+    cfg["global_controls"] = normalised_controls
     return cfg
 
 
