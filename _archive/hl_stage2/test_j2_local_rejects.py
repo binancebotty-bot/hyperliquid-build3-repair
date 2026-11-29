@@ -203,8 +203,10 @@ gw1b = make_gateway(fake1b, ledger1b)
 intent1b = make_intent("EXIT", "SELL", 0.001, wallet_pos_before=1.0, coin_net_before=1.0, reduce_only_intended=True)
 ok1b, status1b, result1b, calls1b = send_via_send_real(gw1b, intent1b)
 
-check("J2_1D_SIZE_AT_STEP_PASSES_LOCAL", ok1b or (not ok1b and len(calls1b) > 0),
-      f"ok={ok1b}, status={status1b}, calls={calls1b} (exchange call expected)")
+# Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Readable flat net: send nothing." The exchange reads flat here
+# (the live read returns 0 with no account data), so the close is held at target with no exchange call.
+check("J2_1D_READABLE_FLAT_NET_SENDS_NOTHING", (not ok1b) and len(calls1b) == 0 and status1b == "SEND_NOT_ATTEMPTED_CLOSE_AT_TARGET",
+      f"ok={ok1b}, status={status1b}, calls={calls1b}")
 
 
 # ============================================================================

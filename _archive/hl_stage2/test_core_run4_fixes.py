@@ -248,12 +248,13 @@ def main() -> None:
     exit_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long"))
     ok, status, res = send_real(g, exit_it)
     gtc = [x for x in fake.calls if x["tif"] == "Gtc"]
-    check("R1_UNFILLED_CLOSE_STANDS_AS_REDUCE_ONLY_LIMIT", len(gtc) == 1 and gtc[0]["reduce_only"] and gtc[0]["size"] == 2.0,
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("R1_UNFILLED_CLOSE_STANDS_AS_OWNED_SIZE_NOT_REDUCE_ONLY_LIMIT", len(gtc) == 1 and not gtc[0]["reduce_only"] and gtc[0]["size"] == 2.0,
           str(fake.calls))
     rows = [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r.get("order_type") == "REAL_GTC_RECOVERY_CLOSE"]
     check("R1_RECOVERY_ORDER_WRITTEN_TO_SEND_ATTEMPTS_WITH_ITS_ORDER_ID",
           len(rows) == 1 and rows[0]["status"] == "ORDER_RESTING" and rows[0]["exchange_order_id"] == "4244"
-          and rows[0]["intent_id"] == exit_it.intent_id and rows[0]["reduce_only_sent"] == "True", str(rows)[:300])
+          and rows[0]["intent_id"] == exit_it.intent_id and rows[0]["reduce_only_sent"] == "False", str(rows)[:300])
     matcher = c.CopyFillMatcher(led, c.AuditLogWriter())
     now = c.utc_now_ms()
     owned = matcher.match_and_apply({"coin": "BTC", "side": "A", "px": "100", "sz": "2.0", "oid": 4244, "hash": "0xr1",
@@ -275,8 +276,9 @@ def main() -> None:
     g = gateway(fake, led)
     exit_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long"))
     ok, status, res = send_real(g, exit_it)
-    check("P1_PART_FILLED_CLOSE_LEAVES_THE_REST_AS_A_REDUCE_ONLY_CLOSE",
-          ok and len(fake.calls) == 2 and fake.calls[1]["tif"] == "Gtc" and fake.calls[1]["reduce_only"]
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("P1_PART_FILLED_CLOSE_LEAVES_THE_REST_AS_OWNED_SIZE_NOT_REDUCE_ONLY",
+          ok and len(fake.calls) == 2 and fake.calls[1]["tif"] == "Gtc" and not fake.calls[1]["reduce_only"]
           and abs(fake.calls[1]["size"] - 1.5) < 1e-9 and not fake.calls[1]["buy"], str(fake.calls))
     fake = FakeExchange()
     led = ledger("p2", a_btc=2.0)
@@ -378,8 +380,9 @@ def main() -> None:
     fake.calls.clear()
     ok, status, res = send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     # cancel failed: the standing 1.5 stays live and this close sends only the 0.5 remainder (2.0 total), reduce-only
-    check("P5_CANCEL_FAILED_CLOSE_SENDS_ONLY_THE_REMAINDER_REDUCE_ONLY",
-          len(fake.calls) == 1 and abs(fake.calls[0]["size"] - 0.5) < 1e-9 and fake.calls[0]["reduce_only"]
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("P5_CANCEL_FAILED_CLOSE_SENDS_ONLY_THE_REMAINDER_AS_OWNED_SIZE_NOT_REDUCE_ONLY",
+          len(fake.calls) == 1 and abs(fake.calls[0]["size"] - 0.5) < 1e-9 and not fake.calls[0]["reduce_only"]
           and abs(fake.calls[0]["size"] + 1.5 - 2.0) < 1e-9, f"{status} {fake.calls}")
     c.OPEN_ORDERS_FETCHER = lambda payload: []
     for row in g._standing_closes.values():

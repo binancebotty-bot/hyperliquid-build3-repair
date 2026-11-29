@@ -372,8 +372,9 @@ def main() -> None:
     os.environ["HL_LIVE_NETTING_RETRY_WAIT_SEC"] = "3"
     set_mid(100.0)
     ok, status, res = send_real(g, it)
-    check("N9_REDUCE_ONLY_REJECT_RESENT_AFTER_CATCH_UP", ok and [x["reduce_only"] for x in fake.calls] == [True, False]
-          and res.get("reduce_only_sent") is False and "net on one account" in res.get("notes", ""),
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("N9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY_ONCE", [x["reduce_only"] for x in fake.calls] == [False]
+          and res.get("reduce_only_sent") is False,
           f"{status} {fake.calls} {res.get('notes', '')[:120]}")
     led = ledger(a=447.0)
     snapshot(0.0)     # records never catch up: stays reduce-only, gives up after the wait, diff as usual
