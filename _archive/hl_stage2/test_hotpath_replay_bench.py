@@ -318,6 +318,10 @@ def main() -> None:
     late = [f.leader_fill_id for f in waited
             if FIRST_PREWARM.get(f.leader_fill_id, 1 << 62) >= EVENTS[f.leader_fill_id]["process_start_ms"]]
     print("MEASURE:: queued fills waited>300ms = %d, late = %d" % (len(waited), len(late)))
+    for _f in late:  # timing of each late fill: enqueue -> prewarm -> pickup (ms from enqueue)
+        _e = EVENTS[_f]
+        print("MEASURE:: late %s prewarm=%s pickup=%s enqueue=%s" % (_f, FIRST_PREWARM.get(_f, -1) - _e["enqueue_ms"],
+              _e["process_start_ms"] - _e["enqueue_ms"], 0))
     if waited:
         check("BENCH_QUEUED_FILLS_PREWARM_STARTS_ON_ARRIVAL", not late, f"late={late[:5]} waited={len(waited)}")
     else:
