@@ -5716,6 +5716,8 @@ def required_num_or_wire_err(row: Dict[str, Any], label: str, value: Any) -> Tup
 def core_td(row: Dict[str, Any], present: bool, sort_value: Any, content: str, cls: str = "", field: str = "") -> str:
     if active_wallet(row) and (not present or not has_num(sort_value)):
         return f'<td class="{cls} neg" data-sort="-999999999">{core_missing(row, field)}</td>'
+    if not present or not has_num(sort_value):
+        return f'<td class="{cls} missing muted" data-sort="-999999999">UNKNOWN</td>'
     return f'<td class="{cls}" data-sort="{fnum(sort_value):.12g}">{content}</td>'
 
 
@@ -5812,6 +5814,15 @@ def dd_max(block: Dict[str, Any], history: Optional[List[Dict[str, Any]]] = None
         block_max = max(0.0, block_num(block, "max_drawdown", "maxdd", default=0.0))
     hist_max = max_history_block_dd(history or [], side or "copy") if history is not None and side else None
     return max(block_max, hist_max or 0.0, dd_current(block, history, side))
+
+
+def dd_known(block: Dict[str, Any], history: Optional[List[Dict[str, Any]]] = None, side: Optional[str] = None) -> bool:
+    """True when the current drawdown can be read from the block or its history; False means unknown, not zero."""
+    if isinstance(block, dict) and any(has_num(block.get(k)) for k in ("drawdown", "drawdown_usd")):
+        return True
+    if isinstance(block, dict) and has_num(block.get("equity")) and (has_num(block.get("peak")) or has_num(block.get("peak_equity"))):
+        return True
+    return bool(history is not None and side and latest_history_block_dd(history or [], side) is not None)
 
 
 def get_current_dd(block: Dict[str, Any], curve: Optional[List[Dict[str, Any]]] = None, side_prefix: Optional[str] = None) -> float:
@@ -6443,6 +6454,10 @@ def render_home(state: Dict[str, Any]) -> str:
     copy_dd = get_current_dd(copy, hist, "copy")
     lead_maxdd = get_max_dd(lead, hist, "lead")
     copy_maxdd = get_max_dd(copy, hist, "copy")
+    lead_dd_k = dd_known(lead, hist, "lead")
+    copy_dd_k = dd_known(copy, hist, "copy")
+    lead_maxdd_k = lead_dd_k or has_field(lead, "max_drawdown") or has_field(lead, "maxdd")
+    copy_maxdd_k = copy_dd_k or has_field(copy, "max_drawdown") or has_field(copy, "maxdd")
     open_notional = fnum(port.get("open_notional_usd"), sum(fnum(r.get("current_position_usd")) for r in included_rows))
     open_notional_known = num_or_none(port.get("open_notional_usd")) is not None or "open_notional_usd" not in port
     max_open_notional = fnum(port.get("max_open_notional_usd"), open_notional)
@@ -6471,8 +6486,8 @@ def render_home(state: Dict[str, Any]) -> str:
         group_card("PNL", [small_metric("LEAD", known_dual(lead_total, user_base), lead_total), small_metric("COPY", known_dual(copy_total, user_base), copy_total), small_metric("Δ", known_dual(delta_total, user_base), delta_total)]),
         group_card("REALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("realized")), user_base), num_or_none(lead.get("realized"))), small_metric("COPY", known_dual(num_or_none(copy.get("realized")), user_base), num_or_none(copy.get("realized")))]),
         group_card("UNREALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("unrealized")), user_base), num_or_none(lead.get("unrealized"))), small_metric("COPY", known_dual(num_or_none(copy.get("unrealized")), user_base), num_or_none(copy.get("unrealized")))]),
-        group_card("DRAWDOWN", [small_metric("LEAD DD", format_dd(lead_dd, user_base), -lead_dd), small_metric("COPY DD", format_dd(copy_dd, user_base), -copy_dd), small_metric("COPY MAX", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
-        group_card("MAX DD", [small_metric("LEAD", format_dd(lead_maxdd, user_base), -lead_maxdd), small_metric("COPY", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
+        group_card("DRAWDOWN", [small_metric("LEAD DD", format_dd(lead_dd, user_base) if lead_dd_k else "UNKNOWN", -lead_dd if lead_dd_k else None), small_metric("COPY DD", format_dd(copy_dd, user_base) if copy_dd_k else "UNKNOWN", -copy_dd if copy_dd_k else None), small_metric("COPY MAX", format_dd(copy_maxdd, user_base) if copy_maxdd_k else "UNKNOWN", -copy_maxdd if copy_maxdd_k else None)]),
+        group_card("MAX DD", [small_metric("LEAD", format_dd(lead_maxdd, user_base) if lead_maxdd_k else "UNKNOWN", -lead_maxdd if lead_maxdd_k else None), small_metric("COPY", format_dd(copy_maxdd, user_base) if copy_maxdd_k else "UNKNOWN", -copy_maxdd if copy_maxdd_k else None)]),
         group_card("EXPOSURE", [small_metric("OPEN", money(open_notional) if open_notional_known else "UNKNOWN", open_notional if open_notional_known else None), small_metric("MAX", money(max_open_notional), max_open_notional), small_metric("BASE", f"{notional_x:.2f}x / {max_notional_x:.2f}x", notional_x)]),
         group_card("COPYABILITY", [small_metric("AVG TRADE %", pct(avg_trade_pct, 3) if avg_trade_pct_known else "UNKNOWN", avg_trade_pct if avg_trade_pct_known else None), small_metric("AVG TRADE $", money(avg_trade), avg_trade), small_metric("AVG POS", money(avg_pos_size), avg_pos_size), small_metric("REQ LEV", f"{max_req_lev:.2f}x" if req_lev_known else "UNKNOWN", max_req_lev if req_lev_known else None)]),
         group_card("ACTIVITY", [small_metric("FILLS", str(fill_count), fill_count), small_metric("EXITS", str(exit_count), exit_count), small_metric("OPEN POS", str(open_positions), open_positions), small_metric("WIN", pct(win_avg) if win_known else "UNKNOWN", win_avg if win_known else None)]),
@@ -6552,6 +6567,10 @@ def lc_cell(row: Dict[str, Any], pair: Tuple[int, int], cls: str = "") -> str:
     return f'<td class="{cls} {"neg" if mismatch else ""}" data-sort="{left}">{content}</td>'
 
 
+def has_field(block: Any, key: str) -> bool:
+    return isinstance(block, dict) and has_num(block.get(key))
+
+
 def render_row(r: Dict[str, Any], base: float, ui: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> str:
     state = state or {}
     lead = r.get("lead", {}); copy = r.get("copy", {}); delta = r.get("delta", {})
@@ -6608,12 +6627,12 @@ def render_row(r: Dict[str, Any], base: float, ui: Dict[str, Any], state: Option
     return f"""
     <tr class="{row_cls}">
       <td class="sticky-wallet{wallet_color_cls}" data-sort="{wallet_sort}"{wallet_title}><a href="/wallet/{wallet}">{wallet[:8]}…{wallet[-6:]}</a>{badge}{meta_badge}</td>
-      {core_td(r, isinstance(lead, dict) and 'equity' in lead, lead_pnl, money(lead.get('equity')), f"pair-lead {css_class(lead_pnl)}", "lead.equity")}{core_td(r, isinstance(copy, dict) and 'equity' in copy, copy_pnl, money(copy.get('equity')), f"pair-copy group-divider {css_class(copy_pnl)}", "copy.equity")}
-      {core_td(r, isinstance(lead, dict) and 'realized' in lead, lead.get('realized'), dual(fnum(lead.get('realized')), alloc), f"pair-lead {css_class(lead.get('realized'))}", "lead.realized")}{core_td(r, isinstance(copy, dict) and 'realized' in copy, copy.get('realized'), dual(fnum(copy.get('realized')), alloc), f"pair-copy group-divider {css_class(copy.get('realized'))}", "copy.realized")}
-      {core_td(r, isinstance(lead, dict) and 'unrealized' in lead, lead.get('unrealized'), dual(fnum(lead.get('unrealized')), alloc), f"pair-lead {css_class(lead.get('unrealized'))}", "lead.unrealized")}{core_td(r, isinstance(copy, dict) and 'unrealized' in copy, copy.get('unrealized'), dual(fnum(copy.get('unrealized')), alloc), f"pair-copy group-divider {css_class(copy.get('unrealized'))}", "copy.unrealized")}
-      {core_td(r, isinstance(lead, dict) and ('drawdown' in lead or 'drawdown_usd' in lead), lead_dd_val, format_dd(lead_dd_raw, alloc), f"pair-lead {css_class(lead_dd_val)}", "lead.drawdown")}{core_td(r, isinstance(copy, dict) and ('drawdown' in copy or 'drawdown_usd' in copy), copy_dd_val, format_dd(copy_dd_raw, alloc), f"pair-copy group-divider {css_class(copy_dd_val)}", "copy.drawdown")}
-      {core_td(r, isinstance(lead, dict) and ('max_drawdown' in lead or 'maxdd' in lead), lead_maxdd_val, format_dd(lead_maxdd_raw, alloc), f"pair-lead {css_class(lead_maxdd_val)}", "lead.maxdd")}{core_td(r, isinstance(copy, dict) and ('max_drawdown' in copy or 'maxdd' in copy), copy_maxdd_val, format_dd(copy_maxdd_raw, alloc), f"pair-copy group-divider {css_class(copy_maxdd_val)}", "copy.maxdd")}
-      {core_td(r, isinstance(delta, dict) and 'equity' in delta, delta.get('equity'), dual(fnum(delta.get('equity')), alloc), f"group-divider {css_class(delta.get('equity'))}", "delta.equity")}{pnl_hr_cell}
+      {core_td(r, has_field(lead, 'equity'), lead_pnl, money(lead.get('equity')), f"pair-lead {css_class(lead_pnl)}", "lead.equity")}{core_td(r, has_field(copy, 'equity'), copy_pnl, money(copy.get('equity')), f"pair-copy group-divider {css_class(copy_pnl)}", "copy.equity")}
+      {core_td(r, has_field(lead, 'realized'), lead.get('realized'), dual(fnum(lead.get('realized')), alloc), f"pair-lead {css_class(lead.get('realized'))}", "lead.realized")}{core_td(r, has_field(copy, 'realized'), copy.get('realized'), dual(fnum(copy.get('realized')), alloc), f"pair-copy group-divider {css_class(copy.get('realized'))}", "copy.realized")}
+      {core_td(r, has_field(lead, 'unrealized'), lead.get('unrealized'), dual(fnum(lead.get('unrealized')), alloc), f"pair-lead {css_class(lead.get('unrealized'))}", "lead.unrealized")}{core_td(r, has_field(copy, 'unrealized'), copy.get('unrealized'), dual(fnum(copy.get('unrealized')), alloc), f"pair-copy group-divider {css_class(copy.get('unrealized'))}", "copy.unrealized")}
+      {core_td(r, dd_known(lead, hist, "lead"), lead_dd_val, format_dd(lead_dd_raw, alloc), f"pair-lead {css_class(lead_dd_val)}", "lead.drawdown")}{core_td(r, dd_known(copy, hist, "copy"), copy_dd_val, format_dd(copy_dd_raw, alloc), f"pair-copy group-divider {css_class(copy_dd_val)}", "copy.drawdown")}
+      {core_td(r, (dd_known(lead, hist, "lead") or has_field(lead, "max_drawdown") or has_field(lead, "maxdd")), lead_maxdd_val, format_dd(lead_maxdd_raw, alloc), f"pair-lead {css_class(lead_maxdd_val)}", "lead.maxdd")}{core_td(r, (dd_known(copy, hist, "copy") or has_field(copy, "max_drawdown") or has_field(copy, "maxdd")), copy_maxdd_val, format_dd(copy_maxdd_raw, alloc), f"pair-copy group-divider {css_class(copy_maxdd_val)}", "copy.maxdd")}
+      {core_td(r, has_field(delta, 'equity'), delta.get('equity'), dual(fnum(delta.get('equity')), alloc), f"group-divider {css_class(delta.get('equity'))}", "delta.equity")}{pnl_hr_cell}
       {avg_trade_pct_cell}{win_rate_cell}
       {core_td(r, 'avg_position_usd' in r, r.get('avg_position_usd'), money(r.get('avg_position_usd')), css_class(r.get('avg_position_usd')), "avg_position_usd")}{core_td(r, 'max_position_usd' in r, r.get('max_position_usd'), money(r.get('max_position_usd')), css_class(r.get('max_position_usd')), "max_position_usd")}
       {core_td(r, 'avg_entry_notional_usd' in r, r.get('avg_entry_notional_usd'), money(r.get('avg_entry_notional_usd')), css_class(r.get('avg_entry_notional_usd')), "avg_entry_notional_usd")}{core_td(r, 'pct_entries_ge10' in r, r.get('pct_entries_ge10'), pct(r.get('pct_entries_ge10')), css_class(r.get('pct_entries_ge10')), "pct_entries_ge10")}{core_td(r, 'required_leverage' in r, r.get('required_leverage'), f"{fnum(r.get('required_leverage')):.2f}x", css_class(r.get('required_leverage')), "required_leverage")}

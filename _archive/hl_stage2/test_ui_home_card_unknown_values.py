@@ -67,3 +67,9 @@ def test_missing_required_leverage_renders_unknown(monkeypatch):
 def test_missing_open_notional_renders_unknown(monkeypatch):
     page = _home(monkeypatch, {"lead": {}, "copy": {}, "open_notional_usd": None})
     assert _cell(page, "EXPOSURE", "OPEN")[1] == "UNKNOWN"
+
+
+def test_missing_drawdown_renders_unknown_on_home(monkeypatch):
+    page = _home(monkeypatch, {"lead": {"realized": 0.0, "unrealized": 0.0}, "copy": {"realized": 0.0, "unrealized": 0.0}})
+    assert _cell(page, "DRAWDOWN", "LEAD DD")[1] == "UNKNOWN"
+    assert _cell(page, "MAX DD", "LEAD")[1] == "UNKNOWN"
