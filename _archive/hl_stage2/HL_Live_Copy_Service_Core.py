@@ -9680,10 +9680,16 @@ class LiveCopyCore:
         self._idem_lock = threading.Lock()
         self._idem_accepted: set[str] = set()
         self._idem_duplicate_audited: set[str] = set()
+        # (fill id, side, reduce-only) of every order with a send_attempts row: that row is written BEFORE the
+        # physical call, so it is the durable proof the order may exist even if the process died before the dedupe
+        # confirm. A restart must never send such an order again.
+        self._attempted_orders: set[Tuple[str, str, bool]] = set()
         for _irow in iter_csv_rows(SEND_ATTEMPTS_CSV):
             _fid = str(_irow.get("leader_fill_id") or "").strip()
             if _fid:
                 self._idem_accepted.add(_fid)
+                self._attempted_orders.add((_fid, str(_irow.get("side") or "").strip().upper(),
+                                            str(_irow.get("reduce_only_sent") or "").strip().lower() in {"true", "1"}))
         for _irow in iter_audit_history(ORDER_INTENTS_CSV):  # fills merged into one copy are handled by it (run 4)
             _note = str(_irow.get("notes") or "")
             if "merged_leader_fills=" in _note:
@@ -10372,11 +10378,36 @@ class LiveCopyCore:
         return _fid or stable_hash([fill.leader_wallet, fill.coin, fill.side, fill.timestamp_ms, fill.size, fill.price])
 
     @staticmethod
+    def _order_dedupe_key(fill: LeaderFill, side: str, reduce_only: bool) -> str:
+        """A per-order key a later run can rebuild from the fill alone: the side, and whether the order is a
+        reduce-only close. It must NOT depend on the lifecycle the live sleeve gives then - a sleeve that has
+        flipped since turns the same order into an "add". "#" cannot occur in an exchange fill id."""
+        return f"{fill.leader_fill_id}#{str(side).lower()}#{'close' if reduce_only else 'entry'}"
+
+    @staticmethod
     def _intent_dedupe_key(fill: LeaderFill, intent: Intent) -> str:
-        """A per-order key in the same dedupe store: a flip fill carries a close and a replacement entry, and each
-        is replayed or skipped on its own (a sent entry is never re-sent, a refused close is never lost). "#" cannot
-        occur in an exchange fill id, so a key never collides with a fill id."""
-        return f"{fill.leader_fill_id}#{classify_send_lifecycle(intent).lower()}#{intent.copy_side.lower()}"
+        return LiveCopyCore._order_dedupe_key(fill, intent.copy_side, bool(intent.reduce_only_intended))
+
+    def _order_durably_attempted(self, fill: LeaderFill, intent: Intent) -> bool:
+        """The send_attempts row is written before the physical call, so a row for this order means it may exist."""
+        return (str(fill.leader_fill_id), str(intent.copy_side).upper(),
+                bool(intent.reduce_only_intended)) in getattr(self, "_attempted_orders", ())
+
+    def _row_order_refused(self, fill: LeaderFill, intent: Intent, state: str, notes: str) -> None:
+        """One row per refused order per process: an order already on record is never re-sent, and a close that
+        can no longer be placed reduce-only is never sent as an add."""
+        key = f"{fill.leader_fill_id}#{state}#{intent.copy_side}"
+        rowed = self.__dict__.setdefault("_order_refused_rowed", set())
+        if key in rowed:
+            return
+        rowed.add(key)
+        try:
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", state, leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=fill.coin, action="NO_SEND_" + state, terminal_state=state,
+                engine_can_send="False", notes=notes)
+        except Exception as exc:
+            log_error("order_refused_row", exc)
 
     def _settle_exit_intent(self, ikey: str, attempted: bool) -> bool:
         """Persist one order of an exit fill once its attempt is on record; a pre-exchange refusal is released so a
@@ -10662,11 +10693,25 @@ class LiveCopyCore:
                 result = (True, "PRE_CUTOVER", intent)
                 continue
             self._past_send_keys.add(self._guard_key(fill))  # an error from here on must not offer the fill again (no double order)
-            _ikey = ""
+            _ikey = self._intent_dedupe_key(fill, intent)
+            _durable = self._order_durably_attempted(fill, intent)
+            if _ikey in self.dedupe.processed or _durable:
+                # already on record: never sent again, whatever lifecycle the live sleeve gives this run
+                _why = "send_attempts row" if _durable else "dedupe store"
+                self._row_order_refused(fill, intent, "ORDER_ALREADY_ON_RECORD",
+                                        f"order key {_ikey} is on record ({_why}); not sent again")
+                if _is_exit_or_reduce and _ikey not in self.dedupe.processed:
+                    self.dedupe.accept_leader(_ikey)
+                    self.dedupe.confirm_leader(_ikey)  # the durable send row owns it: record that ownership
+                continue
+            if (self._order_dedupe_key(fill, intent.copy_side, True) in self.dedupe.processed
+                    and not intent.reduce_only_intended):
+                # this fill's close is on record: a rebuilt non-reduce-only order for it would add to the position
+                self._row_order_refused(fill, intent, "CLOSE_REPLAY_REFUSED_NOT_REDUCE_ONLY",
+                                        f"the close of this fill is on record; the rebuilt order is {intent.decision} "
+                                        f"{intent.copy_side} {intent.copy_size} and is not reduce-only")
+                continue
             if _is_exit_or_reduce:
-                _ikey = self._intent_dedupe_key(fill, intent)
-                if _ikey in self.dedupe.processed:  # this order is already on record: never sent again
-                    continue
                 self.dedupe.accept_leader(_ikey)
             try:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
