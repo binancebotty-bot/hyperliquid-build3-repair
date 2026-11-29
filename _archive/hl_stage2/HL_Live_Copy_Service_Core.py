@@ -10371,6 +10371,22 @@ class LiveCopyCore:
         _fid = str(fill.leader_fill_id or "").strip()
         return _fid or stable_hash([fill.leader_wallet, fill.coin, fill.side, fill.timestamp_ms, fill.size, fill.price])
 
+    @staticmethod
+    def _intent_dedupe_key(fill: LeaderFill, intent: Intent) -> str:
+        """A per-order key in the same dedupe store: a flip fill carries a close and a replacement entry, and each
+        is replayed or skipped on its own (a sent entry is never re-sent, a refused close is never lost). "#" cannot
+        occur in an exchange fill id, so a key never collides with a fill id."""
+        return f"{fill.leader_fill_id}#{classify_send_lifecycle(intent).lower()}#{intent.copy_side.lower()}"
+
+    def _settle_exit_intent(self, ikey: str, attempted: bool) -> bool:
+        """Persist one order of an exit fill once its attempt is on record; a pre-exchange refusal is released so a
+        restart replays it. Returns True when the order is owned."""
+        if attempted:
+            self.dedupe.confirm_leader(ikey)
+            return True
+        self.dedupe.release_leader(ikey)
+        return False
+
     def _already_handled(self, fill: LeaderFill) -> bool:
         """Cheap pre-check before any processing: the poll re-reads fills the live feed already handled."""
         with self._idem_lock:
@@ -10626,7 +10642,7 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
-        _attempted = False  # set once the sender reports the order reached the exchange (not on its own gates)
+        _exit_all_owned = True  # an exit fill is done only when every one of its orders is on record
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
@@ -10641,14 +10657,24 @@ class LiveCopyCore:
                     "SEND_TERMINAL", "PRE_CUTOVER_NOT_SENT", leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
                     intent_id=intent.intent_id, coin=fill.coin, action="NO_SEND_BEFORE_LIVE_START", terminal_state="PRE_CUTOVER_NOT_SENT",
                     engine_can_send="False", notes=f"leader fill at {fill.timestamp_ms} is older than the saved live start {self.dedupe.live_start_ms}: recorded, not copied")
+                if _is_exit_or_reduce:
+                    _exit_all_owned = False  # nothing was sent: a restart must still replay it
                 result = (True, "PRE_CUTOVER", intent)
                 continue
             self._past_send_keys.add(self._guard_key(fill))  # an error from here on must not offer the fill again (no double order)
+            _ikey = ""
+            if _is_exit_or_reduce:
+                _ikey = self._intent_dedupe_key(fill, intent)
+                if _ikey in self.dedupe.processed:  # this order is already on record: never sent again
+                    continue
+                self.dedupe.accept_leader(_ikey)
             try:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
             except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
-                _attempted = _attempted or bool(getattr(intent, "exchange_touched", False)) \
+                _intent_attempted = bool(getattr(intent, "exchange_touched", False)) \
                     or bool(getattr(intent, "exchange_called", False))
+                if _is_exit_or_reduce and not self._settle_exit_intent(_ikey, _intent_attempted):
+                    _exit_all_owned = False
                 log_error("send_if_allowed", exc)
                 try:
                     self.audit.append_reconciliation(
@@ -10662,8 +10688,10 @@ class LiveCopyCore:
                 result = (False, "SEND_EXCEPTION", intent)
                 continue
             # the sender reports whether the order actually reached the exchange: only then is the close owned
-            _attempted = _attempted or bool(sent) or bool(getattr(intent, "exchange_touched", False)) \
+            _intent_attempted = bool(sent) or bool(getattr(intent, "exchange_touched", False)) \
                 or bool(getattr(intent, "exchange_called", False))
+            if _is_exit_or_reduce and not self._settle_exit_intent(_ikey, _intent_attempted):
+                _exit_all_owned = False
             if sent:
                 if summary is not None:
                     summary.leader_sends_attempted += 1
@@ -10680,9 +10708,9 @@ class LiveCopyCore:
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
         if _is_exit_or_reduce:
-            if _attempted:  # the exchange was called: the close is owned, so it is persisted and never replayed
+            if _exit_all_owned:  # every order of this close is on record (or was already): the fill is done
                 self.dedupe.confirm_leader(fill.leader_fill_id)
-            else:  # refused before the exchange (master gate, sender key, intent not allowed): still owed, replay it
+            else:  # one order never reached the exchange: keep the fill open so a restart replays exactly that order
                 self.dedupe.release_leader(fill.leader_fill_id)
         return result
 
