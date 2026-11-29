@@ -76,6 +76,8 @@ def main() -> None:
     def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None, oid="", d=""):
         seq[0] += 1
         raw = {**({"oid": oid} if oid else {}), **({"dir": d} if d else {})}
+        if d.startswith("Close") and "startPosition" not in raw:
+            raw["startPosition"] = str(size)  # real leader feeds always carry startPosition; the fixture closes the leader flat
         return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, raw)
 
     class FakeExchange:
