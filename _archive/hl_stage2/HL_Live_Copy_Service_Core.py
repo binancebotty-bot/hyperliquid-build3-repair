@@ -167,6 +167,7 @@ MAINNET_ORDERS_CONFIRMED = False
 EXPOSURE_FETCHER = None  # test seam for follower exposure reads; production uses HTTP
 LEADER_FETCHER = None  # test seam for leader equity reads; production uses HTTP
 MIDS_FETCHER = None  # test seam for follower mid reads; production uses HTTP
+BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
 _FOLLOWER_MIDS: Dict[str, Any] = {"px": {}, "ms": 0}
 _FOLLOWER_MIDS_REFRESH_LOCK = threading.Lock()  # concurrent workers wait for one refresh instead of each fetching
@@ -6217,7 +6218,7 @@ class SenderGateway:
     def _fetch_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
         """(bid levels, ask levels) of the coin's L2 book, cached ~1s. None when the book cannot be read."""
         key = str(coin or "").strip()
-        if not key or requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False):
+        if not key or (BOOK_SIDES_FETCHER is None and (requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False))):
             return None  # mock sends never touch the network
         cache = self.__dict__.setdefault("_book_sides_cache", {})
         now = utc_now_ms()
@@ -6225,11 +6226,16 @@ class SenderGateway:
         if hit and now - hit[0] <= 1000:
             return hit[1]
         try:
-            r = requests.post(HL_INFO_URL, json={"type": "l2Book", "coin": key}, timeout=HTTP_TIMEOUT_SEC)
-            levels = (r.json() or {}).get("levels")
-            if not (isinstance(levels, list) and len(levels) == 2):
-                return None
-            sides = (len(levels[0] or []), len(levels[1] or []))
+            if BOOK_SIDES_FETCHER is not None:
+                sides = BOOK_SIDES_FETCHER({"coin": key})
+                if sides is None:
+                    return None
+            else:
+                r = requests.post(HL_INFO_URL, json={"type": "l2Book", "coin": key}, timeout=HTTP_TIMEOUT_SEC)
+                levels = (r.json() or {}).get("levels")
+                if not (isinstance(levels, list) and len(levels) == 2):
+                    return None
+                sides = (len(levels[0] or []), len(levels[1] or []))
         except Exception:
             return None
         cache[key] = (now, sides)
