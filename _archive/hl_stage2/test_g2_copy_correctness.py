@@ -303,9 +303,12 @@ def main() -> None:
     check("real send is NOT settled by the local dry-run mutation (reservation retained)",
           svc13.in_flight.get("BTC") is not None, str(svc13.in_flight))
     svc13.clear_in_flight("BTC")   # stands in for the G3 exchange ack arriving
-    svc13.process_ws_fill(fill("w2", "0xw1", "BTC", "SELL", 100.0, 10.0, 2000, source="live_ws"))  # planner FLATTEN SELL 1.0
-    check("planner reduce_only + side reach the SENDER payload (FLATTEN SELL)",
-          seen[-1]["side"] == "SELL" and seen[-1]["reduce_only"] is True, str(seen[-1:]))
+    _n_before_flatten = len(seen)
+    svc13.process_ws_fill(fill("w2", "0xw1", "BTC", "SELL", 100.0, 10.0, 2000, source="live_ws"))  # FLATTEN SELL 1.0 via legacy intake
+    # The legacy sender (HL_Live_Copy_Service.py) was retired in 621a06c: its intake must no longer send at all.
+    # The planner FLATTEN is carried by Core's sender path (tested in the Core suites), not by this legacy module.
+    check("legacy intake makes NO sender call for a FLATTEN SELL (retired in 621a06c)",
+          len(seen) == _n_before_flatten, str(seen[_n_before_flatten:]))
     svcmod.send_hyperliquid_order = _real_sender
     svcmod.LIVE_AUTO_SEND_ENABLED = False
     os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)

@@ -7992,7 +7992,11 @@ async def set_global_controls(req: Request):
     try:
         body = await req.json()
         config = _load_live_copy_config()
-        kept = dict(config.get("global_controls") or {})
+        # keep every key already on disk, including keys the loader's normaliser does not know (follower_leverage,
+        # liq_parity, runtime flags): read the raw file, not the normalised copy, so a save never erases them
+        _raw_config = json.loads(LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8-sig")) if LIVE_COPY_CONFIG_FILE.exists() else {}
+        _raw_controls = _raw_config.get("global_controls") if isinstance(_raw_config, dict) else None
+        kept = dict(_raw_controls) if isinstance(_raw_controls, dict) else {}
         submitted = {k: v for k, v in body.items() if k in _GLOBAL_CONTROLS_DEFAULTS or k == "marketable_slippage_pct"} if isinstance(body, dict) else {}
         if isinstance(body, dict) and body.get("confirmed") is True and "send_mode" in body:
             raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
