@@ -1,0 +1,132 @@
+"""A leader EXIT/REDUCE fill id is persisted only once its close send attempt is on record: a restart replays an exit
+that never reached the exchange and never replays one that did. The DedupeStore is the real one on a real state dir;
+only the exchange call, the audit files, the prewarm reads and (T3 only) the ledger lifecycle are stubbed.
+Run (from _archive/hl_stage2): python -u test_core_exit_id_persistence.py
+"""
+import json, os, tempfile, threading, unittest
+from pathlib import Path
+os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env",
+                   "HL_LIVE_SCOPE_SWEEP_THREAD": "0"})
+import HL_Live_Copy_Service_Core as c
+
+
+class CrashNow(BaseException):
+    """The process dies here: not an Exception, so no handler inside the engine catches it."""
+
+
+def make_core(state_dir, sent, wallet, sleeve, lifecycle=None, crash_at=""):
+    """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir: calling it again with the same dir is the
+    restarted process. Only I/O boundaries (exchange, audit, prewarm) are stubbed."""
+    cfg = c.ConfigManager()
+    cfg.wallet_cfg = lambda _w: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12.0}
+    cfg.wallet_enabled = lambda _w: True
+    cfg.wallet_mode = lambda _w: "ON"
+    cfg.copy_mode = lambda _w: "fixed"
+    cfg.fixed_notional = lambda _w: 12.0
+    cfg.is_symbol_allowed = lambda _coin: (True, "")
+    ledger = c.ManualLedger()
+    row = ledger.sleeve(wallet, "BTC")
+    row.update({"signed_size": sleeve, "direction": "LONG" if sleeve > 0 else "FLAT",
+                "position_id": "p" if sleeve else "", "opened_by_intent_id": "i" if sleeve else ""})
+    builder = c.IntentBuilder(cfg, ledger)
+
+    class Builder:
+        def build_all(self, fill): return builder.build_all(fill)
+        def build(self, fill): return builder.build(fill)
+        def blocked_locally(self, *_a): return ""
+
+    class Audit:
+        def append_order_intent(self, _intent): pass
+        def append_reconciliation(self, *_a, **_k): pass
+        def has_fill_row(self, _f): return True
+
+    class Sender:
+        def cancel_resting_entries_against(self, _f): return []
+        def send_if_allowed(self, intent, _reason):
+            if crash_at == "send":
+                raise CrashNow()
+            sent.append((intent.copy_side, intent.copy_size, intent.reduce_only_intended))
+            return True, "SENT"
+
+    core = c.LiveCopyCore.__new__(c.LiveCopyCore)
+    core.intent_builder = Builder()
+    core.intents_by_id = {}
+    core.dedupe = c.DedupeStore({}, state_dir=Path(state_dir))
+    core.audit = Audit()
+    core.sender = Sender()
+    core._intent_inserts = 0
+    core._past_send_keys = set()
+    core._guard_key = lambda _f: "guard"
+    core._defer_unreadable_truth = lambda *_a: False
+    core._append_send_terminal = lambda *_a: None
+    core.cfg = type("Cfg", (), {"send_mode_now": lambda _s: "ON"})()
+    core.ledger = ledger if lifecycle is None else type(
+        "Lifecycle", (), {"classify_leader_side_for_wallet": lambda _s, *_a: (lifecycle, True)})()
+    core._send_lock = threading.Lock()
+    core._idem_lock = threading.Lock()
+    core._idem_accepted = set()
+    core._idem_duplicate_audited = set()
+    core._prewarm_with_parity = lambda *_a: None
+    core._read_fills_of_withdrawn_limits = lambda *_a: None
+    core._apply_fills_of_withdrawn_limits = lambda *_a: None
+    return core
+
+
+def exit_fill(fid, wallet):
+    """The leader's close of a 10-long position: 6 of it."""
+    return c.LeaderFill(fid, wallet, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
+                        {"startPosition": "10", "dir": "Close Long"})
+
+
+def confirmed_ids(state_dir):
+    """The ids on the confirm JSONL, i.e. what a restart would load as already handled."""
+    path = Path(state_dir) / c.DEDUPE_IDS_JSONL_NAME
+    if not path.exists():
+        return []
+    return [json.loads(line)["id"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class ExitIdPersistence(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="exitid_"))
+
+    def test_confirmed_exit_is_not_replayed_after_restart(self):
+        w, fid, sent = "0x" + "1" * 40, "exit-sent-1", []
+        first = make_core(self.d, sent, w, 10.0)
+        _ok, status, _intent = first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [("SELL", 6.0, True)], f"the close is sent once: {status}")
+        first.dedupe.flush_jsonl()  # the cycle-end state write lands before the process stops
+        restarted = make_core(self.d, sent, w, 10.0)  # a fresh DedupeStore on the same files
+        restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [("SELL", 6.0, True)], "a confirmed exit is never replayed after a restart")
+        self.assertIn(fid, confirmed_ids(self.d), "a sent close id is on the confirm JSONL")
+
+    def test_accepted_but_unconfirmed_exit_is_replayed_after_restart(self):
+        w, fid, sent = "0x" + "2" * 40, "exit-crashed-1", []
+        first = make_core(self.d, sent, w, 10.0, crash_at="send")
+        with self.assertRaises(CrashNow):
+            first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        first.dedupe.flush_jsonl()
+        self.assertEqual(sent, [], "the crash landed before the send returned")
+        self.assertNotIn(fid, confirmed_ids(self.d), "nothing is persisted before the send attempt is on record")
+        restarted = make_core(self.d, sent, w, 10.0)
+        restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(len(sent), 1, "an exit that never reached the exchange is replayed, not lost")
+
+    def test_confirmed_exit_on_a_flat_sleeve_sends_nothing(self):
+        w, fid, sent = "0x" + "3" * 40, "exit-flat-1", []
+        first = make_core(self.d, sent, w, 10.0, lifecycle="EXIT")
+        first._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        first.dedupe.flush_jsonl()
+        sent.clear()  # this close filled: the sleeve is flat when the engine restarts
+        restarted = make_core(self.d, sent, w, 0.0, lifecycle="EXIT")
+        restarted._process_leader_fill_inner(exit_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "a confirmed exit is not offered to the sender again, so a flat sleeve cannot flip")
+        self.assertIn(fid, confirmed_ids(self.d), "the id was on the confirm JSONL before the restart")
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ExitIdPersistence)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    print(f"TOTAL={result.testsRun} FAILED={len(result.failures)+len(result.errors)}")
+    raise SystemExit(not result.wasSuccessful())
