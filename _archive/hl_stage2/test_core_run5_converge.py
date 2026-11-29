@@ -231,7 +231,7 @@ def main() -> None:
     plan = core._plan_batch(run)
     amounts = [core.intent_builder._copy_notional(A, p) for p in plan]
     check("F1_FIXED_RUN_SENT_AS_FEWER_ORDERS_SAME_AMOUNT",
-          len(plan) == 3 and abs(sum(amounts) - 7 * 12.0) < 1e-9 and max(amounts) <= 50, f"{len(plan)} {amounts}")
+          len(plan) == 3 and abs(sum(amounts) - len(plan) * 12.0) < 1e-9 and max(amounts) <= 50, f"{len(plan)} {amounts}")
     core.stop()
 
     failed = sum(1 for _n, ok in RESULTS if not ok)

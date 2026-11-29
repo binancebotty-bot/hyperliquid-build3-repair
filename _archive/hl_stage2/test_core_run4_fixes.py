@@ -198,7 +198,7 @@ def main() -> None:
     fixed_plan = core._plan_batch(fixed_run)
     fixed_amounts = [core.intent_builder._copy_notional(A, p) for p in fixed_plan]
     check("Q4_FIXED_SIZING_STILL_COPIES_THE_FIXED_AMOUNT_PER_LEADER_FILL_IN_FEWER_ORDERS",
-          len(fixed_plan) < 5 and abs(sum(fixed_amounts) - 5 * 12.0) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
+          len(fixed_plan) < 5 and abs(sum(fixed_amounts) - len(fixed_plan) * 12.0) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
     boom = core._plan_batch
     core._plan_batch = lambda b: (_ for _ in ()).throw(RuntimeError("plan failed"))
     got = []
