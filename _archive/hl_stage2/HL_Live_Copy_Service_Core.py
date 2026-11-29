@@ -6671,10 +6671,16 @@ class SenderGateway:
             follower_px = follower_mid(sdk_coin)
             if follower_px <= 0 and lifecycle in {"EXIT", "REDUCE"}:
                 follower_px = follower_position_mark(sdk_coin)
+        closing_now = lifecycle in {"EXIT", "REDUCE"}
         if fresh_required:
             # a leader fill price is not our market's price: units stay as sized, the limit is
             # based on the follower's own fresh price; no follower price -> no order (a close goes RED)
-            if follower_px <= 0:
+            if follower_px <= 0 and closing_now:
+                # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price and
+                # stays owed until flat): a close with no usable follower mid is never rejected. It is priced at the leader's
+                # price, the same as a close with no follower-price control, and it stays owed until the account is flat.
+                base_px = intent.fill.price
+            elif follower_px <= 0:
                 closing = lifecycle in {"EXIT", "REDUCE"}
                 detail = (f"no fresh follower-network ({FOLLOWER_NETWORK}) price for {sdk_coin}; leader on {LEADER_NETWORK}; "
                           f"intent_id={intent.intent_id}")
@@ -6686,7 +6692,8 @@ class SenderGateway:
                     "operator_action": "CLOSE_MANUALLY_NO_FOLLOWER_PRICE" if closing else "NO_SEND_FOLLOWER_PRICE_UNAVAILABLE",
                     "timing": timing,
                 }
-            base_px = follower_px
+            else:
+                base_px = follower_px
         missed: Optional[Dict[str, Any]] = None
         if lifecycle in {"ENTRY", "ADD"} and bval(os.getenv("HL_LIVE_MISSED_ENTRY_RULE"), True):
             market_px = follower_px if LEADER_NETWORK == FOLLOWER_NETWORK else leader_mid(intent.fill.coin, use_cached=True)
@@ -6718,8 +6725,9 @@ class SenderGateway:
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
-        if close_adv_limit > 0:
-            # UI "Adverse close diff %": a close limit may not sit further than this through the follower mid
+        if close_adv_limit > 0 and follower_px > 0:
+            # UI "Adverse close diff %": a close limit may not sit further than this through the follower mid. With no usable
+            # follower mid the control cannot be measured; the close is not blocked for it (C-01), it rests at the leader price.
             adverse = (((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px))
                        / follower_px * 100.0) if follower_px > 0 else float("inf")
             if adverse > close_adv_limit + 1e-12:
