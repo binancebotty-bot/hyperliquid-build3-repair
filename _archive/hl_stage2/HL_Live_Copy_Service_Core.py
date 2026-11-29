@@ -6893,6 +6893,8 @@ class SenderGateway:
             }
         timing["pending_send_done_ms"] = utc_now_ms()
         try:
+            # the physical call starts here: the order may exist even if this raises, so the close is owned
+            intent.exchange_touched = True
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
                                          cloid=cloid)
@@ -10645,7 +10647,8 @@ class LiveCopyCore:
             try:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
             except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
-                _attempted = _attempted or bool(getattr(intent, "exchange_called", False))
+                _attempted = _attempted or bool(getattr(intent, "exchange_touched", False)) \
+                    or bool(getattr(intent, "exchange_called", False))
                 log_error("send_if_allowed", exc)
                 try:
                     self.audit.append_reconciliation(
@@ -10659,7 +10662,8 @@ class LiveCopyCore:
                 result = (False, "SEND_EXCEPTION", intent)
                 continue
             # the sender reports whether the order actually reached the exchange: only then is the close owned
-            _attempted = _attempted or bool(sent) or bool(getattr(intent, "exchange_called", False))
+            _attempted = _attempted or bool(sent) or bool(getattr(intent, "exchange_touched", False)) \
+                or bool(getattr(intent, "exchange_called", False))
             if sent:
                 if summary is not None:
                     summary.leader_sends_attempted += 1
