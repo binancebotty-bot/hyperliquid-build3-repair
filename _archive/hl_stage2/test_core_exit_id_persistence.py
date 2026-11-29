@@ -322,6 +322,24 @@ class ExitIdPersistence(unittest.TestCase):
                          f"the close and its replacement entry are both sent: {sent}")
         self.assertEqual([k.get("terminal_state") for _a, k in rows], [], "nothing is refused on a first pass")
 
+    def test_a_rebuilt_order_is_refused_when_the_close_is_already_on_record(self):
+        # PASS1: the close is sent and recorded, its replacement entry is refused before the exchange
+        # PASS2 with a flipped sleeve: the rebuild has no reduce-only order, so nothing may go out as an add
+        w, fid, sent, rows = "0x" + "c" * 40, "flip-refuse-1", [], []
+        d = Path(tempfile.mkdtemp(prefix="fliprefuse_"))
+        first = make_core(d, sent, w, 2.0, refusal="SEND_BLOCKED_SENDER_KEY_NOT_VALID",
+                          refuse_lifecycles=("ENTRY",), rows=rows)
+        first._process_leader_fill_inner(flip_cross_fill(fid, w), None, "")
+        self.assertEqual(sent, [("SELL", 2.0, True)], "PASS1 sends the close only")
+        first.dedupe.flush_jsonl()
+        self.assertIn(fid + "#sell#close", confirmed_ids(d), "the close order key is durable")
+        sent.clear()
+        rows.clear()
+        restarted = make_core(d, sent, w, -4.0, rows=rows)
+        restarted._process_leader_fill_inner(flip_cross_fill(fid, w), None, "")
+        self.assertEqual(sent, [], "a rebuilt non-reduce-only order is never sent once the close is on record")
+        self.assertIn("CLOSE_REPLAY_REFUSED_NOT_REDUCE_ONLY", {k.get("terminal_state") for _a, k in rows})
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ExitIdPersistence)
