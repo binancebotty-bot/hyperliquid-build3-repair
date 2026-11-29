@@ -109,9 +109,10 @@ def main() -> None:
     gw._pre_send_ownership_gate = lambda intent: (True, {})
     seq = [0]
 
-    def fill(side="BUY"):
+    def fill(side="BUY", start=None):
         seq[0] += 1
-        return c.LeaderFill(f"k{seq[0]}", LEADER, "BTC", side, 100.0, 1.0, c.utc_now_ms(), "TEST")
+        raw = {"startPosition": start} if start is not None else {}
+        return c.LeaderFill(f"k{seq[0]}", LEADER, "BTC", side, 100.0, 1.0, c.utc_now_ms(), "TEST", 0, raw)
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY
     saved = c.HLAccount, c.HLExchange
@@ -129,7 +130,7 @@ def main() -> None:
         red = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r["status"] == "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK"]
         check("K3_ONE_RED_STOP_ROW_PLUS_THE_SEND_ROW", len(red) == 2 and all("MANUAL_REVIEW" in r["action"] for r in red), str(len(red)))
         led.sleeve(LEADER, "BTC")["signed_size"] = 1.0
-        exit_intent = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL"))
+        exit_intent = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", start="1.0"))
         sent, st = gw.send_if_allowed(exit_intent)
         check("K3_EXITS_ALSO_STOPPED_NO_EXCHANGE_CALL", not sent and st == "SEND_BLOCKED_SENDER_KEY_NOT_VALID" and len(fake.calls) == 1, st)
         entry2 = c.IntentBuilder(c.ConfigManager(), c.ManualLedger(path=tmp / "k3b.json")).build(fill())

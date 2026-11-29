@@ -69,9 +69,10 @@ def main() -> None:
 
     seq = [0]
 
-    def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None):
+    def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None, start=None):
         seq[0] += 1
-        return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, {})
+        raw = {"startPosition": str(start)} if start is not None else {}
+        return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, raw)
 
     config()
 
@@ -302,7 +303,8 @@ def main() -> None:
         return led
 
     def exit_intent(led, wallet, side, size):
-        it = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, size=size, wallet=wallet))
+        # the leader closes its whole position here, so the start equals the size: a provable flat close
+        it = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, size=size, wallet=wallet, start=size))
         return it
 
     led = ledger(a=447.0, b=-447.0)

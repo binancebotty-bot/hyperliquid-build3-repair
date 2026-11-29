@@ -220,15 +220,16 @@ def global_controls_tests() -> None:
 
     seq = [0]
 
-    def fill(side="BUY", coin="BTC", price=100.0, size=1.0):
+    def fill(side="BUY", coin="BTC", price=100.0, size=1.0, start=None):
         seq[0] += 1
-        return c.LeaderFill(f"f{seq[0]}", LEADER, coin, side, price, size, c.utc_now_ms(), "TEST")
+        raw = {"startPosition": start} if start is not None else {}
+        return c.LeaderFill(f"f{seq[0]}", LEADER, coin, side, price, size, c.utc_now_ms(), "TEST", 0, raw)
 
-    def decide(gc, positions=(), side="BUY", coin="BTC", ledger=None, builder=None):
+    def decide(gc, positions=(), side="BUY", coin="BTC", ledger=None, builder=None, start=None):
         config(**gc)
         book["positions"] = list(positions)
         b = builder or c.IntentBuilder(c.ConfigManager(), ledger or c.ManualLedger(path=tmp / f"pos{seq[0]}.json"))
-        i = b.build(fill(side, coin))
+        i = b.build(fill(side, coin, start=start))
         return i.decision, i.reason
 
     eth = {"coin": "ETH", "szi": "5", "positionValue": "2000"}
@@ -267,7 +268,7 @@ def global_controls_tests() -> None:
     ledger.sleeve(LEADER, "BTC")["signed_size"] = 10.0
     d = decide({"symbol_blocklist": ["BTC"], "symbol_allowlist": ["ETH"], "max_total_live_exposure_usd": 1,
                 "max_asset_directional_exposure_usd": 1, "max_wallet_exposure_usd": 1, "max_order_notional_usd": 1},
-               side="SELL", ledger=ledger)
+               side="SELL", ledger=ledger, start="1.0")
     check("G9_CLOSE_NEVER_BLOCKED_BY_ENTRY_CONTROLS", d[0] == "EXIT_ALLOWED", str(d))
 
     config()
@@ -305,7 +306,8 @@ def global_controls_tests() -> None:
         led = c.ManualLedger(path=tmp / f"send{seq[0]}.json")
         if sleeve:
             led.sleeve(LEADER, "BTC")["signed_size"] = sleeve
-        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side))
+        # a SELL with a sleeve is a close: the leader fill flattens the leader, so the start proves it
+        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, start="1.0" if (side == "SELL" and sleeve) else None))
         fake = FakeExchange()
         gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
         gw._resolve_coin = lambda coin: dict(resolved)
@@ -373,7 +375,7 @@ def global_controls_tests() -> None:
     check("R2_UNREADABLE_POSITIONS_FAIL_CLOSED", i.decision == "SEND_BLOCKED_RISK" and "UNOWNED_INVENTORY" in i.reason, i.reason)
     led = c.ManualLedger(path=tmp / "r2d.json")
     led.sleeve(LEADER, "BTC")["signed_size"] = 10.0
-    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL"))
+    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", start="1.0"))
     check("R2_EXITS_NOT_GATED", i.decision == "EXIT_ALLOWED", i.reason)
     book["down"] = False
     book["positions"] = []
