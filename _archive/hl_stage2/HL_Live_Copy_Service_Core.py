@@ -6267,16 +6267,16 @@ class SenderGateway:
                 return False, size, ""
         if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
-        if ledger_may_lag:  # the ledger may not hold the part already filled: size from the exchange alone, never past flat
-            if ex_net * delta >= 0 or abs(ex_net) <= POSITION_EPSILON:
-                return False, 0.0, f"exchange net {ex_net} has nothing left to close in the direction of this close ({delta})"
-            lag_size = self._floor_wire_size(round(min(abs(delta), abs(ex_net)), 10), sz_dec)
-            if lag_size <= 0:
+        if ledger_may_lag:
+            # Exit recovery remainder (the ledger may not hold the part already filled). Boss 30 Nov 12:50Z, line 9 (final):
+            # the owned size, not clamped to the exchange net, not reduce-only. The remainder is already net of the filled part,
+            # so the owned size is the remainder. A readable flat net sends nothing.
+            if abs(ex_net) <= POSITION_EPSILON:
+                return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
+            lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
+            if lag_owned <= 0:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
-            if lag_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(lag_size)):
-                return True, size, ""
-            pure_reduce = ex_net * delta < 0 and lag_size <= abs(ex_net)
-            return pure_reduce, lag_size, ""
+            return False, lag_owned, ""
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
         # owned size, NOT clamped to the exchange net. A readable flat net sends nothing.
         if abs(ex_net) <= POSITION_EPSILON:

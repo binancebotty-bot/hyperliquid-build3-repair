@@ -57,7 +57,7 @@ check("DUST_WHOLE_POSITION_STAYS_REDUCE_ONLY", plan("SELL", 0.01, 0.01, 0.01, du
 check("UNREADABLE_EXCHANGE_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, readable=False) == (False, 10, ""))  # Boss line 9
 check("ENTRY_IS_UNCHANGED", plan("BUY", 10, 0, 0, lifecycle_exit=False) == (False, 10, ""))
 check("SWITCH_OFF_FALLBACK_IS_REDUCE_ONLY", plan("SELL", 10, 10, 10, env="false") == (True, 10, ""))
-check("LEDGER_MAY_LAG_FALLS_BACK_REDUCE_ONLY", plan("SELL", 10, 10, 4, lag=True) == (True, 10, ""))
+check("LEDGER_MAY_LAG_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4, lag=True) == (False, 10, ""))  # Boss 30 Nov 12:50Z: was reduce-only fallback
 check("NO_TRIM_SO_MIN_NOTIONAL_NEVER_FORCES_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=lambda s: False) == (False, 10.0, ""))  # edge of line 9
 check("NO_MIN_CHECK_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4) == (False, 10.0, ""))  # edge of line 9
 check("SHORT_SLEEVE_BUY_CLOSE", plan("BUY", 10, -10, -10, min_ok=OK) == (False, 10.0, ""))
