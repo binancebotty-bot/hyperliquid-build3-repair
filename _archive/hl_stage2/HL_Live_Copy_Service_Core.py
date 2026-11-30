@@ -12050,6 +12050,7 @@ def run_self_test() -> None:
         os.environ["HL_LIVE_MOCK_SEND"] = "1"
         cfg_payload = load_json(LIVE_CONFIG_FILE, {})
         cfg_payload["auto_send_enabled"] = True
+        cfg_payload.setdefault("global_controls", {})["send_mode"] = "ON"  # fails closed to OFF; mock sends only (HL_LIVE_MOCK_SEND=1)
         cfg_payload["wallets"][wallet_a]["mode"] = "LIVE"
         atomic_write_json(LIVE_CONFIG_FILE, cfg_payload)
         # Seed audit files so ownership gate can verify proof files exist (non-empty headers).
@@ -12062,6 +12063,7 @@ def run_self_test() -> None:
         atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
         # Exchange snapshot required so ownership gate can verify zero residual.
         atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {}})
+        _DAY_NOTIONAL_CACHE.update(ms=utc_now_ms(), vals={"ETH": 1e9, "TON": 1e9})  # fail-closed liquidity gate needs 24h notional; mock only
         core = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         summary = core.run_cycle(use_source_csv=True, poll_live=False, reconcile_exchange=False)
         # Mock sends: intent is built and reaches the send boundary without an exchange call.
