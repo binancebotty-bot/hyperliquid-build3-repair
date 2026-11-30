@@ -236,6 +236,35 @@ def follower_dex_scope() -> List[str]:
     return [""] + sorted(names | learned)
 
 
+# Testnet symbol blocklist (Boss global control; 96 entries saved on the PC in live_config.json, mtime 2026-11-27).
+# Used only while the saved symbol_blocklist is UNSET. A saved list (even []) wins. Opens and adds only; closes never blocked.
+# Source: hermes-gpt-control PR #8 comment 7270412688 (read-only). INFERRED, not quoted, and to verify before ratifying:
+# ENA FARTCOIN HYPE ONDO PUMP TAO VVV XMR XPL ZEC (the 10 entries that were on disk before the 87-market expansion).
+TESTNET_SYMBOL_BLOCKLIST = [
+    "AI", "AI16Z", "AXL", "BADGER", "BLAST", "BLZ", "CANTO", "CATI", "CHILLGUY", "CHZ", "DOOD",
+    "ENA", "FARTCOIN", "FRIEND", "FTM", "FTT", "FXS", "HPOS", "HYPE", "ILV", "IP", "JELLY",
+    "JELLYJELLY", "JOE", "KDOGS", "LAUNCHCOIN", "LISTA", "MATIC", "MAV", "MAVIA", "MEW", "MKR",
+    "NEIROETH", "NFTI", "NTRN", "OM", "OMNI", "ONDO", "OX", "PANDORA", "PIXEL", "PROMPT", "PUMP",
+    "REQ", "RLB", "RNDR", "SCR", "STG", "STRAX", "TAO", "TNSR", "TON", "TST", "UNIBOT", "USTC",
+    "VET", "VINE", "VVV", "XMR", "XPL", "XYZ:ALUMINIUM", "XYZ:AVGO", "XYZ:BIRD", "XYZ:BRENTOIL",
+    "XYZ:BX", "XYZ:CORN", "XYZ:DKNG", "XYZ:DXY", "XYZ:EWJ", "XYZ:EWY", "XYZ:GME", "XYZ:HIMS",
+    "XYZ:HYUNDAI", "XYZ:IBM", "XYZ:IREN", "XYZ:JP225", "XYZ:KIOXIA", "XYZ:KORU", "XYZ:KR200",
+    "XYZ:LITE", "XYZ:MRVL", "XYZ:NBIS", "XYZ:NOW", "XYZ:PALLADIUM", "XYZ:PURRDAT", "XYZ:RKLB",
+    "XYZ:SOFTBANK", "XYZ:SP500", "XYZ:TTF", "XYZ:URANIUM", "XYZ:URNM", "XYZ:WHEAT", "XYZ:XLE",
+    "YZY", "ZEC", "ZEREBRO",
+]
+
+
+def effective_symbol_blocklist(gc: Any) -> List[str]:
+    gc = gc or {}
+    raw = gc.get("symbol_blocklist")
+    if raw is None:
+        raw = gc.get("block_symbols") if gc.get("block_symbols") is not None else gc.get("blocklist")
+    if raw is None:
+        return [] if FOLLOWER_NETWORK == "mainnet" else list(TESTNET_SYMBOL_BLOCKLIST)
+    return [str(x).strip().upper() for x in raw] if isinstance(raw, list) else []
+
+
 DAY_NOTIONAL_STALE_MS = 300_000  # a cached 24h volume older than this reads as unreadable (opens fail closed)
 _DAY_NOTIONAL_LOCK = threading.Lock()
 _DAY_NOTIONAL_THREAD: Optional[threading.Thread] = None
@@ -3298,9 +3327,7 @@ class ConfigManager:
         allow = (self.global_controls.get("symbol_allowlist") or
                  self.global_controls.get("allow_symbols") or
                  self.global_controls.get("allowlist"))
-        block = (self.global_controls.get("symbol_blocklist") or
-                 self.global_controls.get("block_symbols") or
-                 self.global_controls.get("blocklist"))
+        block = effective_symbol_blocklist(self.global_controls)
         if isinstance(block, list) and coin in {str(x).upper() for x in block}:
             return False, "SYMBOL_BLOCKED"
         if isinstance(allow, list) and allow and coin not in {str(x).upper() for x in allow}:
@@ -9682,11 +9709,7 @@ class ServiceStateWriter:
                 cfg.global_controls.get("allow_symbols") or
                 cfg.global_controls.get("allowlist") or []
             )
-            _eff_block = list(
-                cfg.global_controls.get("symbol_blocklist") or
-                cfg.global_controls.get("block_symbols") or
-                cfg.global_controls.get("blocklist") or []
-            )
+            _eff_block = effective_symbol_blocklist(cfg.global_controls)
             _eff_gc = {
                 "max_total_live_exposure_usd": cfg.max_total_exposure(),
                 "max_asset_directional_exposure_usd": cfg.max_asset_directional_exposure(),

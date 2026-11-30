@@ -875,7 +875,7 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "marketable_bps": 20.0,  # Boss's default slippage, 0.2 % (2026-10-09)
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
-    "symbol_blocklist": [],
+    "symbol_blocklist": None,  # unset = the testnet list in the engine; a saved list (even []) wins
     "min_24h_notional_usd": None,  # NEW, for Boss to ratify. Unset = testnet 10000 floor, mainnet off; a set value wins; 0 = off
 }
 
@@ -890,7 +890,10 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
             out[k] = v
     for k, default in _GLOBAL_CONTROLS_DEFAULTS.items():
         if k in raw:
-            if isinstance(default, list):
+            if k == "symbol_blocklist":
+                val = raw[k]
+                out[k] = None if val is None else ([str(s).strip().upper() for s in val] if isinstance(val, list) else [])
+            elif isinstance(default, list):
                 val = raw[k]
                 out[k] = [str(s).strip().upper() for s in val] if isinstance(val, list) else []
             elif default is None:
