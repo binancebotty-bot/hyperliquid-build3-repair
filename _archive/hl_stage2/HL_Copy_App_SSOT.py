@@ -875,33 +875,13 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "marketable_bps": 20.0,  # Boss's default slippage, 0.2 % (2026-10-09)
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
-    "symbol_blocklist": None,  # unset = the testnet list in the engine; a saved list (even []) wins
+    "symbol_blocklist": None,  # unset = no list; a saved list (even []) is what the engine blocks
     "min_24h_notional_usd": None,  # NEW, for Boss to ratify. Unset = testnet 10000 floor, mainnet off; a set value wins; 0 = off
 }
 
 
-# Testnet symbol blocklist default (Boss global control; the 96 entries saved on the PC). Shown in the form and
-# used by the engine while the saved symbol_blocklist is UNSET (engine copy: HL_Live_Copy_Service_Core.TESTNET_SYMBOL_BLOCKLIST;
-# test_core_symbol_blocklist_saved.py keeps the two equal). 10 entries are inferred, not quoted: see that test's notes.
-TESTNET_SYMBOL_BLOCKLIST_DEFAULT = [
-    "AI", "AI16Z", "AXL", "BADGER", "BLAST", "BLZ", "CANTO", "CATI", "CHILLGUY", "CHZ", "DOOD",
-    "ENA", "FARTCOIN", "FRIEND", "FTM", "FTT", "FXS", "HPOS", "HYPE", "ILV", "IP", "JELLY",
-    "JELLYJELLY", "JOE", "KDOGS", "LAUNCHCOIN", "LISTA", "MATIC", "MAV", "MAVIA", "MEW", "MKR",
-    "NEIROETH", "NFTI", "NTRN", "OM", "OMNI", "ONDO", "OX", "PANDORA", "PIXEL", "PROMPT", "PUMP",
-    "REQ", "RLB", "RNDR", "SCR", "STG", "STRAX", "TAO", "TNSR", "TON", "TST", "UNIBOT", "USTC",
-    "VET", "VINE", "VVV", "XMR", "XPL", "XYZ:ALUMINIUM", "XYZ:AVGO", "XYZ:BIRD", "XYZ:BRENTOIL",
-    "XYZ:BX", "XYZ:CORN", "XYZ:DKNG", "XYZ:DXY", "XYZ:EWJ", "XYZ:EWY", "XYZ:GME", "XYZ:HIMS",
-    "XYZ:HYUNDAI", "XYZ:IBM", "XYZ:IREN", "XYZ:JP225", "XYZ:KIOXIA", "XYZ:KORU", "XYZ:KR200",
-    "XYZ:LITE", "XYZ:MRVL", "XYZ:NBIS", "XYZ:NOW", "XYZ:PALLADIUM", "XYZ:PURRDAT", "XYZ:RKLB",
-    "XYZ:SOFTBANK", "XYZ:SP500", "XYZ:TTF", "XYZ:URANIUM", "XYZ:URNM", "XYZ:WHEAT", "XYZ:XLE",
-    "YZY", "ZEC", "ZEREBRO",
-]
-
-
 def _effective_symbol_blocklist(raw: Any) -> List[str]:
-    """What the engine will block: unset is the testnet list (mainnet: none); a saved list, even [], wins."""
-    if raw is None:
-        return [] if FOLLOWER_NETWORK == "mainnet" else list(TESTNET_SYMBOL_BLOCKLIST_DEFAULT)
+    """The symbols the engine will block: the saved list (upper-cased), or none when unset."""
     return [str(s).strip().upper() for s in raw] if isinstance(raw, list) else []
 
 

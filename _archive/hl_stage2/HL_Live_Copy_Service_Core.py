@@ -236,32 +236,13 @@ def follower_dex_scope() -> List[str]:
     return [""] + sorted(names | learned)
 
 
-# Testnet symbol blocklist (Boss global control; 96 entries saved on the PC in live_config.json, mtime 2026-11-27).
-# Used only while the saved symbol_blocklist is UNSET. A saved list (even []) wins. Opens and adds only; closes never blocked.
-# Source: hermes-gpt-control PR #8 comment 7270412688 (read-only). INFERRED, not quoted, and to verify before ratifying:
-# ENA FARTCOIN HYPE ONDO PUMP TAO VVV XMR XPL ZEC (the 10 entries that were on disk before the 87-market expansion).
-TESTNET_SYMBOL_BLOCKLIST = [
-    "AI", "AI16Z", "AXL", "BADGER", "BLAST", "BLZ", "CANTO", "CATI", "CHILLGUY", "CHZ", "DOOD",
-    "ENA", "FARTCOIN", "FRIEND", "FTM", "FTT", "FXS", "HPOS", "HYPE", "ILV", "IP", "JELLY",
-    "JELLYJELLY", "JOE", "KDOGS", "LAUNCHCOIN", "LISTA", "MATIC", "MAV", "MAVIA", "MEW", "MKR",
-    "NEIROETH", "NFTI", "NTRN", "OM", "OMNI", "ONDO", "OX", "PANDORA", "PIXEL", "PROMPT", "PUMP",
-    "REQ", "RLB", "RNDR", "SCR", "STG", "STRAX", "TAO", "TNSR", "TON", "TST", "UNIBOT", "USTC",
-    "VET", "VINE", "VVV", "XMR", "XPL", "XYZ:ALUMINIUM", "XYZ:AVGO", "XYZ:BIRD", "XYZ:BRENTOIL",
-    "XYZ:BX", "XYZ:CORN", "XYZ:DKNG", "XYZ:DXY", "XYZ:EWJ", "XYZ:EWY", "XYZ:GME", "XYZ:HIMS",
-    "XYZ:HYUNDAI", "XYZ:IBM", "XYZ:IREN", "XYZ:JP225", "XYZ:KIOXIA", "XYZ:KORU", "XYZ:KR200",
-    "XYZ:LITE", "XYZ:MRVL", "XYZ:NBIS", "XYZ:NOW", "XYZ:PALLADIUM", "XYZ:PURRDAT", "XYZ:RKLB",
-    "XYZ:SOFTBANK", "XYZ:SP500", "XYZ:TTF", "XYZ:URANIUM", "XYZ:URNM", "XYZ:WHEAT", "XYZ:XLE",
-    "YZY", "ZEC", "ZEREBRO",
-]
-
-
+# Symbol blocklist (Boss global control, header Global Controls). Saved list blocks opens and adds only; closes are
+# never blocked. Unset means no list. The 10k 24h volume filter is the testnet liquidity control, not this list.
 def effective_symbol_blocklist(gc: Any) -> List[str]:
     gc = gc or {}
     raw = gc.get("symbol_blocklist")
     if raw is None:
         raw = gc.get("block_symbols") if gc.get("block_symbols") is not None else gc.get("blocklist")
-    if raw is None:
-        return [] if FOLLOWER_NETWORK == "mainnet" else list(TESTNET_SYMBOL_BLOCKLIST)
     return [str(x).strip().upper() for x in raw] if isinstance(raw, list) else []
 
 

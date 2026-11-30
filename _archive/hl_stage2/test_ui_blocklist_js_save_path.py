@@ -43,7 +43,7 @@ def run_case(fields, loaded_list, confirm_answer):
         return {"error": "no output: " + p.stderr[-400:]}
     return json.loads(out)
 
-SAVED_96 = json.loads((HERE / "test_fixtures_blocklist_96.json").read_text(encoding="utf-8"))
+SAVED_96 = ["XYZ:MRVL", "HYPE"]   # a saved list; the default is now empty
 shown = ",".join(SAVED_96)
 
 r = run_case({"gcBlocklist": shown}, SAVED_96, True)
