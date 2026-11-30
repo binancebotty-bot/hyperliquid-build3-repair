@@ -30,7 +30,8 @@ check("ROUNDTRIP_KEEPS_MIN_24H_NOTIONAL", saved["min_24h_notional_usd"] == 5000.
 check("ROUNDTRIP_KEEPS_UNOWNED_KEY", saved.get("send_mode") == "ON", str(saved.get("send_mode")))
 again = ui._normalise_global_controls(saved)
 check("ROUNDTRIP_IDEMPOTENT", again == saved)
-check("NEW_KEY_DEFAULTS_TO_10000", ui._normalise_global_controls({})["min_24h_notional_usd"] == 10000.0)
+check("NEW_KEY_UNSET_BY_DEFAULT_SO_MAINNET_STAYS_OFF", ui._normalise_global_controls({})["min_24h_notional_usd"] is None)
+check("EXPLICIT_ZERO_SURVIVES_SAVE", ui._normalise_global_controls({"min_24h_notional_usd": 0})["min_24h_notional_usd"] == 0.0)
 
 # ---- engine: opens/adds blocked under the floor; closes never ----
 c.DAY_VOLUME_FETCHER = lambda: {"BTC": 5000.0, "ETH": 20000.0}
@@ -44,7 +45,23 @@ check("FETCH_ERROR_IS_UNREADABLE", cfg.liquidity_block("BTC")[0] is False)
 c.DAY_VOLUME_FETCHER = lambda: {"BTC": 5000.0}
 c._DAY_NOTIONAL_CACHE.update(ms=0, vals={})
 check("FLOOR_ZERO_TURNS_IT_OFF", cfg_with({"min_24h_notional_usd": 0}).liquidity_block("BTC") == (True, ""))
-check("UNSET_KEY_USES_10000_DEFAULT", cfg_with({}).liquidity_block("BTC")[0] is False)
+check("UNSET_KEY_USES_10000_DEFAULT_ON_TESTNET", cfg_with({}).liquidity_block("BTC")[0] is False)
+_net = c.FOLLOWER_NETWORK
+c.FOLLOWER_NETWORK = "mainnet"
+check("UNSET_KEY_IS_OFF_ON_MAINNET", cfg_with({}).liquidity_block("BTC") == (True, ""))
+check("EXPLICIT_10000_STILL_BLOCKS_ON_MAINNET", cfg_with({"min_24h_notional_usd": 10000}).liquidity_block("BTC")[0] is False)
+c.FOLLOWER_NETWORK = _net
+# ---- hot path: the volume read never waits on the network; a stale cache fails closed ----
+import time as _t
+c.DAY_VOLUME_FETCHER = None
+c.HL_INFO_URL = "http://10.255.255.1:81/info"  # black hole: connect hangs until HTTP_TIMEOUT_SEC
+c._DAY_NOTIONAL_CACHE.update(ms=0, vals={})
+t0 = _t.time(); outs = [cfg.liquidity_block("BTC") for _ in range(300)]; el = _t.time() - t0
+check("UNREACHABLE_VOLUME_ADDS_NO_HOT_PATH_DELAY", el < 0.5 and all(o[0] is False for o in outs), "%.4fs for 300 entries" % el)
+c._DAY_NOTIONAL_CACHE.update(ms=c.utc_now_ms() - c.DAY_NOTIONAL_STALE_MS - 60_000, vals={"BTC": 5000.0})
+check("STALE_CACHE_FAILS_CLOSED", cfg.liquidity_block("BTC")[0] is False and "UNREADABLE" in cfg.liquidity_block("BTC")[1])
+c._DAY_NOTIONAL_CACHE.update(ms=c.utc_now_ms(), vals={"BTC": 5000.0})
+check("FRESH_CACHE_IS_USED", cfg.liquidity_block("BTC")[0] is False and "ILLIQUID" in cfg.liquidity_block("BTC")[1])
 
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))

@@ -266,6 +266,14 @@ def global_controls_tests() -> None:
     own_led._recompute_net(own_led.data)
     close_d = decide({"symbol_blocklist": ["BTC"]}, long_btc, side="SELL", ledger=own_led, start=6.0)
     check("G4_BLOCKLIST_NEVER_BLOCKS_A_CLOSE", close_d[1] != "SYMBOL_BLOCKED" and close_d[0] != "SYMBOL_UNAVAILABLE", str(close_d))
+    # unreadable 24h volume: opens fail closed, a close still goes through
+    _seam = c.DAY_VOLUME_FETCHER
+    c.DAY_VOLUME_FETCHER = lambda: {}
+    add_unreadable = decide({}, long_btc, side="BUY", start=6.0)
+    close_unreadable = decide({}, long_btc, side="SELL", ledger=own_led, start=6.0)
+    c.DAY_VOLUME_FETCHER = _seam
+    check("G4_UNREADABLE_VOLUME_BLOCKS_ADD", add_unreadable[0] == "SYMBOL_UNAVAILABLE", str(add_unreadable))
+    check("G4_CLOSE_WITH_UNREADABLE_VOLUME_GOES_THROUGH", close_unreadable[0] != "SYMBOL_UNAVAILABLE", str(close_unreadable))
     check("G5_ALLOWLIST_BLOCKS_OTHERS", decide({"symbol_allowlist": ["ETH"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_NOT_ALLOWED"))
     check("G5_ALLOWLISTED_PASSES", decide({"symbol_allowlist": ["ETH", "BTC"]})[0] == "ENTRY_ALLOWED")
     check("G6_MAX_ORDER_NOTIONAL_BLOCKS", decide({"max_order_notional_usd": 500}) == ("SEND_BLOCKED_RISK", "max order notional exceeded"))

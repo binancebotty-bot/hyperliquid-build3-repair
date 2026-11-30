@@ -876,7 +876,7 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
     "symbol_blocklist": [],
-    "min_24h_notional_usd": 10000.0,  # NEW (coordinator decision, testnet): opens/adds blocked below this 24h notional; 0 = off
+    "min_24h_notional_usd": None,  # NEW, for Boss to ratify. Unset = testnet 10000 floor, mainnet off; a set value wins; 0 = off
 }
 
 
@@ -893,6 +893,8 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
             if isinstance(default, list):
                 val = raw[k]
                 out[k] = [str(s).strip().upper() for s in val] if isinstance(val, list) else []
+            elif default is None:
+                out[k] = None if raw[k] in (None, "") else max(0.0, fnum(raw[k]))
             else:
                 out[k] = max(0.0, fnum(raw[k]))
     if "marketable_slippage_pct" in raw:

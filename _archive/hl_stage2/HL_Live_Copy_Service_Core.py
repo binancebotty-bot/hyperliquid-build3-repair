@@ -236,26 +236,61 @@ def follower_dex_scope() -> List[str]:
     return [""] + sorted(names | learned)
 
 
+DAY_NOTIONAL_STALE_MS = 300_000  # a cached 24h volume older than this reads as unreadable (opens fail closed)
+_DAY_NOTIONAL_LOCK = threading.Lock()
+_DAY_NOTIONAL_THREAD: Optional[threading.Thread] = None
+
+
+def _fetch_day_notional_vals() -> Dict[str, float]:
+    """One read of 24h notional per coin. Runs only on the refresher thread, or through the test seam."""
+    if DAY_VOLUME_FETCHER is not None:
+        return DAY_VOLUME_FETCHER() or {}
+    r = requests.post(HL_INFO_URL, json={"type": "metaAndAssetCtxs"}, timeout=HTTP_TIMEOUT_SEC)
+    body = r.json() if r.status_code == 200 else None
+    if not isinstance(body, list) or len(body) != 2:
+        raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
+    names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
+    return {canonical_coin_key(n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
+            for n, ctx in zip(names, body[1] or [])}
+
+
+def _day_notional_refresher() -> None:
+    while True:
+        try:
+            vals = _fetch_day_notional_vals()
+            if vals:
+                with _DAY_NOTIONAL_LOCK:
+                    _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = utc_now_ms(), vals
+        except Exception:
+            pass  # keep the last good read; once it is older than DAY_NOTIONAL_STALE_MS, opens fail closed
+        time.sleep(DAY_NOTIONAL_TTL_MS / 1000.0)
+
+
+def _ensure_day_notional_refresher() -> None:
+    global _DAY_NOTIONAL_THREAD
+    with _DAY_NOTIONAL_LOCK:
+        if _DAY_NOTIONAL_THREAD is None or not _DAY_NOTIONAL_THREAD.is_alive():
+            _DAY_NOTIONAL_THREAD = threading.Thread(target=_day_notional_refresher, name="day-notional-refresher", daemon=True)
+            _DAY_NOTIONAL_THREAD.start()
+
+
 def day_notional_usd(coin: str) -> Optional[float]:
-    """24h notional (USD) of a follower perp from the info endpoint's dayNtlVlm, cached for DAY_NOTIONAL_TTL_MS.
-    None when it cannot be read: the caller treats unknown as blocked for opens (fail closed)."""
+    """24h notional (USD) of a follower perp (dayNtlVlm). Hot path: reads the cache only and never waits on the
+    network; a background thread refreshes the cache every DAY_NOTIONAL_TTL_MS. None when unreadable or stale:
+    the caller blocks opens (fail closed). The test seam DAY_VOLUME_FETCHER is read synchronously."""
     key = canonical_coin_key(coin)
     try:
-        now = utc_now_ms()
-        if now - int(_DAY_NOTIONAL_CACHE.get("ms") or 0) > DAY_NOTIONAL_TTL_MS or not _DAY_NOTIONAL_CACHE.get("vals"):
-            if DAY_VOLUME_FETCHER is not None:
-                vals = DAY_VOLUME_FETCHER() or {}
-            else:
-                r = requests.post(HL_INFO_URL, json={"type": "metaAndAssetCtxs"}, timeout=HTTP_TIMEOUT_SEC)
-                body = r.json() if r.status_code == 200 else None
-                if not isinstance(body, list) or len(body) != 2:
-                    return None
-                names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
-                vals = {canonical_coin_key(n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
-                        for n, ctx in zip(names, body[1] or [])}
-            _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = now, vals
-        v = _DAY_NOTIONAL_CACHE.get("vals", {}).get(key)
-        return None if v is None or v < 0 else float(v)
+        if DAY_VOLUME_FETCHER is not None:
+            v = (DAY_VOLUME_FETCHER() or {}).get(key)
+            return None if v is None or float(v) < 0 else float(v)
+        _ensure_day_notional_refresher()
+        with _DAY_NOTIONAL_LOCK:
+            ms = int(_DAY_NOTIONAL_CACHE.get("ms") or 0)
+            vals = _DAY_NOTIONAL_CACHE.get("vals") or {}
+        if not vals or utc_now_ms() - ms > DAY_NOTIONAL_STALE_MS:
+            return None
+        v = vals.get(key)
+        return None if v is None or float(v) < 0 else float(v)
     except Exception:
         return None
 
@@ -3243,7 +3278,12 @@ class ConfigManager:
     def liquidity_block(self, coin: str) -> Tuple[bool, str]:
         """Testnet liquidity floor (Boss: block any market under 10k). Opens and adds only; a close is never blocked here.
         Threshold is the global control min_24h_notional_usd (default 10000; 0 turns it off). Unknown volume fails closed."""
-        threshold = fnum(self.global_controls.get("min_24h_notional_usd"), 10000.0)
+        raw = self.global_controls.get("min_24h_notional_usd")
+        if raw is None or raw == "":
+            # unset: testnet floor is 10k (Boss's temp testnet control); mainnet is off unless the key is set
+            threshold = 0.0 if FOLLOWER_NETWORK == "mainnet" else 10000.0
+        else:
+            threshold = fnum(raw, 0.0)
         if threshold <= 0:
             return True, ""
         vol = day_notional_usd(coin)
