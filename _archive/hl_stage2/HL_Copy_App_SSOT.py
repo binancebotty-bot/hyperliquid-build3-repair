@@ -6427,6 +6427,14 @@ def _account_card_lines() -> List[str]:
             f'<div class="metric-line"><span>{net}</span><b title="{html.escape(addr)}">{html.escape(addr[:6] + "…" + addr[-4:])}</b></div>']
 
 
+def num_or_none(v: Any) -> Optional[float]:
+    return fnum(v) if has_num(v) else None
+
+
+def known_dual(v: Optional[float], base: float) -> str:
+    return "UNKNOWN" if v is None else dual(v, base)
+
+
 def render_home(state: Dict[str, Any]) -> str:
     state = dict(state)
     ui = load_ui_state()
@@ -6440,15 +6448,19 @@ def render_home(state: Dict[str, Any]) -> str:
     rows = sorted_rows(state)
     metric_rows = [r for r in rows if not r.get("is_user_wallet")]
     included_rows = [r for r in metric_rows if r.get("include_in_portfolio", True)]
-    lead_total = fnum(lead.get("realized")) + fnum(lead.get("unrealized"))
-    copy_total = fnum(copy.get("realized")) + fnum(copy.get("unrealized"))
-    delta_total = fnum(delta.get("equity"))
+    def pair_total(block: Dict[str, Any]) -> Optional[float]:
+        r, u = num_or_none(block.get("realized")), num_or_none(block.get("unrealized"))
+        return None if r is None or u is None else r + u
+    lead_total = pair_total(lead)
+    copy_total = pair_total(copy)
+    delta_total = num_or_none(delta.get("equity"))
     hist = state.get("portfolio_history", []) if isinstance(state.get("portfolio_history", []), list) else []
     lead_dd = get_current_dd(lead, hist, "lead")
     copy_dd = get_current_dd(copy, hist, "copy")
     lead_maxdd = get_max_dd(lead, hist, "lead")
     copy_maxdd = get_max_dd(copy, hist, "copy")
     open_notional = fnum(port.get("open_notional_usd"), sum(fnum(r.get("current_position_usd")) for r in included_rows))
+    open_notional_known = num_or_none(port.get("open_notional_usd")) is not None or "open_notional_usd" not in port
     max_open_notional = fnum(port.get("max_open_notional_usd"), open_notional)
     notional_x = open_notional / user_base if user_base else 0.0
     max_notional_x = max_open_notional / user_base if user_base else 0.0
@@ -6456,9 +6468,12 @@ def render_home(state: Dict[str, Any]) -> str:
     # Read from portfolio dict (which is populated from selected_aggregate) so
     # header and USER row always derive from the same canonical source.
     max_req_lev = fnum(port.get("max_required_leverage"))
+    req_lev_known = num_or_none(port.get("max_required_leverage")) is not None or "max_required_leverage" not in port
     win_avg = fnum(port.get("win_rate", avg([fnum(r.get("win_rate")) for r in included_rows if r.get("exit_count")])))
+    win_known = num_or_none(port.get("win_rate")) is not None or "win_rate" not in port
     avg_trade = avg([fnum(r.get("pnl_per_trade")) for r in included_rows if r.get("exit_count")])
     avg_trade_pct = fnum(port.get("avg_trade_pct"))
+    avg_trade_pct_known = num_or_none(port.get("avg_trade_pct")) is not None
     fill_count = sum(int(r.get("fill_count") or 0) for r in included_rows)
     exit_count = sum(int(r.get("exit_count") or 0) for r in included_rows)
     open_positions = sum(int(r.get("open_position_count") or 0) for r in included_rows)
@@ -6469,14 +6484,14 @@ def render_home(state: Dict[str, Any]) -> str:
         return f'<div class="card group-card {extra_cls}"><div class="label">{title}</div>' + "".join(lines) + '</div>'
     cards = "".join([
         group_card("ACCOUNT (EXCHANGE)", _account_card_lines()),
-        group_card("PNL", [small_metric("LEAD", dual(lead_total, user_base), lead_total), small_metric("COPY", dual(copy_total, user_base), copy_total), small_metric("Δ", dual(delta_total, user_base), delta_total)]),
-        group_card("REALISED", [small_metric("LEAD", dual(fnum(lead.get("realized")), user_base), fnum(lead.get("realized"))), small_metric("COPY", dual(fnum(copy.get("realized")), user_base), fnum(copy.get("realized")))]),
-        group_card("UNREALISED", [small_metric("LEAD", dual(fnum(lead.get("unrealized")), user_base), fnum(lead.get("unrealized"))), small_metric("COPY", dual(fnum(copy.get("unrealized")), user_base), fnum(copy.get("unrealized")))]),
+        group_card("PNL", [small_metric("LEAD", known_dual(lead_total, user_base), lead_total), small_metric("COPY", known_dual(copy_total, user_base), copy_total), small_metric("Δ", known_dual(delta_total, user_base), delta_total)]),
+        group_card("REALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("realized")), user_base), num_or_none(lead.get("realized"))), small_metric("COPY", known_dual(num_or_none(copy.get("realized")), user_base), num_or_none(copy.get("realized")))]),
+        group_card("UNREALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("unrealized")), user_base), num_or_none(lead.get("unrealized"))), small_metric("COPY", known_dual(num_or_none(copy.get("unrealized")), user_base), num_or_none(copy.get("unrealized")))]),
         group_card("DRAWDOWN", [small_metric("LEAD DD", format_dd(lead_dd, user_base), -lead_dd), small_metric("COPY DD", format_dd(copy_dd, user_base), -copy_dd), small_metric("COPY MAX", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
         group_card("MAX DD", [small_metric("LEAD", format_dd(lead_maxdd, user_base), -lead_maxdd), small_metric("COPY", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
-        group_card("EXPOSURE", [small_metric("OPEN", money(open_notional), open_notional), small_metric("MAX", money(max_open_notional), max_open_notional), small_metric("BASE", f"{notional_x:.2f}x / {max_notional_x:.2f}x", notional_x)]),
-        group_card("COPYABILITY", [small_metric("AVG TRADE %", pct(avg_trade_pct, 3), avg_trade_pct), small_metric("AVG TRADE $", money(avg_trade), avg_trade), small_metric("AVG POS", money(avg_pos_size), avg_pos_size), small_metric("REQ LEV", f"{max_req_lev:.2f}x", max_req_lev)]),
-        group_card("ACTIVITY", [small_metric("FILLS", str(fill_count), fill_count), small_metric("EXITS", str(exit_count), exit_count), small_metric("OPEN POS", str(open_positions), open_positions), small_metric("WIN", pct(win_avg), win_avg)]),
+        group_card("EXPOSURE", [small_metric("OPEN", money(open_notional) if open_notional_known else "UNKNOWN", open_notional if open_notional_known else None), small_metric("MAX", money(max_open_notional), max_open_notional), small_metric("BASE", f"{notional_x:.2f}x / {max_notional_x:.2f}x", notional_x)]),
+        group_card("COPYABILITY", [small_metric("AVG TRADE %", pct(avg_trade_pct, 3) if avg_trade_pct_known else "UNKNOWN", avg_trade_pct if avg_trade_pct_known else None), small_metric("AVG TRADE $", money(avg_trade), avg_trade), small_metric("AVG POS", money(avg_pos_size), avg_pos_size), small_metric("REQ LEV", f"{max_req_lev:.2f}x" if req_lev_known else "UNKNOWN", max_req_lev if req_lev_known else None)]),
+        group_card("ACTIVITY", [small_metric("FILLS", str(fill_count), fill_count), small_metric("EXITS", str(exit_count), exit_count), small_metric("OPEN POS", str(open_positions), open_positions), small_metric("WIN", pct(win_avg) if win_known else "UNKNOWN", win_avg if win_known else None)]),
         group_card("DB HEALTH", [small_metric(health_label, html.escape(health_detail), -1 if "ERROR" in health_label else 0), small_metric("CACHE", str(APP_HEALTH.get("cache_hits", 0)), 0), small_metric("BUILDS", str(APP_HEALTH.get("build_count", 0)), 0)], "health-card"),
     ])
     ranking = ui.get("ranking", {}) if isinstance(ui.get("ranking"), dict) else {}
