@@ -4577,11 +4577,88 @@ def project_isolated_liquidation_px(mark: float, is_long: bool, leverage: float,
     return mark - side * mark * (1.0 / leverage - l) / denom
 
 
+OWED_CLOSES_FILE = AUDIT_DIR / "owed_closes.json"
+OWED_STUCK_MS = 15 * 60 * 1000  # an owed close older than this, not yet cleared, raises one OWED_CLOSE_STUCK alert
+
+
+class OwedCloseQueue:
+    """Owed part of an owned close above the readable net (line 8). Kept until the leader's next close drains it, the
+    drain settles, the account is flat in that direction, or it is cleared. Persisted, so it survives a restart.
+    Entries are keyed by wallet|coin: {side, owed, created_ms, intent_ids, stuck_alerted}."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else OWED_CLOSES_FILE
+        self._lock = threading.Lock()
+        raw = load_json(self.path, {})
+        self._data: Dict[str, Dict[str, Any]] = raw if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _key(wallet: Any, coin: Any) -> str:
+        return "%s|%s" % (normalise_wallet(wallet), canonical_coin_key(coin))
+
+    def _save(self) -> None:
+        atomic_write_json(self.path, self._data)
+
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int) -> bool:
+        if amount <= POSITION_EPSILON:
+            return False
+        k = self._key(wallet, coin)
+        with self._lock:
+            e = self._data.get(k)
+            if e and e.get("side") != side:
+                raise ValueError("owed close on %s is %s; refusing %s" % (k, e.get("side"), side))
+            if e and str(intent_id) in e.get("intent_ids", []):
+                return False  # the same close attempt is never owed twice
+            if not e:
+                e = {"side": side, "owed": 0.0, "created_ms": int(now_ms), "intent_ids": [], "stuck_alerted": False}
+                self._data[k] = e
+            e["owed"] = round(float(e["owed"]) + float(amount), 10)
+            e.setdefault("intent_ids", []).append(str(intent_id))
+            self._save()
+        return True
+
+    def get(self, wallet: Any, coin: Any) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            e = self._data.get(self._key(wallet, coin))
+            return dict(e) if e else None
+
+    def settle(self, wallet: Any, coin: Any, sent: float) -> float:
+        k = self._key(wallet, coin)
+        with self._lock:
+            e = self._data.get(k)
+            if not e:
+                return 0.0
+            left = round(max(0.0, float(e["owed"]) - float(sent)), 10)
+            if left <= POSITION_EPSILON:
+                self._data.pop(k, None)
+            else:
+                e["owed"] = left
+            self._save()
+            return left
+
+    def clear(self, wallet: Any, coin: Any) -> None:
+        with self._lock:
+            if self._data.pop(self._key(wallet, coin), None) is not None:
+                self._save()
+
+    def stuck(self, now_ms: int, after_ms: int = OWED_STUCK_MS) -> List[Tuple[str, Dict[str, Any]]]:
+        out: List[Tuple[str, Dict[str, Any]]] = []
+        with self._lock:
+            for k, e in self._data.items():
+                if not e.get("stuck_alerted") and int(now_ms) - int(e.get("created_ms") or 0) > after_ms:
+                    e["stuck_alerted"] = True
+                    out.append((k, dict(e)))
+            if out:
+                self._save()
+        return out
+
+
 class SenderGateway:
     def __init__(self, cfg: ConfigManager, audit: AuditLogWriter, ledger: Optional[ManualLedger] = None):
         self.cfg = cfg
         self.audit = audit
         self.ledger = ledger
+        self.owed = OwedCloseQueue()
         self.truth_refresh: Optional[Callable[[], None]] = None  # the service: bring ledger + exchange snapshot up to date
         self._meta_cache: Dict[str, Dict[str, Any]] = {}
         self._index_cache: Dict[int, str] = {}
@@ -6180,6 +6257,7 @@ class SenderGateway:
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
         # owned size, NOT clamped to the exchange net. A readable flat net sends nothing.
         if abs(ex_net) <= POSITION_EPSILON:
+            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat: the owed part is moot
             return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
@@ -6213,6 +6291,8 @@ class SenderGateway:
             log_error("close_ledger_exchange_mismatch", RuntimeError(
                 f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized (same side)"))
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
+        if pure_reduce:
+            new_size = self._with_owed_drain(intent, ex_net, new_size, sz_dec, timing)
         return pure_reduce, new_size, ""
 
     def _sole_sleeve_on_coin(self, intent: Intent) -> bool:
@@ -6235,8 +6315,44 @@ class SenderGateway:
                 engine_can_close="False", engine_can_send="False",
                 notes=f"owned close above the readable net {ex_net}: sent reduce-only {net_part}, owed {excess} not sent; "
                       f"intent_id={intent.intent_id}")
+            self.owed.add(wallet, key, intent.copy_side, excess, intent.intent_id, utc_now_ms())
         except Exception as exc:
             log_error("owe_close_excess", exc)
+
+    def _with_owed_drain(self, intent: Intent, ex_net: float, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
+        """A close inside the readable net also sends the owed part of the same leader's earlier close, never past the net
+        (so never past flat, never crossing zero) and never more than is owed. Recorded in timing for settlement."""
+        try:
+            self._owed_stuck_check()
+            entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
+            if not entry or entry.get("side") != intent.copy_side:
+                return new_size
+            room = abs(ex_net)
+            total = self._floor_wire_size(round(min(new_size + float(entry["owed"]), room), 10), sz_dec)
+            drain = round(total - new_size, 10)
+            if drain <= POSITION_EPSILON or total > room + 1e-12:
+                return new_size
+            if isinstance(timing, dict):
+                timing["owed_drain"] = drain
+            return total
+        except Exception as exc:
+            log_error("owed_drain", exc)
+            return new_size
+
+    def _settle_owed_drain(self, intent: Intent, timing: Any) -> None:
+        """Called when the close fills: the owed part that rode along with it is settled."""
+        try:
+            drain = float(timing.get("owed_drain") or 0.0) if isinstance(timing, dict) else 0.0
+            if drain > POSITION_EPSILON:
+                self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, drain)
+        except Exception as exc:
+            log_error("owed_settle", exc)
+
+    def _owed_stuck_check(self) -> None:
+        for k, entry in self.owed.stuck(utc_now_ms()):
+            log_error("owed_close_stuck", RuntimeError(
+                "OWED_CLOSE_STUCK %s side=%s owed=%s since_ms=%s intents=%s" % (
+                    k, entry.get("side"), entry.get("owed"), entry.get("created_ms"), len(entry.get("intent_ids", [])))))
 
     def _repair_ledger_if_exchange_flat(self, intent: Intent, exchange_error: str) -> str:
         """The exchange refused a reduce-only close because it holds nothing to reduce (outage tests: 24 of 318 rejects in 24 h, RESOLV
@@ -7127,6 +7243,7 @@ class SenderGateway:
             if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
                 self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
+                self._settle_owed_drain(intent, timing)
                 # a close that only part-filled (thin book) leaves the rest standing as a reduce-only close at the
                 # same price, so the position still goes flat (run 4: leftovers stayed open as dust)
                 filled = self._filled_size(response)

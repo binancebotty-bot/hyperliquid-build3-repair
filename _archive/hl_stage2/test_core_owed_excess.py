@@ -25,6 +25,7 @@ def world(sleeves, net):
         led.sleeve(w, "BTC")["signed_size"] = size
     led._recompute_net(led.data)
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    gw.owed = c.OwedCloseQueue(TMP / ("owed%d.json" % _n[0]))  # each case has its own owed queue
     st = {"net": net}
     gw._fresh_exchange_net = lambda coin: st["net"]
     return gw, led, st
