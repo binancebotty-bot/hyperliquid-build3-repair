@@ -155,3 +155,62 @@ if __name__ == "__main__":
     rc = pytest.main(["-q", __file__, "-p", "no:cacheprovider"], plugins=[counter])
     print(f"TOTAL={counter.passed + counter.failed} FAILED={counter.failed}")
     raise SystemExit(int(rc))
+
+
+def test_symbol_blocklist_post_readback_and_render_binding(tmp_path, monkeypatch):
+    ui, TestClient = _setup(tmp_path, monkeypatch)
+    typed_symbols = [" doge ", "\rsol\n", "xrp"]
+    with TestClient(ui.app) as client:
+        response = client.post("/api/global-controls", json={"symbol_blocklist": typed_symbols})
+        readback = client.get("/api/global-controls")
+    expected = ["DOGE", "SOL", "XRP"]
+    assert response.status_code == 200
+    assert response.json()["global_controls"]["symbol_blocklist"] == expected
+    assert readback.status_code == 200
+    assert readback.json()["global_controls"]["symbol_blocklist"] == expected
+    saved = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
+    assert saved["global_controls"]["symbol_blocklist"] == expected
+    panel = ui.render_live_copy_control_panel()
+    assert 'id="gcBlocklist"' in panel
+    assert "f('gcBlocklist',(gc.symbol_blocklist||[]).join(','))" in panel
+    assert "window.__gcBlockLoaded=(gc.symbol_blocklist||[]).map(s=>String(s).trim().toUpperCase()).join(',')" in panel
+
+
+def test_10000_usd_notional_filter_is_displayed_and_matches_saved_value(tmp_path, monkeypatch):
+    ui, TestClient = _setup(tmp_path, monkeypatch)
+    initial = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
+    initial["global_controls"]["min_24h_notional_usd"] = 10000
+    ui.LIVE_COPY_CONFIG_FILE.write_text(json.dumps(initial), encoding="utf-8")
+    with TestClient(ui.app) as client:
+        response = client.get("/api/global-controls")
+    assert response.status_code == 200
+    assert response.json()["global_controls"]["min_24h_notional_usd"] == 10000.0
+    saved = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
+    assert saved["global_controls"]["min_24h_notional_usd"] == 10000
+    panel = ui.render_live_copy_control_panel()
+    assert "10,000 USD" in panel or "$10,000" in panel, "the rendered header controls do not disclose the stored 10,000 USD 24h notional filter"
+
+
+def test_send_modes_persist_and_render_truthfully_including_unconfirmed_on(tmp_path, monkeypatch):
+    ui, TestClient = _setup(tmp_path, monkeypatch)
+    panel = ui.render_live_copy_control_panel()
+    for control_id in ('lcSendModeOff', 'lcSendModeCloseOnly', 'lcSendModeOn'):
+        assert f'id="{control_id}"' in panel
+    assert "st.send_mode" in panel
+    with TestClient(ui.app) as client:
+        unconfirmed = client.post("/api/global-controls", json={"send_mode": "ON"})
+        readback_unconfirmed = client.get("/api/global-controls")
+        assert unconfirmed.status_code == 200
+        assert unconfirmed.json()["send_mode"] == "OFF"
+        assert readback_unconfirmed.json()["send_mode"] == "OFF"
+        assert json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))["global_controls"]["send_mode"] == "OFF"
+        for requested, stored, shown in (("OFF", "OFF", "OFF"), ("CLOSE ONLY", "CLOSE", "CLOSE ONLY"), ("ON", "ON", "ON")):
+            response = client.post("/api/global-controls", json={"send_mode": requested, "confirmed": True})
+            readback = client.get("/api/global-controls")
+            saved = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
+            assert response.status_code == 200
+            assert response.json()["send_mode"] == shown
+            assert readback.json()["send_mode"] == shown
+            assert saved["global_controls"]["send_mode"] == stored
+    assert not ui.LIVE_COPY_ORDER_INTENTS_CSV.exists()
+    assert not ui.SEND_ATTEMPTS_CSV.exists()
