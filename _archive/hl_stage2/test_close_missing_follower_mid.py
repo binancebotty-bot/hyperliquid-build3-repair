@@ -65,41 +65,54 @@ def intent(lifecycle, side, size):
                     "EXIT_ALLOWED" if closing else "ENTRY_ALLOWED", lifecycle,
                     "s1", "", "LONG", size, size, closing, closing, c.utc_now_ms(), f"lifecycle={lifecycle};")
 
-# Both follower mids missing: the fresh allMids mid returns 0, and the follower position mark returns 0 too.
-MARK_CALLS = []
-def no_mid(coin):
-    return 0.0
-def no_mark(coin):
-    MARK_CALLS.append(coin)
-    return 0.0
-
-orig = (c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK)
-c.FOLLOWER_NETWORK = "testnet-other"   # cross-network: a fresh follower price is required for every order
-c.follower_mid, c.follower_position_mark = no_mid, no_mark
-try:
-    CALLS.clear(); MARK_CALLS.clear()
-    gw = gateway()
-    bps = gw.cfg.marketable_bps()
-    ok, status, res = gw._send_real(intent("EXIT", "SELL", 1.0))
-    check("CLOSE_WITH_BOTH_MIDS_MISSING_IS_NOT_BLOCKED", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
-          and len(CALLS) == 1, f"status={status} calls={CALLS}")
-    check("CLOSE_TRIED_POSITION_MARK_FALLBACK_FIRST", MARK_CALLS == ["BTC"], f"mark_calls={MARK_CALLS}")
-    if CALLS:
-        px = CALLS[0]["px"]
-        floor_px = LEADER_FILL_PX * (1.0 - bps / 10000.0)
-        check("CLOSE_PRICED_FROM_LEADER_FILL_WITHIN_BAND",
-              CALLS[0]["reduce_only"] is True and floor_px - 0.011 <= px <= LEADER_FILL_PX + 1e-9,
-              f"px={px} band=[{floor_px:.2f}, {LEADER_FILL_PX}] bps={bps}")
-    else:
-        check("CLOSE_PRICED_FROM_LEADER_FILL_WITHIN_BAND", False, f"no order sent status={status}")
+def run_checks():
+    """Runs the checks once; returns the list of failed check names."""
+    R.clear()
     CALLS.clear()
-    gw = gateway()
-    ok, status, res = gw._send_real(intent("ENTRY", "BUY", 1.0))
-    check("ENTRY_WITH_NO_FRESH_FOLLOWER_MID_STILL_REFUSED", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and CALLS == [],
-          f"status={status} calls={CALLS}")
-finally:
-    c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK = orig
+    # Both follower mids missing: the fresh allMids mid returns 0, and the follower position mark returns 0 too.
+    MARK_CALLS = []
+    def no_mid(coin):
+        return 0.0
+    def no_mark(coin):
+        MARK_CALLS.append(coin)
+        return 0.0
 
-failed = [n for n, ok in R if not ok]
-print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
-raise SystemExit(1 if failed else 0)
+    orig = (c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK)
+    c.FOLLOWER_NETWORK = "testnet-other"   # cross-network: a fresh follower price is required for every order
+    c.follower_mid, c.follower_position_mark = no_mid, no_mark
+    try:
+        CALLS.clear(); MARK_CALLS.clear()
+        gw = gateway()
+        bps = gw.cfg.marketable_bps()
+        ok, status, res = gw._send_real(intent("EXIT", "SELL", 1.0))
+        check("CLOSE_WITH_BOTH_MIDS_MISSING_IS_NOT_BLOCKED", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
+              and len(CALLS) == 1, f"status={status} calls={CALLS}")
+        check("CLOSE_TRIED_POSITION_MARK_FALLBACK_FIRST", MARK_CALLS == ["BTC"], f"mark_calls={MARK_CALLS}")
+        if CALLS:
+            px = CALLS[0]["px"]
+            floor_px = LEADER_FILL_PX * (1.0 - bps / 10000.0)
+            check("CLOSE_PRICED_FROM_LEADER_FILL_WITHIN_BAND",
+                  CALLS[0]["reduce_only"] is True and floor_px - 0.011 <= px <= LEADER_FILL_PX + 1e-9,
+                  f"px={px} band=[{floor_px:.2f}, {LEADER_FILL_PX}] bps={bps}")
+        else:
+            check("CLOSE_PRICED_FROM_LEADER_FILL_WITHIN_BAND", False, f"no order sent status={status}")
+        CALLS.clear()
+        gw = gateway()
+        ok, status, res = gw._send_real(intent("ENTRY", "BUY", 1.0))
+        check("ENTRY_WITH_NO_FRESH_FOLLOWER_MID_STILL_REFUSED", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and CALLS == [],
+              f"status={status} calls={CALLS}")
+    finally:
+        c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK = orig
+
+    return [n for n, ok in R if not ok]
+
+
+def test_close_sends_with_both_follower_mids_missing():
+    failed = run_checks()
+    assert failed == [], "failed checks: %s" % failed
+
+
+if __name__ == "__main__":
+    failed = run_checks()
+    print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
+    raise SystemExit(1 if failed else 0)
