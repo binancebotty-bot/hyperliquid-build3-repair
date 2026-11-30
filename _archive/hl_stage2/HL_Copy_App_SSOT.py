@@ -880,6 +880,31 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
 }
 
 
+# Testnet symbol blocklist default (Boss global control; the 96 entries saved on the PC). Shown in the form and
+# used by the engine while the saved symbol_blocklist is UNSET (engine copy: HL_Live_Copy_Service_Core.TESTNET_SYMBOL_BLOCKLIST;
+# test_core_symbol_blocklist_saved.py keeps the two equal). 10 entries are inferred, not quoted: see that test's notes.
+TESTNET_SYMBOL_BLOCKLIST_DEFAULT = [
+    "AI", "AI16Z", "AXL", "BADGER", "BLAST", "BLZ", "CANTO", "CATI", "CHILLGUY", "CHZ", "DOOD",
+    "ENA", "FARTCOIN", "FRIEND", "FTM", "FTT", "FXS", "HPOS", "HYPE", "ILV", "IP", "JELLY",
+    "JELLYJELLY", "JOE", "KDOGS", "LAUNCHCOIN", "LISTA", "MATIC", "MAV", "MAVIA", "MEW", "MKR",
+    "NEIROETH", "NFTI", "NTRN", "OM", "OMNI", "ONDO", "OX", "PANDORA", "PIXEL", "PROMPT", "PUMP",
+    "REQ", "RLB", "RNDR", "SCR", "STG", "STRAX", "TAO", "TNSR", "TON", "TST", "UNIBOT", "USTC",
+    "VET", "VINE", "VVV", "XMR", "XPL", "XYZ:ALUMINIUM", "XYZ:AVGO", "XYZ:BIRD", "XYZ:BRENTOIL",
+    "XYZ:BX", "XYZ:CORN", "XYZ:DKNG", "XYZ:DXY", "XYZ:EWJ", "XYZ:EWY", "XYZ:GME", "XYZ:HIMS",
+    "XYZ:HYUNDAI", "XYZ:IBM", "XYZ:IREN", "XYZ:JP225", "XYZ:KIOXIA", "XYZ:KORU", "XYZ:KR200",
+    "XYZ:LITE", "XYZ:MRVL", "XYZ:NBIS", "XYZ:NOW", "XYZ:PALLADIUM", "XYZ:PURRDAT", "XYZ:RKLB",
+    "XYZ:SOFTBANK", "XYZ:SP500", "XYZ:TTF", "XYZ:URANIUM", "XYZ:URNM", "XYZ:WHEAT", "XYZ:XLE",
+    "YZY", "ZEC", "ZEREBRO",
+]
+
+
+def _effective_symbol_blocklist(raw: Any) -> List[str]:
+    """What the engine will block: unset is the testnet list (mainnet: none); a saved list, even [], wins."""
+    if raw is None:
+        return [] if FOLLOWER_NETWORK == "mainnet" else list(TESTNET_SYMBOL_BLOCKLIST_DEFAULT)
+    return [str(s).strip().upper() for s in raw] if isinstance(raw, list) else []
+
+
 def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
@@ -907,6 +932,7 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
 
 def _global_controls_for_ui(raw: Any) -> Dict[str, Any]:
     out = _normalise_global_controls(raw)
+    out["symbol_blocklist"] = _effective_symbol_blocklist(out.get("symbol_blocklist"))
     out["marketable_slippage_pct"] = round(fnum(out.get("marketable_bps")) / 100.0, 6)
     out["marketable_slippage_off"] = fnum(out.get("marketable_bps")) <= 0
     out["close_adverse_diff_off"] = fnum(out.get("max_close_adverse_diff_pct")) <= 0
@@ -7700,7 +7726,7 @@ function loadGcForm(gc){
   const closePct=gc.max_close_adverse_diff_pct!=null?gc.max_close_adverse_diff_pct:0;
   f('gcMktPct',mktPct);f('gcCloseAdv',closePct);st('gcCloseAdvState',closePct);
   {const el=root.querySelector('#gcMktPctState');if(el)el.textContent=Number(mktPct||0)<=0?'0 = NO slippage allowed: orders are priced exactly at the reference price and may not fill':'';}
-  f('gcAllowlist',(gc.symbol_allowlist||[]).join(','));f('gcBlocklist',(gc.symbol_blocklist||[]).join(','));
+  f('gcAllowlist',(gc.symbol_allowlist||[]).join(','));f('gcBlocklist',(gc.symbol_blocklist||[]).join(','));window.__gcBlockCount=(gc.symbol_blocklist||[]).length;window.__gcBlockLoaded=(gc.symbol_blocklist||[]).map(s=>String(s).trim().toUpperCase()).join(',');
 }
 root.querySelector('#lcRefresh').addEventListener('click',()=>refresh());
 const gcPanel=root.querySelector('#lcGlobalControlsPanel'), gcToggle=root.querySelector('#lcGcToggle'), gcClose=root.querySelector('#lcGcClose');
@@ -7712,8 +7738,11 @@ root.querySelector('#lcGcSave').addEventListener('click',async()=>{
   const gs=root.querySelector('#lcGcStatus');
   const g=id=>parseFloat(root.querySelector('#'+id).value)||0;
   const gl=id=>(root.querySelector('#'+id).value||'').split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+  const gcBlockNow=gl('gcBlocklist');let gcConfirmClear=false;
+  if(gcBlockNow.length===0&&(window.__gcBlockCount||0)>0){if(!window.confirm('Clear the symbol blocklist? Opens and adds on those markets will be allowed again.')){gs.textContent='Not saved: blocklist unchanged';gs.className='lc-status lc-bad';return;}gcConfirmClear=true;}
+  const gcBlockChanged=gcBlockNow.join(',')!==(window.__gcBlockLoaded||'');
   try{gs.textContent='Saving...';gs.className='lc-status';
-    await jpost('/api/global-controls',{max_total_live_exposure_usd:g('gcMaxTotal'),max_asset_directional_exposure_usd:g('gcMaxDir'),max_daily_loss_usd:g('gcMaxDailyLoss'),max_wallet_exposure_usd:g('gcMaxWallet'),max_order_notional_usd:g('gcMaxOrder'),marketable_slippage_pct:g('gcMktPct'),max_close_adverse_diff_pct:g('gcCloseAdv'),symbol_allowlist:gl('gcAllowlist'),symbol_blocklist:gl('gcBlocklist')});
+    await jpost('/api/global-controls',{max_total_live_exposure_usd:g('gcMaxTotal'),max_asset_directional_exposure_usd:g('gcMaxDir'),max_daily_loss_usd:g('gcMaxDailyLoss'),max_wallet_exposure_usd:g('gcMaxWallet'),max_order_notional_usd:g('gcMaxOrder'),marketable_slippage_pct:g('gcMktPct'),max_close_adverse_diff_pct:g('gcCloseAdv'),symbol_allowlist:gl('gcAllowlist'),symbol_blocklist:gcBlockChanged?gcBlockNow:undefined,confirm_clear_blocklist:gcConfirmClear});
     gs.textContent='Saved';gs.className='lc-status lc-ok';}catch(e){gs.textContent=e.message||String(e);gs.className='lc-status lc-bad';}
 });
  async function changeSendMode(mode){
@@ -8012,6 +8041,13 @@ async def set_global_controls(req: Request):
             raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
             kept["send_mode"] = "CLOSE" if raw_mode in {"CLOSE", "CLOSE ONLY", "CLO"} else raw_mode if raw_mode in {"OFF", "ON"} else "OFF"
         normalised = _normalise_global_controls(submitted)
+        if "symbol_blocklist" in submitted:
+            # a save that would empty a non-empty effective list needs an explicit confirmation (the form cannot silently clear it)
+            prev_block = _effective_symbol_blocklist(kept.get("symbol_blocklist") if "symbol_blocklist" in kept else None)
+            if prev_block and not normalised.get("symbol_blocklist") and not (isinstance(body, dict) and body.get("confirm_clear_blocklist") is True):
+                return JSONResponse({"ok": False, "error": "BLOCKLIST_CLEAR_NEEDS_CONFIRMATION",
+                                     "detail": "the symbol blocklist is not empty; send confirm_clear_blocklist:true to clear it"},
+                                    status_code=409)
         updates = {"marketable_bps" if k == "marketable_slippage_pct" else k: normalised["marketable_bps" if k == "marketable_slippage_pct" else k] for k in submitted}
         config["global_controls"] = {**kept, **updates, "send_mode": kept.get("send_mode", "OFF")}
         _save_live_copy_config(config)
