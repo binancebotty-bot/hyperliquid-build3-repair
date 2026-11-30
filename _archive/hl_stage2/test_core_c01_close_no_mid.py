@@ -87,7 +87,7 @@ CALLS.clear()
 gw = gateway()
 ok, status, res = gw._send_real(intent("EXIT", "SELL", 1.0))
 check("C01_CROSS_NET_CLOSE_WITHOUT_MID_IS_NOT_REJECTED", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
-      and len(CALLS) == 1 and CALLS[0]["reduce_only"] is True, f"{status} calls={CALLS}")
+      and len(CALLS) == 1 and CALLS[0]["reduce_only"] is False, f"{status} calls={CALLS}")  # Boss 30 Nov: closes not reduce-only
 restore()
 
 # site 2: same network, adverse-diff control on, no follower mid
@@ -115,7 +115,7 @@ c.follower_mid = lambda coin: 100.0
 CALLS.clear()
 gw = gateway()
 ok, status, res = gw._send_real(intent("EXIT", "SELL", 1.0))
-check("C01_CLOSE_WITH_MID_UNCHANGED", len(CALLS) == 1 and CALLS[0]["reduce_only"] is True, f"{status} {CALLS}")
+check("C01_CLOSE_WITH_MID_UNCHANGED", len(CALLS) == 1 and CALLS[0]["reduce_only"] is False, f"{status} {CALLS}")
 restore()
 
 # send OFF: nothing is sent, close or not, with or without a mid

@@ -1,4 +1,6 @@
-"""Owed excess of an owned close above a readable net (line 18 split, coordinator 23:53Z). Each case asserts the EXCHANGE net
+"""Owned close above a readable net. Line 18 (sole sleeve): the whole position closes at the readable net, not reduce-only,
+no owed. Boss 30 Nov 12:38Z: a shared coin sends the owned size not reduce-only; a mismatch only alerts. The owed queue is
+not written by closes any more. Each case asserts the EXCHANGE net
 after the sends and the ledger after the repair. Run from _archive/hl_stage2: HL_LIVE_ENV_FILE=/nonexistent python -u test_core_owed_excess.py"""
 import os, sys, tempfile
 from pathlib import Path
@@ -41,15 +43,15 @@ def send(gw, side, size, wallet=A):
 def ours(led, wallet=A):
     return led.sleeve(wallet, "BTC")["signed_size"]
 
-# 1) sole sleeve, net 10, owned 12: send 10 reduce-only; the exchange goes flat; the repair clears our phantom 2
+# 1) sole sleeve, net 10, owned 12: Boss 30 Nov 12:50Z (line 9, final): the owned 12 goes out, not reduce-only, not clamped;
+#    the account follows the sleeve and ends at -2. The sleeve fills to 0.
 gw, led, st = world({A: 12.0}, 10.0)
 r = send(gw, "SELL", 12)
-check("SOLE_10_12_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
-st["net"] -= r[1]                                   # the 10 fills on the exchange
-check("SOLE_10_12_EXCHANGE_ENDS_FLAT", abs(st["net"]) < 1e-9, str(st["net"]))
-led.sleeve(A, "BTC")["signed_size"] = 12.0 - r[1]; led._recompute_net(led.data)   # the fill is matched: our sleeve is 2
-rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "owed excess")
-check("SOLE_10_12_REPAIR_CLEARS_PHANTOM_2", abs(ours(led)) < 1e-9 and bool(rep), f"ledger={ours(led)} note={rep[:60]}")
+check("SOLE_10_12_SENDS_OWNED_12_NOT_REDUCE_ONLY", r == (False, 12.0, ""), str(r))
+st["net"] -= r[1]                                   # the 12 fills on the exchange
+check("SOLE_10_12_EXCHANGE_ENDS_AT_MINUS_2", abs(st["net"] - (-2.0)) < 1e-9, str(st["net"]))
+led.sleeve(A, "BTC")["signed_size"] = 0.0; led._recompute_net(led.data)   # the fill is matched: our sleeve is flat
+check("SOLE_10_12_WRITES_NO_OWED", gw.owed.get(A, "BTC") is None, str(gw.owed.get(A, "BTC")))
 
 # 2) shared coin: ours +12, another leader -2, exchange +10: the owned 12 goes out not reduce-only and nets to -2
 gw, led, st = world({A: 12.0, D: -2.0}, 10.0)
@@ -63,14 +65,14 @@ check("SHARED_OTHER_LEADER_SLEEVE_UNTOUCHED", abs(led.sleeve(D, "BTC")["signed_s
 # 3) sole, net 10, owned 4: unchanged, reduce-only 4
 gw, led, st = world({A: 4.0}, 10.0)
 r = send(gw, "SELL", 4)
-check("SOLE_10_4_UNCHANGED", r == (True, 4.0, ""), str(r))
+check("SOLE_10_4_SENDS_OWNED_NOT_REDUCE_ONLY", r == (False, 4.0, ""), str(r))
 
-# 4) short mirror, sole: ours -12, net -10, BUY 12 -> reduce-only 10; the exchange ends flat
+# 4) short mirror, sole: ours -12, net -10, BUY 12 -> the owned 12 goes out, not reduce-only; the account ends at +2
 gw, led, st = world({A: -12.0}, -10.0)
 r = send(gw, "BUY", 12)
-check("SHORT_MIRROR_SOLE_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
+check("SHORT_MIRROR_SOLE_SENDS_OWNED_12_NOT_REDUCE_ONLY", r == (False, 12.0, ""), str(r))
 st["net"] += r[1]
-check("SHORT_MIRROR_EXCHANGE_ENDS_FLAT", abs(st["net"]) < 1e-9, str(st["net"]))
+check("SHORT_MIRROR_EXCHANGE_ENDS_AT_PLUS_2", abs(st["net"] - 2.0) < 1e-9, str(st["net"]))
 
 # 5) short mirror, shared: ours -12, another leader +2, net -10: BUY 12 goes out as owned size, the exchange ends at +2
 gw, led, st = world({A: -12.0, D: 2.0}, -10.0)
@@ -93,15 +95,14 @@ r = send(gw, "SELL", 2)
 rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "converge residual")
 check("CONVERGE_RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
 
-# 8) shared coin but the LEDGER does not match the EXCHANGE (23:10Z review): exchange +10, ledger sum -8 (our 12, other -20).
-#    Sending the owned 12 would take the account to -2 while the ledger expects -20: an unexplained zero-cross. Narrow guard:
-#    reduce-only at the readable net (cannot flip) and the excess owed with an alert. The exchange ends flat, not short.
+# 8) shared coin but the LEDGER does not match the EXCHANGE: exchange +10, ledger sum -8 (our 12, other -20).
+#    Boss 30 Nov 12:38Z ruling (4): a mismatch only alerts. The owned 12 goes out NOT reduce-only, and the exchange ends at -2.
 gw, led, st = world({A: 12.0, D: -20.0}, 10.0)
 check("MISMATCH_LEDGER_SUM_NOT_EQUAL_EXCHANGE", abs(led.coin_net("BTC") - 10.0) > 1e-9, str(led.coin_net("BTC")))
 r = send(gw, "SELL", 12)
-check("MISMATCH_SHARED_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
+check("MISMATCH_SHARED_SENDS_OWNED_NOT_REDUCE_ONLY", r == (False, 12.0, ""), str(r))
 st["net"] -= r[1]
-check("MISMATCH_EXCHANGE_ENDS_FLAT_NOT_SHORT", abs(st["net"]) < 1e-9, str(st["net"]))
+check("MISMATCH_EXCHANGE_ENDS_AT_OWNED_SIZE_SHORT_2", abs(st["net"] - (-2.0)) < 1e-9, str(st["net"]))
 
 # 9) same side, ledger and exchange disagree (coordinator 00:19Z): exchange -2, ledger -8, owned SELL 12. The owned size goes out
 #    as the leader sized it (line 9 unchanged; nothing is held), and the mismatch is logged for the operator.

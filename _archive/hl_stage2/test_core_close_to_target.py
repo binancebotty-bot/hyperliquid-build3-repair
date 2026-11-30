@@ -1,5 +1,5 @@
 """Closes send the fill-proven owned size, not clamped to the exchange net (Boss 18 Nov 13:10Z, ops/BOSS_RULES_CHECKLIST.md
-line 9); CLOSE ONLY, dust and switch-off stay reduce-only. Run (from _archive/hl_stage2): HL_LIVE_ENV_FILE=/nonexistent python -u test_core_close_to_target.py"""
+line 9). Boss 30 Nov 12:38Z: a close may cross zero, is NOT reduce-only, and writes no owed queue; dust and switch-off stay reduce-only. Run (from _archive/hl_stage2): HL_LIVE_ENV_FILE=/nonexistent python -u test_core_close_to_target.py"""
 import os, sys, math
 from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -17,7 +17,7 @@ OWED = []
 
 def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, lifecycle_exit=True, sz_dec=2, min_ok=None, env=None, lag=False, gmode="ON"):
     snap = ({"RESOLV": ex}, "") if readable else ({}, "exchange snapshot unavailable")
-    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
+    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
     me._reduce_only_for_intent = lambda i: lifecycle_exit
     me._persisted_exchange_positions = lambda: snap
     me._fresh_exchange_net = lambda coin: (ex if readable else None)
@@ -36,38 +36,38 @@ def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, 
             else: os.environ["HL_LIVE_CLOSE_TO_TARGET"] = old
 
 OK = lambda s: True
-check("AGREEING_CLOSE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, min_ok=OK) == (True, 10.0, ""))
-check("CLOSE_ABOVE_NET_SENDS_NET_PART_REDUCE_ONLY", plan("SELL", 10, 5, 5, min_ok=OK) == (True, 5.0, ""))  # edge of line 9 (23:46Z)  # other sleeves net: goes net short 5
-check("ABOVE_NET_SENDS_NET_PART_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (True, 4.0, ""))  # edge of line 9 (23:46Z)
+check("AGREEING_CLOSE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, min_ok=OK) == (False, 10.0, ""))
+check("CLOSE_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 5, 5, min_ok=OK) == (False, 10.0, ""))  # edge of line 9 (23:46Z)  # other sleeves net: goes net short 5
+check("ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (False, 10.0, ""))  # edge of line 9 (23:46Z)
 r = plan("SELL", 10, 10, 0.0, min_ok=OK)
 check("EXCHANGE_FLAT_SENDS_NOTHING", r[1] == 0.0 and r[2])
 r = plan("SELL", 10, 10, -5.0, min_ok=OK)
 check("PAST_TARGET_SENDS_OWNED_SIZE_NOT_CLAMPED", r == (False, 10.0, ""), str(r))  # Boss line 9: net -5 is not flat
 r = plan("SELL", 10, 10, 100.0, min_ok=OK)
-check("NEVER_CLOSES_MORE_THAN_THE_LEADER_CLOSE", r == (True, 10.0, ""), str(r))
+check("NEVER_CLOSES_MORE_THAN_THE_LEADER_CLOSE", r == (False, 10.0, ""), str(r))
 check("STALE_RECORDS_HAND_CLOSED_POSITION_SENDS_NOTHING", plan("SELL", 1, 1, 0.0, min_ok=OK)[1] == 0.0)
-check("WALLET_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER", plan("SELL", 10, 10, 10, mode="CLO", min_ok=OK) == (True, 10.0, ""))
-check("WALLET_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_NET_PART", plan("SELL", 10, 5, 5, mode="CLO", min_ok=OK) == (True, 5.0, ""))
+check("WALLET_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER", plan("SELL", 10, 10, 10, mode="CLO", min_ok=OK) == (False, 10.0, ""))
+check("WALLET_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_OWNED", plan("SELL", 10, 5, 5, mode="CLO", min_ok=OK) == (False, 10.0, ""))
 # header CLOSE ONLY control: leader side only (no leader entries); the follower side is sized like any close
-check("HEADER_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER", plan("SELL", 10, 10, 10, gmode="CLOSE", min_ok=OK) == (True, 10.0, ""))
-check("HEADER_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_NET_PART", plan("SELL", 10, 5, 5, gmode="CLOSE", min_ok=OK) == (True, 5.0, ""))
-check("HEADER_CLOSE_ONLY_CLOSE_STILL_NEVER_EXCEEDS_THE_LEADER_CLOSE", plan("SELL", 10, 10, 100.0, gmode="CLOSE", min_ok=OK) == (True, 10.0, ""))
+check("HEADER_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER", plan("SELL", 10, 10, 10, gmode="CLOSE", min_ok=OK) == (False, 10.0, ""))
+check("HEADER_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_OWNED", plan("SELL", 10, 5, 5, gmode="CLOSE", min_ok=OK) == (False, 10.0, ""))
+check("HEADER_CLOSE_ONLY_CLOSE_STILL_NEVER_EXCEEDS_THE_LEADER_CLOSE", plan("SELL", 10, 10, 100.0, gmode="CLOSE", min_ok=OK) == (False, 10.0, ""))
 check("HEADER_CLOSE_ONLY_DUST_STAYS_REDUCE_ONLY", plan("SELL", 0.01, 0.01, 0.01, dust=True, gmode="CLOSE") == (True, 0.01, ""))
 check("DUST_WHOLE_POSITION_STAYS_REDUCE_ONLY", plan("SELL", 0.01, 0.01, 0.01, dust=True) == (True, 0.01, ""))
 check("UNREADABLE_EXCHANGE_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, readable=False) == (False, 10, ""))  # Boss line 9
 check("ENTRY_IS_UNCHANGED", plan("BUY", 10, 0, 0, lifecycle_exit=False) == (False, 10, ""))
 check("SWITCH_OFF_FALLBACK_IS_REDUCE_ONLY", plan("SELL", 10, 10, 10, env="false") == (True, 10, ""))
 check("LEDGER_MAY_LAG_FALLS_BACK_REDUCE_ONLY", plan("SELL", 10, 10, 4, lag=True) == (True, 10, ""))
-check("NO_TRIM_SO_MIN_NOTIONAL_NEVER_FORCES_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=lambda s: False) == (True, 4.0, ""))  # edge of line 9
-check("NO_MIN_CHECK_ABOVE_NET_SENDS_NET_PART_REDUCE_ONLY", plan("SELL", 10, 10, 4) == (True, 4.0, ""))  # edge of line 9
-check("SHORT_SLEEVE_BUY_CLOSE", plan("BUY", 10, -10, -10, min_ok=OK) == (True, 10.0, ""))
-check("PURE_REDUCTION_OPPOSING_WITHIN_NET_REDUCE_ONLY", plan("SELL", 5, 20, 20, min_ok=OK) == (True, 5.0, ""))
-check("OVERSIZED_CLOSE_SENDS_NET_PART_REDUCE_ONLY", plan("SELL", 12, 0, 8, min_ok=OK) == (True, 8.0, ""))  # edge of line 9 (23:46Z)
+check("NO_TRIM_SO_MIN_NOTIONAL_NEVER_FORCES_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=lambda s: False) == (False, 10.0, ""))  # edge of line 9
+check("NO_MIN_CHECK_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4) == (False, 10.0, ""))  # edge of line 9
+check("SHORT_SLEEVE_BUY_CLOSE", plan("BUY", 10, -10, -10, min_ok=OK) == (False, 10.0, ""))
+check("PURE_REDUCTION_OPPOSING_WITHIN_NET_NOT_REDUCE_ONLY", plan("SELL", 5, 20, 20, min_ok=OK) == (False, 5.0, ""))
+check("OVERSIZED_CLOSE_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 12, 0, 8, min_ok=OK) == (False, 12.0, ""))  # edge of line 9 (23:46Z)
 check("SAME_SIDE_CLOSE_PRESERVES_EXISTING_BEHAVIOR", plan("BUY", 5, 20, 10, min_ok=OK) == (False, 5.0, ""))
 # ---- Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z "WE COPY THE LEADER"), pinned exactly ----
 # "A close sends the fill-proven owned size, NOT clamped to the exchange net. Unreadable net: re-read once, then send
 #  the owned size, not reduce-only. Readable flat net: send nothing."
-check("LINE9_ABOVE_NET_EDGE_SENDS_NET_PART_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (True, 4.0, ""),
+check("LINE9_ABOVE_NET_EDGE_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (False, 10.0, ""),
       str(plan("SELL", 10, 10, 4, min_ok=OK)))
 check("LINE9_READABLE_FLAT_NET_SENDS_NOTHING", plan("SELL", 10, 10, 0.0, min_ok=OK)[1] == 0.0)
 check("LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, readable=False) == (False, 10.0, ""),
@@ -75,11 +75,12 @@ check("LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 
 
 # ---- gateway ownership pins (Boss line 9): no ownership record sends nothing and alerts; unreadable net re-read once ----
 def _gate_me():
-    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(0.0))
+    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(0.0))
     me._audit_proof_block_reason = lambda: ""
     me._persisted_exchange_positions = lambda: ({"RESOLV": 0.0}, "")
     me._manual_sleeves_for_coin = lambda key: []          # no ownership record for this coin/wallet
     me._ownership_gate_block = c.SenderGateway._ownership_gate_block
+    me._hold_close_no_ownership = lambda *a, **k: None   # the hold is tested in test_close_held_no_ownership.py
     return me
 close_intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xabc", coin="RESOLV"), copy_side="SELL", copy_size=10.0,
                                reason="REDUCE", reduce_only_intended=True, notes="", wallet_position_before=10.0,
@@ -93,7 +94,7 @@ check("NO_OWNERSHIP_RECORD_CLOSE_ALERTS_FOR_RECONCILIATION",
 
 # unreadable net: the close path re-reads the exchange exactly once, then sends the owned size (not reduce-only)
 reads = []
-me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(10.0), cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
+me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(10.0), cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
 me._reduce_only_for_intent = lambda i: True
 me._persisted_exchange_positions = lambda: ({}, "exchange snapshot unavailable")
 def _unreadable_once(coin):
@@ -106,16 +107,16 @@ out = c.SenderGateway._close_wire_plan(me, intent, 10, 2, lambda s: True, {}, Fa
 check("UNREADABLE_NET_RE_READ_EXACTLY_ONCE", len(reads) == 2, f"reads={len(reads)}")
 check("UNREADABLE_NET_SENDS_OWNED_SIZE_AFTER_RE_READ", out == (False, 10, ""), str(out))
 
-# ---- edge of line 9 (coordinator ruling 23:46Z): owned close above a READABLE net on the closing side ----
+# ---- edge of line 9 (Boss 30 Nov 12:50Z: owned size, not net-adjusted): owned close above a READABLE net, no owed ----
 del OWED[:]
 r = plan("SELL", 12, 12, 10, min_ok=OK)
-check("NET10_OWNED12_SENDS_REDUCE_ONLY_10_NEVER_FLIPS", r == (True, 10.0, "") and 10.0 < 12.0, str(r))
-check("NET10_OWNED12_RECORDS_EXCESS_2_AS_OWED", OWED == [(10, 10.0, 2.0)], str(OWED))
+check("NET10_OWNED12_SENDS_OWNED_12_NOT_REDUCE_ONLY", r == (False, 12.0, ""), str(r))
+check("NET10_OWNED12_WRITES_NO_OWED", OWED == [], str(OWED))
 del OWED[:]
 r = plan("SELL", 4, 4, 10, min_ok=OK)
-check("NET10_OWNED4_UNCHANGED", r == (True, 4.0, "") and OWED == [], str(r))
+check("NET10_OWNED4_NOT_REDUCE_ONLY", r == (False, 4.0, "") and OWED == [], str(r))
 r = plan("BUY", 12, -10, -10, min_ok=OK)
-check("SHORT_SIDE_MIRROR_NET10_OWNED12_REDUCE_ONLY_10", r == (True, 10.0, "") and OWED == [(-10, 10.0, 2.0)], str(r))
+check("SHORT_SIDE_MIRROR_NET10_OWNED12_NOT_REDUCE_ONLY", r == (False, 12.0, "") and OWED == [], str(r))
 del OWED[:]
 r = plan("SELL", 12, 12, 0.0, min_ok=OK)
 check("READABLE_FLAT_NET_STILL_SENDS_NOTHING_AT_EDGE", r[1] == 0.0 and r[2] and OWED == [], str(r))

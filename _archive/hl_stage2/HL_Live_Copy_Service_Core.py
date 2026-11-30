@@ -4600,7 +4600,7 @@ class OwedCloseQueue:
         atomic_write_json(self.path, self._data)
 
     def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int,
-            sleeve_after: Optional[float] = None) -> bool:
+            sleeve_after: Optional[float] = None, held: bool = False) -> bool:
         if amount <= POSITION_EPSILON:
             return False
         k = self._key(wallet, coin)
@@ -4612,7 +4612,7 @@ class OwedCloseQueue:
                 return False  # the same close attempt is never owed twice
             if not e:
                 e = {"side": side, "owed": 0.0, "created_ms": int(now_ms), "intent_ids": [], "stuck_alerted": False,
-                     "sleeve_after": None if sleeve_after is None else round(float(sleeve_after), 10)}
+                     "sleeve_after": None if sleeve_after is None else round(float(sleeve_after), 10), "held": bool(held)}
                 self._data[k] = e
             e["owed"] = round(float(e["owed"]) + float(amount), 10)
             e.setdefault("intent_ids", []).append(str(intent_id))
@@ -5572,6 +5572,23 @@ class SenderGateway:
             ),
         }
 
+    def _hold_close_no_ownership(self, intent: Intent, reason: str) -> None:
+        """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a close with no ownership record sends nothing, alerts, and is HELD in the
+        owed queue (once per intent) to be re-sent when ownership appears."""
+        if classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"} and not intent.reduce_only_intended:
+            return
+        try:
+            wallet = normalise_wallet(intent.fill.leader_wallet)
+            key = canonical_coin_key(intent.fill.coin)
+            self.owed.add(wallet, key, intent.copy_side, abs(fnum(intent.copy_size, 0.0)), intent.intent_id, utc_now_ms(), held=True)
+            log_error("close_held_no_ownership", RuntimeError(
+                f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={intent.copy_size} "
+                f"intent={intent.intent_id}: {reason}"))
+        except ValueError as exc:
+            log_error("close_held_no_ownership", exc)
+        except Exception as exc:
+            log_error("close_held_no_ownership", exc)
+
     def _pre_send_ownership_gate(self, intent: Intent) -> Tuple[bool, Dict[str, Any]]:
         coin_key = canonical_coin_key(intent.fill.coin)
         lifecycle = classify_send_lifecycle(intent)
@@ -5625,6 +5642,7 @@ class SenderGateway:
                     manual_net, exchange_net,
                 )
                 block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
+                self._hold_close_no_ownership(intent, "exchange position not explained by our sleeves")
                 return False, block
         if len(live_sleeves) > 1:
             # For EXIT/REDUCE: ownership is unambiguous — the leader_wallet identifies the
@@ -5636,6 +5654,7 @@ class SenderGateway:
             wallet_pos = fnum((sleeve or {}).get("signed_size"), 0.0)
             close_delta = ManualLedger.signed_delta(intent.copy_side, max(abs(intent.copy_size), 1.0))
             if sleeve is None or abs(wallet_pos) <= POSITION_EPSILON or wallet_pos * close_delta >= 0:
+                self._hold_close_no_ownership(intent, "no matching wallet sleeve for this close")
                 return False, self._ownership_gate_block(
                     intent, "OWNERSHIP_GATE_NO_MATCHING_WALLET_SLEEVE",
                     "close intent has no matching manual wallet sleeve for coin/direction",
@@ -6266,38 +6285,28 @@ class SenderGateway:
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
             return False, 0.0, f"owned close rounds to nothing (this close {delta})"
-        if ex_net * delta < 0 and new_size > abs(ex_net) and self._sole_sleeve_on_coin(intent):
-            # Line 18 (ops/BOSS_RULES_CHECKLIST.md, 30 Oct 11:41Z: "whole asset position if we own no other sleeve"):
-            # we own the whole asset position, so a close above the readable net is a ledger over-count. The net part goes
-            # out reduce-only (it cannot flip); the excess is not sent and is recorded as owed until the account is flat.
-            # When other leaders' sleeves share the coin, the owned size goes out as the leader sized it (below), so
-            # their net is preserved.
-            net_part = self._floor_wire_size(round(abs(ex_net), 10), sz_dec)
-            excess = round(new_size - net_part, 10)
-            self._owe_close_excess(intent, ex_net, net_part, excess)
-            if net_part <= 0:
-                return False, 0.0, f"readable net {ex_net} is below one size step; owed {excess} not sent"
-            return True, net_part, ""
-        if ex_net * delta < 0 and new_size > abs(ex_net) and abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
-            # DEVIATION FROM LINE 9, FOR BOSS TO RATIFY (narrow; coordinator 00:10Z review): the owned size goes out
-            # non-reduce-only only when our ledger net equals the exchange net. Here they differ (ledger {led_net}, exchange {ex_net}),
-            # so sending the owned size could take the account past the net into a position the ledger does not expect.
-            # Send the readable net reduce-only (it cannot flip) and owe the excess with an alert.
-            net_part = self._floor_wire_size(round(abs(ex_net), 10), sz_dec)
-            excess = round(new_size - net_part, 10)
-            self._owe_close_excess(intent, ex_net, net_part, excess)
-            if net_part <= 0:
-                return False, 0.0, f"ledger net {led_net} != exchange net {ex_net}; readable net below one size step; owed {excess}"
-            return True, net_part, ""
-        if ex_net * delta >= 0 and abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
-            # Alert only (coordinator 00:19Z): the owned size goes out as the leader sized it (line 9; nothing is held), and
-            # our ledger and the exchange disagree on this coin. Logged for the operator; the send is unchanged.
+        # Boss 30 Nov 12:38Z, ruling (2): a close MAY cross zero when other sleeves share the coin (no clamp here).
+        # Ruling (4): a ledger/exchange mismatch only alerts and logs; the owned size still goes out, NOT reduce-only.
+        if abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
             log_error("close_ledger_exchange_mismatch", RuntimeError(
-                f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized (same side)"))
-        pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
-        if pure_reduce:
-            new_size = self._with_owed_drain(intent, ex_net, new_size, sz_dec, timing)
-        return pure_reduce, new_size, ""
+                f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized, not reduce-only"))
+        drain = self._held_resend(intent, new_size, sz_dec, timing)
+        return False, round(new_size + drain, 10), ""
+
+    def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
+        """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a held close is re-sent once ownership appears. It rides with the owned close
+        of the same leader, coin and side; capped at the owned sleeve only (never more than we own); recorded in timing so
+        the filled size settles it. Never reduce-only. Boss 30 Nov 12:50Z: the close is the owned size, not net-adjusted."""
+        entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
+        if not entry or not entry.get("held") or entry.get("side") != intent.copy_side:
+            return 0.0
+        room = abs(self._sleeve_now(intent)) - new_size
+        drain = self._floor_wire_size(round(min(float(entry["owed"]), max(0.0, room)), 10), sz_dec)
+        if drain <= POSITION_EPSILON:
+            return 0.0
+        if isinstance(timing, dict):
+            timing["owed_drain"] = drain
+        return drain
 
     def _sole_sleeve_on_coin(self, intent: Intent) -> bool:
         """True when this leader's sleeve is the only live sleeve on the coin (line 18: the whole asset position is ours)."""
