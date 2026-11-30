@@ -4615,6 +4615,8 @@ class OwedCloseQueue:
                      "sleeve_after": None if sleeve_after is None else round(float(sleeve_after), 10), "held": bool(held)}
                 self._data[k] = e
             e["owed"] = round(float(e["owed"]) + float(amount), 10)
+            if held:
+                e["held"] = True  # a held close added to an existing entry makes the whole entry re-sendable (reviewer 6c3fae14)
             e.setdefault("intent_ids", []).append(str(intent_id))
             self._save()
         return True

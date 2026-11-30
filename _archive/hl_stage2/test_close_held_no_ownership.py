@@ -81,6 +81,24 @@ def run_checks():
     gw._settle_owed_drain(close("SELL", 0.5, "o5"), timing, 1.0)
     e = gw.owed.get(LEADER, "BTC")
     check("HELD_REMAINDER_STAYS_HELD", e is not None and abs(e["owed"] - 1.5) < 1e-9, str(e))
+    # H7 (reviewer, 6c3fae14): an EXISTING non-held entry (legacy excess) that receives a held close must become held,
+    # otherwise the held re-send never fires. Owed sums: 14 legacy + 1 held = 15, and the re-send is capped at the sleeve.
+    gw, led = world({LEADER: 7.0}, 7.0)
+    gw.owed = c.OwedCloseQueue(tmp / "h7.json")
+    gw.owed.add(LEADER, "BTC", "SELL", 14.0, "legacy-h7", c.utc_now_ms())
+    gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-h7", c.utc_now_ms(), held=True)
+    e = gw.owed.get(LEADER, "BTC")
+    check("HELD_ADD_ON_LEGACY_ENTRY_MARKS_IT_HELD", e is not None and e.get("held") is True and abs(e["owed"] - 15.0) < 1e-9, str(e))
+    timing = {}
+    plan = gw._close_wire_plan(close("SELL", 5.0, "o7"), 5.0, 2, OK, timing, False)
+    check("HELD_RESEND_FIRES_ON_LEGACY_ENTRY_CAPPED_AT_SLEEVE", plan == (False, 7.0, "") and abs(timing.get("owed_drain", 0) - 2.0) < 1e-9,
+          f"plan={plan} timing={timing}")
+    # H8 (characterisation, existing behaviour kept): a readable flat account clears a held entry (the held part is moot)
+    gw, led = world({LEADER: 1.0}, 0.0)
+    gw.owed = c.OwedCloseQueue(tmp / "h8.json")
+    gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-h8", c.utc_now_ms(), held=True)
+    gw._close_wire_plan(close("SELL", 1.0, "o8"), 1.0, 2, OK, {}, False)
+    check("FLAT_ACCOUNT_CLEARS_HELD_ENTRY", gw.owed.get(LEADER, "BTC") is None, str(gw.owed.get(LEADER, "BTC")))
     # H6: the other side never drains a held close
     gw, led = world({LEADER: -1.0}, -1.0)
     gw.owed = c.OwedCloseQueue(tmp / "h6.json")

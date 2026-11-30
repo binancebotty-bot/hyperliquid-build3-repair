@@ -23,10 +23,13 @@ rule. Line numbers below count the bullets under "Closes and trading invariants"
       net only as far as line 9 allows: re-read once, then the owned size, not reduce-only.
     - EXC-007 (exception_rule, reduce_could_flip): "Block unless reduce_only true, size <= actual reducible account-net
       exposure, and post-fill cannot flip." Overridden for closes (no reduce-only, no net cap, flips allowed).
-  * Also in source-docs/hyperliquid-build4/FAILURES.md and GUT_CONTRACT.md (same rules; not individually checked).
+  * Also in source-docs/hyperliquid-build4/FAILURES.md and GUT_CONTRACT.md (cited as the same rules; not individually checked).
 - 30 Nov 12:38Z: (2) a close may cross zero; (4) a ledger/exchange mismatch only alerts; (3) a missing follower price falls back
   to the leader fill price, no time limit; (1),(5),(6),(7) ratified.
 - 30 Nov 12:57Z (coordinator, Boss's ruling applied consistently): the exit-recovery remainder follows the same rule.
+
+## Reviewer fix (6c3fae14 review)
+- `OwedCloseQueue.add(held=True)` on an existing entry now sets `held: true` on that entry. Red test H7 in test_close_held_no_ownership.py.
 
 ## What the code does now (HL_Live_Copy_Service_Core.py)
 - Main close path (`_close_wire_plan`): owned size, not reduce-only, not clamped to the exchange net. Readable flat net sends
@@ -76,12 +79,38 @@ by the rule named.
 - test_core_c01_close_no_mid.py (5). Old: closes asserted reduce_only True. New: False. Replaced by line 9.
 - test_close_missing_follower_mid.py (4). Old: reduce_only True. New: False. Replaced by line 9. Price fallback check
   unchanged (item 3).
-- test_core_owed_close_queue.py (17 -> 6). Removed: the engine-level excess/drain checks, which relied on the excess writer
-  that Boss's rulings removed. Kept: class-level checks (persist, dedupe, settle, opposite side, stuck). Held-close behaviour is
-  tested in test_close_held_no_ownership.py.
-- New tests: test_close_boss_rulings.py (8), test_close_held_no_ownership.py (8), test_close_lag_no_clamp.py (5),
+- test_core_owed_close_queue.py (17 -> 6). Eleven checks removed. Each one tested excess creation or the drain of the excess
+  writer, which the rulings removed (Boss 12:50Z: no net part, no excess). Old expectation -> what replaces it:
+  * FIRST_CLOSE_SENDS_NET_PART_REDUCE_ONLY: (True, 10.0) -> no net part; owned size, not reduce-only (Boss 12:50Z).
+  * EXCESS_IS_QUEUED: owed 2.0 queued -> no excess is queued (Boss 12:50Z).
+  * NEXT_CLOSE_RESENDS_OWED_UP_TO_NET: owed 2.0 drained up to the readable net (5.0 reduce-only) -> held closes are re-sent
+    capped at the OWNED sleeve, not the net (line 9 held-close rule; Boss 12:50Z removes the net cap).
+  * OWED_STAYS_UNTIL_SETTLED: owed stays 2.0 -> not applicable, no excess. Settling a held close is covered by H4 in
+    test_close_held_no_ownership.py.
+  * SETTLED_DRAIN_CLEARS_OWED: drain clears owed -> covered by H4 (held settled by fill).
+  * DRAIN_NEVER_PASSES_READABLE_NET: drain 1.0 capped at net 10 -> replaced by the owned-sleeve cap (H5, line 9 held rule).
+  * FLAT_CLEARS_OWED: flat clears the excess -> covered for held entries by H8 (exchange flat clears the held entry).
+  * RESTART_KEEPS_AND_DRAINS_OWED: restart keeps excess and drains it -> persistence is still tested (QUEUE_PERSISTS_ACROSS_RESTART);
+    the drain on restart is replaced by the held re-send (H3-H5). Not separately re-tested after restart. Gap.
+  * STALE_OWED_IS_NOT_DRAINED_ON_REOPENED_POSITION: a stale excess is not drained on a reopened sleeve -> NOT COVERED. The
+    sleeve_after identity check was in the excess drain only; held closes have no sleeve identity. Gap, to be decided.
+  * FLAT_SLEEVE_CLEARS_OWED: sleeve flat clears owed -> NOT COVERED (the sleeve-flat branch). Gap.
+  * SETTLE_BY_FILLED_ONLY_LEAVES_UNFILLED_OWED: settle by filled size -> replaced by H4 for held closes (`_settle_owed_drain`
+    is unchanged). Partial fill is not re-tested. Gap.
+  Kept (class-level, unchanged behaviour): ADD_SAME_INTENT_IS_NOT_DOUBLED, OPPOSITE_SIDE_IS_REFUSED,
+  QUEUE_PERSISTS_ACROSS_RESTART, SETTLE_REDUCES_OWED, SETTLE_TO_ZERO_CLEARS_ENTRY, STUCK_ALERT_FIRES_ONCE.
+- test_core_owed_excess.py (19). Pinned the -2 flip. Old -> new, with the rule that replaces each:
+  * SOLE_10_12_SENDS_NET_PART_REDUCE_ONLY (True, 10.0) + owed 2 + repair -> SOLE_10_12_SENDS_OWNED_12_NOT_REDUCE_ONLY (False,
+    12.0); exchange ends at -2 (EXCHANGE_ENDS_AT_MINUS_2); no owed (WRITES_NO_OWED). Replaced by Boss 12:50Z: a close that
+    takes the account past flat is correct.
+  * SHORT_MIRROR_SOLE (True, 10.0) reduce-only, exchange flat -> (False, 12.0), exchange ends at +2. Boss 12:50Z.
+  * MISMATCH_SHARED (True, 10.0) reduce-only, exchange flat -> (False, 12.0), exchange ends at -2. Boss 12:38Z ruling (4).
+  * Unchanged: SOLE_10_4 (owned 4 below net 10), SHARED_SENDS_OWNED (owned 12 not reduce-only), flat net sends nothing,
+    converge residual, same-side mismatch logged.
+- New tests: test_close_boss_rulings.py (8), test_close_held_no_ownership.py (11, incl. H7 legacy-entry fix and H8 flat clear), test_close_lag_no_clamp.py (5),
   test_close_missing_follower_mid.py (4). Red before the change.
 
 ## Open items
 - Owed entries persisted before this change (excess) are never drained again; they still raise the stuck alert.
+- Gaps listed above (sleeve-flat clear, stale-drain identity, restart drain, partial-fill settle) are not covered by tests.
 - Removed-but-kept helpers: `_owe_close_excess`, `_sole_sleeve_on_coin`. Delete after review.
