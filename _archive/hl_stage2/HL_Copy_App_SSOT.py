@@ -7030,6 +7030,24 @@ async def admin_purge_wallet(request: Request):
         return HTMLResponse(f"<h1>400</h1><pre>{html.escape(str(exc))}</pre>", status_code=400)
 
 
+def _floor_note_text() -> str:
+    """Plain words for the stored 24h notional floor, shown in the header Global Controls."""
+    try:
+        raw = _load_live_copy_config().get("global_controls")
+        value = raw.get("min_24h_notional_usd") if isinstance(raw, dict) else None
+    except Exception:
+        value = None
+    if value is None:
+        return "Min 24h notional: not set (testnet default 10,000 USD, mainnet off)"
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "Min 24h notional: not set (testnet default 10,000 USD, mainnet off)"
+    if amount <= 0:
+        return "Min 24h notional: off (no floor)"
+    return "Min 24h notional: {:,.0f} USD (opens and adds on markets below this are blocked)".format(amount)
+
+
 def render_live_copy_control_panel() -> str:
     return """
 <div class="section live-copy-centre" id="liveCopyPanel">
@@ -7051,6 +7069,7 @@ def render_live_copy_control_panel() -> str:
         </div>
         <p>These override all wallet settings. 0/blank = OFF. Slippage is shown as %. Internally converted where needed.</p>
         <p id="gcNetworks" class="lc-muted"></p>
+        <p id="gcFloorNote" class="lc-muted">__FLOOR_NOTE__</p>
         <div class="lc-form-grid" id="lcGcForm">
           <label>Max total live exposure ($) <input id="gcMaxTotal" type="number" min="0" step="1" placeholder="0 = disabled"></label>
           <label>Max per-asset directional exposure ($) <input id="gcMaxDir" type="number" min="0" step="1" placeholder="0 = disabled"></label>
@@ -7711,7 +7730,7 @@ function render(){
  const wo=root.querySelector('#lcWsOverall');if(wo){wo.textContent=feed.text;wo.className=feed.cls;}
  renderBanner(); renderTally(); renderTopStatus(); renderCards(); renderWallets(); renderAudit(); renderHealth(); renderPositions(); renderExecQuality();
 }
-async function refresh(quiet){try{if(!quiet)msg('Loading...');const [cfg,health,audit,gcr]=await Promise.all([jget('/api/live-config'),jget('/api/live-ws-health'),jget('/api/live-audit-summary'),jget('/api/global-controls')]);lcConfig=cfg.config||{wallets:{}};lcHealth=health.health||{};lcAudit=audit||{};render();loadGcForm(gcr.global_controls||{});const nw=root.querySelector('#gcNetworks');if(nw&&gcr.networks)nw.textContent='Leader feed: '+gcr.networks.leader+' | Follower account: '+gcr.networks.follower+' | Markets: every market the leaders trade'+((gcr.networks.follower_dexes||[]).length>1?' (always read: '+gcr.networks.follower_dexes.join(', ')+')':'')+' | State folder: '+(gcr.networks.state_dir||'');if(!quiet)msg('Loaded');}catch(e){msg(e.message||String(e),true);}}
+async function refresh(quiet){try{if(!quiet)msg('Loading...');const [cfg,health,audit,gcr]=await Promise.all([jget('/api/live-config'),jget('/api/live-ws-health'),jget('/api/live-audit-summary'),jget('/api/global-controls')]);lcConfig=cfg.config||{wallets:{}};lcHealth=health.health||{};lcAudit=audit||{};render();loadGcForm(gcr.global_controls||{});const fn=root.querySelector('#gcFloorNote');if(fn){const fv=(gcr.global_controls||{}).min_24h_notional_usd;fn.textContent=(fv===null||fv===undefined)?'Min 24h notional: not set (testnet default 10,000 USD, mainnet off)':(Number(fv)>0?'Min 24h notional: '+Number(fv).toLocaleString('en-US',{maximumFractionDigits:0})+' USD (opens and adds on markets below this are blocked)':'Min 24h notional: off (no floor)');}const nw=root.querySelector('#gcNetworks');if(nw&&gcr.networks)nw.textContent='Leader feed: '+gcr.networks.leader+' | Follower account: '+gcr.networks.follower+' | Markets: every market the leaders trade'+((gcr.networks.follower_dexes||[]).length>1?' (always read: '+gcr.networks.follower_dexes.join(', ')+')':'')+' | State folder: '+(gcr.networks.state_dir||'');if(!quiet)msg('Loaded');}catch(e){msg(e.message||String(e),true);}}
 function loadGcForm(gc){
   const f=(id,v)=>{const el=root.querySelector('#'+id);if(el&&v!=null)el.value=v;};
   const st=(id,v)=>{const el=root.querySelector('#'+id);if(el)el.textContent=Number(v||0)<=0?'OFF':'';};
@@ -7780,7 +7799,7 @@ root.querySelector('#lcWalletRows').addEventListener('click',async e=>{
 refresh();
 })();
 </script>
-"""
+""".replace("__FLOOR_NOTE__", _floor_note_text())
 
 
 @app.get("/wallet/{wallet}", response_class=HTMLResponse)
