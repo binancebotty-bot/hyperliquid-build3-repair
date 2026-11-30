@@ -55,6 +55,15 @@ rule. Line numbers below count the bullets under "Closes and trading invariants"
 - Line 18 "close the whole asset position if we own no other sleeve": OVERRIDDEN by Boss 30 Nov 12:50Z. Not implemented.
 - Ruling 12:38Z (2) cross zero, (4) mismatch alerts: done.
 
+## Held-close interpretation of line 9 (Boss 30 Nov 13:15Z, final)
+- Boss: "A close is a fill to me." Nothing should prevent a close from going out. The held re-send stays as line 9 is written.
+- Ruling: NO fill-lag window, NO drop-on-reopen. A held close (no ownership record when it arrived) is re-sent with the next
+  owned close for the same leader, coin and side, capped at the owned sleeve, once ownership appears. If our sleeve reopens
+  later, the held close still goes out on that reopened sleeve. Boss accepts the reopen case.
+- Pinned by test_held_stale_and_flat.py: HELD_CLOSE_RESENT_ON_REOPEN_PER_LINE_9 (owned 0.5 + held 0.5 -> 1.0 total, capped at
+  the sleeve). FLAT_SLEEVE_CLEARS_HELD_AMOUNT (a flat sleeve clears the held amount).
+- Known risk Boss accepts: a held close can land on a later position of the same leader.
+
 ## Deviations for Boss to ratify
 1. A held close is re-sent with the NEXT owned close for that leader and coin, not as its own order when ownership appears.
 2. The held amount is capped at the owned sleeve (never more than we own).

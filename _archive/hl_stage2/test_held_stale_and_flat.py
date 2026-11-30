@@ -1,0 +1,72 @@
+"""Held-close behaviour pinned to line 9 of ops/BOSS_RULES_CHECKLIST.md (Boss 30 Nov 13:15Z, final): a held close is re-sent
+once ownership appears, including when our sleeve reopens after it was held. Nothing prevents a close from going out. (1) pins
+the re-send onto a reopened sleeve as intended; (2) pins that a flat sleeve clears its held amount.
+Run from _archive/hl_stage2: python -u test_held_stale_and_flat.py   (also runs under pytest)"""
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+tmp = Path(tempfile.mkdtemp(prefix="heldsf_"))
+os.environ.update({
+    "HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexistent",
+    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet",
+    "HL_LIVE_WS_ENABLED": "0", "HL_LIVE_SCOPE_SWEEP_THREAD": "0", "HL_LIVE_PREWARM_SYMBOL_META": "0",
+    "HL_LIVE_PREWARM_SDK_CLIENT": "0", "HL_LIVE_HOT_SEND_WORKERS": "1", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0",
+    "HL_LIVE_MISSED_ENTRY_RULE": "1", "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64,
+})
+import HL_Live_Copy_Service_Core as c
+
+R = []
+def check(n, ok, d=""):
+    R.append((n, bool(ok))); print(("PASS" if ok else "FAIL"), n, d); print("RESULT::%s_%s" % (n, "PASS" if ok else "FAIL"))
+
+LEADER = "0x" + "a" * 40
+OK = lambda s: True
+c.USER_WALLET = "0x" + "c" * 40
+_n = [0]
+
+def world(sleeves, ex_net):
+    _n[0] += 1
+    led = c.ManualLedger(path=tmp / ("l%d.json" % _n[0]))
+    for w, size in sleeves.items():
+        led.sleeve(w, "BTC")["signed_size"] = size
+    led._recompute_net(led.data)
+    gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    gw.owed = c.OwedCloseQueue(tmp / ("owed%d.json" % _n[0]))
+    gw._audit_proof_block_reason = lambda: ""
+    gw._persisted_exchange_positions = lambda: ({"BTC": ex_net}, "")
+    gw._fresh_exchange_net = lambda coin: ex_net
+    return gw, led
+
+def close(side, size, iid):
+    fill = c.LeaderFill("f-" + iid, LEADER, "BTC", side, 100.0, size, c.utc_now_ms(), "TEST")
+    return c.Intent("sf-" + iid, fill, side, size, size * 100.0, "LIVE", "fixed", "EXIT_ALLOWED", "EXIT",
+                    "s1", "", "LONG", size, size, True, True, c.utc_now_ms(), "lifecycle=EXIT;")
+
+def run_checks():
+    R.clear()
+    # (2) sleeve flat (ledger 0) while the exchange still shows 1.0: the held amount is cleared by the close plan
+    gw, led = world({}, 1.0)
+    gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-sf2", c.utc_now_ms(), held=True)
+    gw._close_wire_plan(close("SELL", 0.5, "o-sf2"), 0.5, 2, OK, {}, False)
+    check("FLAT_SLEEVE_CLEARS_HELD_AMOUNT", gw.owed.get(LEADER, "BTC") is None, str(gw.owed.get(LEADER, "BTC")))
+
+    # (1) line 9 re-send on reopen (Boss 13:15Z, accepted): a close held while we hold nothing is re-sent with the owned
+    # close once our sleeve appears, even if it reopens later. Owned 0.5 plus held 0.5, capped at the sleeve (1.0).
+    gw, led = world({}, 1.0)
+    gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-sf1", c.utc_now_ms(), held=True)
+    led.sleeve(LEADER, "BTC")["signed_size"] = 1.0; led._recompute_net(led.data)   # ownership appears
+    timing = {}
+    plan = gw._close_wire_plan(close("SELL", 0.5, "o-sf1"), 0.5, 2, OK, timing, False)
+    check("HELD_CLOSE_RESENT_ON_REOPEN_PER_LINE_9", plan == (False, 1.0, "") and abs(timing.get("owed_drain", 0) - 0.5) < 1e-9,
+          f"plan={plan} timing={timing}")
+
+def test_held_stale_and_flat():
+    run_checks()
+    bad = [n for n, ok in R if not ok]
+    assert bad == [], "failed checks: %s" % bad
+
+if __name__ == "__main__":
+    run_checks()
+    failed = [n for n, ok in R if not ok]
+    print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
+    raise SystemExit(1 if failed else 0)
