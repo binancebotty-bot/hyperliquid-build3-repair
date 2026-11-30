@@ -247,6 +247,15 @@ def global_controls_tests() -> None:
     d = decide({"max_wallet_exposure_usd": 500})
     check("G3_WALLET_CAP_BLOCKS", d == ("SEND_BLOCKED_RISK", "max wallet exposure exceeded"), str(d))
     check("G4_BLOCKLIST_BLOCKS_ENTRY", decide({"symbol_blocklist": ["BTC"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_BLOCKED"))
+    # Symbol blocklist (Boss global control): a blocked symbol takes no new exposure; a close on it is never blocked
+    long_btc = [{"coin": "BTC", "szi": "6", "positionValue": "600"}]
+    check("G4_BLOCKLIST_BLOCKS_ADD", decide({"symbol_blocklist": ["BTC"]}, long_btc, side="BUY", start=6.0)[1] == "SYMBOL_BLOCKED",
+          str(decide({"symbol_blocklist": ["BTC"]}, long_btc, side="BUY", start=6.0)))
+    own_led = c.ManualLedger(path=tmp / "blocklist_close_led.json")
+    own_led.sleeve(LEADER, "BTC")["signed_size"] = 6.0   # we hold the leader's 6 long: a SELL is a close
+    own_led._recompute_net(own_led.data)
+    close_d = decide({"symbol_blocklist": ["BTC"]}, long_btc, side="SELL", ledger=own_led, start=6.0)
+    check("G4_BLOCKLIST_NEVER_BLOCKS_A_CLOSE", close_d[1] != "SYMBOL_BLOCKED" and close_d[0] != "SYMBOL_UNAVAILABLE", str(close_d))
     check("G5_ALLOWLIST_BLOCKS_OTHERS", decide({"symbol_allowlist": ["ETH"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_NOT_ALLOWED"))
     check("G5_ALLOWLISTED_PASSES", decide({"symbol_allowlist": ["ETH", "BTC"]})[0] == "ENTRY_ALLOWED")
     check("G6_MAX_ORDER_NOTIONAL_BLOCKS", decide({"max_order_notional_usd": 500}) == ("SEND_BLOCKED_RISK", "max order notional exceeded"))
