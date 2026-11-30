@@ -54,6 +54,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# Liquidity floor (min_24h_notional_usd, default 10000) fails closed on unreadable volume. These tests
+# exercise other gates, so every coin reads as liquid here. The floor itself is covered by
+# test_core_liquidity_gate.py.
+class _LiquidEverything(dict):
+    def __init__(self):
+        super().__init__({'_': 1.0})
+    def get(self, key, default=None):
+        return 1e12
+
 RESULTS = []
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "a" * 40
@@ -101,6 +110,7 @@ def main() -> None:
 
     import requests
     import HL_Live_Copy_Service_Core as c
+    c.DAY_VOLUME_FETCHER = _LiquidEverything
 
     def offline(*_a, **_k):
         raise RuntimeError("offline test: no network")

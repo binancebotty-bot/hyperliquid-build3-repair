@@ -24,6 +24,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+# Liquidity floor (min_24h_notional_usd, default 10000) fails closed on unreadable volume. These tests
+# exercise other gates, so every coin reads as liquid here. The floor itself is covered by
+# test_core_liquidity_gate.py.
+class _LiquidEverything(dict):
+    def __init__(self):
+        super().__init__({'_': 1.0})
+    def get(self, key, default=None):
+        return 1e12
 RESULTS = []
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "d" * 40
@@ -183,6 +192,7 @@ def global_controls_tests() -> None:
                        "HL_LIVE_ENV_FILE": str(tmp / "none.env"), "HL_FOLLOWER_DEXES": "xyz"})  # HIP-3 DEX in scope
     os.environ["HL_LIVE_CAP_SIZE_DOWN"] = "0"  # these tests pin the block-whole accounting; size-down has its own test file
     import HL_Live_Copy_Service_Core as c
+    c.DAY_VOLUME_FETCHER = _LiquidEverything
     import HL_Copy_App_SSOT as ui
     from fastapi.testclient import TestClient
     ui.LIVE_COPY_CONFIG_FILE = c.LIVE_CONFIG_FILE
