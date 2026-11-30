@@ -15,8 +15,8 @@ Engine SHA for the 50-run loops and the PC latency run: see "Test evidence" belo
 The 96-entry list recovered from PC history was removed at Boss's instruction (30 Nov): the 10k 24h volume filter replaces it. The blocklist is now empty by default and only blocks what is saved from the header Global Controls.
 
 ## Open gaps
-- Line 8 owed queue is not built. A refused close rests at the leader price and stays owed until flat, but there is no owed queue.
-- Exit replay is parked. It could leave a close unsent.
+- Owed-close queue (line 8): BUILT in f00e4508. The owed part of an owned close above the readable net is persisted (owed_closes.json in the audit dir) and re-sent by the leader's next close on that coin, capped at the readable net and at the owed amount. Limits: (a) no timer pass, so the owed part waits for the leader's next close on that coin; (b) it settles only on a filled close; (c) a failed remainder keeps the owed part; (d) one OWED_CLOSE_STUCK alert after 15 min, raised only when a close runs.
+- Exit replay after restart: NOT changed. Current behaviour: exits and reduces are not confirmed in the JSONL, so they are re-attempted after a restart (design note: /mnt/attach/project-files/notes/exit_id_persistence_design.md; not in the repo). Open questions for the coordinator before any skip-side logic: (1) can a restart land between the send and the ledger update for a fill the exchange already filled? (2) are held exits confirmed before they are sent? The fail-safe baseline is re-send, never skip; reduce-only and the sleeve cap bound a double attempt. No restart test for this yet.
 - Home-card $0.00 fix is on 161abf1 (G3 branch) and is not in this branch.
 - Paid-guard override: Boss allowed it on 30 Nov for test files and clean re-runs only.
 - 50-run loops: fill_lag and missed_entry. See the evidence below.
