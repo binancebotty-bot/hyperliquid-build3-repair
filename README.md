@@ -1,3 +1,5 @@
+> **Which code runs?** Read [WHAT_RUNS.md](WHAT_RUNS.md) first: the engine, the UI, the testnet config, and what is not ours. Superseded branches are listed in [SUPERSEDED.md](SUPERSEDED.md).
+
 # Hyperliquid Build 3 Repair
 
 Purpose: repair the proven Build 3 live copy engine without creating Build 5.
