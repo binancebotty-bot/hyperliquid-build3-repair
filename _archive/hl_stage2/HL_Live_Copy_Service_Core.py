@@ -6105,6 +6105,17 @@ class SenderGateway:
             if net_part <= 0:
                 return False, 0.0, f"readable net {ex_net} is below one size step; owed {excess} not sent"
             return True, net_part, ""
+        if ex_net * delta < 0 and new_size > abs(ex_net) and abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
+            # DEVIATION FROM LINE 9, FOR BOSS TO RATIFY (narrow; coordinator 00:10Z review): the owned size goes out
+            # non-reduce-only only when our ledger net equals the exchange net. Here they differ (ledger {led_net}, exchange {ex_net}),
+            # so sending the owned size could take the account past the net into a position the ledger does not expect.
+            # Send the readable net reduce-only (it cannot flip) and owe the excess with an alert.
+            net_part = self._floor_wire_size(round(abs(ex_net), 10), sz_dec)
+            excess = round(new_size - net_part, 10)
+            self._owe_close_excess(intent, ex_net, net_part, excess)
+            if net_part <= 0:
+                return False, 0.0, f"ledger net {led_net} != exchange net {ex_net}; readable net below one size step; owed {excess}"
+            return True, net_part, ""
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
         return pure_reduce, new_size, ""
 

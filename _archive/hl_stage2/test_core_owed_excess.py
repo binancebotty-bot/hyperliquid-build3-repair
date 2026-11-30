@@ -92,6 +92,16 @@ r = send(gw, "SELL", 2)
 rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "converge residual")
 check("CONVERGE_RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
 
+# 8) shared coin but the LEDGER does not match the EXCHANGE (23:10Z review): exchange +10, ledger sum -8 (our 12, other -20).
+#    Sending the owned 12 would take the account to -2 while the ledger expects -20: an unexplained zero-cross. Narrow guard:
+#    reduce-only at the readable net (cannot flip) and the excess owed with an alert. The exchange ends flat, not short.
+gw, led, st = world({A: 12.0, D: -20.0}, 10.0)
+check("MISMATCH_LEDGER_SUM_NOT_EQUAL_EXCHANGE", abs(led.coin_net("BTC") - 10.0) > 1e-9, str(led.coin_net("BTC")))
+r = send(gw, "SELL", 12)
+check("MISMATCH_SHARED_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r))
+st["net"] -= r[1]
+check("MISMATCH_EXCHANGE_ENDS_FLAT_NOT_SHORT", abs(st["net"]) < 1e-9, str(st["net"]))
+
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
 raise SystemExit(1 if failed else 0)
