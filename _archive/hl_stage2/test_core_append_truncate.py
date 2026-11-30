@@ -68,4 +68,11 @@ rows = list(c.read_csv_rows(p))
 check("NEXT_APPEND_IS_A_CLEAN_ROW", [r["a"] for r in rows] == ["1", "5"], str(rows))
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
-raise SystemExit(1 if failed else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if failed else 0)
+
+
+def test_recorded_checks_pass():
+    # pytest: the checks ran at import; any recorded FAIL is a test failure. Script mode keeps its exit code.
+    bad = [n for n, ok in R if not ok]
+    assert not bad, "failed checks: %s" % bad

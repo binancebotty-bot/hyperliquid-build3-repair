@@ -110,4 +110,11 @@ for st, term in (("SEND_NOT_ATTEMPTED_CLOSE_AT_TARGET", "SEND_NOT_ATTEMPTED_CLOS
     check("FINAL_ROW_FOR_" + st, len(rows) == 1 and rows[0][1]["terminal_state"] == term and rows[0][1]["leader_fill_id"] == "F1")
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
-raise SystemExit(1 if failed else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if failed else 0)
+
+
+def test_recorded_checks_pass():
+    # pytest: the checks ran at import; any recorded FAIL is a test failure. Script mode keeps its exit code.
+    bad = [n for n, ok in R if not ok]
+    assert not bad, "failed checks: %s" % bad
