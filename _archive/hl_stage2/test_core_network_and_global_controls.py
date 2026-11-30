@@ -409,8 +409,10 @@ def global_controls_tests() -> None:
     book["positions"] = []
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     status, calls, _ = send({}, side="SELL", mid=0.0, sleeve=10.0)
-    check("R3_EXIT_WITH_NO_PRICE_AT_ALL_GOES_RED", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and not calls
-          and c.classify_integrity_severity("MANUAL_EXIT_RECOVERY_REQUIRED") == "RED", status)
+    # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price): an EXIT with
+    # no follower price at all is sent reduce-only at the leader's price and is never refused as unpriced.
+    check("R3_EXIT_WITH_NO_PRICE_AT_ALL_IS_SENT_AT_LEADER_PRICE", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
+          and len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
     c.MIDS_FETCHER = mids_fetcher
 
     # F (OD-01, Boss ruling 2026-10-09): entries are priced from a FRESH follower-market mid on any network
