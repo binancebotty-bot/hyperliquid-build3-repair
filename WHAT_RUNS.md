@@ -24,7 +24,7 @@ This file says which code is the running engine, which code is the user interfac
 - File: `_archive/hl_stage2/HL_Copy_App_SSOT.py` (FastAPI)
 - Start: `uvicorn HL_Copy_App_SSOT:app --host 127.0.0.1 --port 8000`
   - Or `python HL_Copy_App_SSOT.py`, which uses `HL_APP_PORT` and defaults to **8000**.
-  - Port **8127** does not appear anywhere in this repo. If a run uses 8127, it was set by `HL_APP_PORT` in the env file outside the repo. Confirm it there before you rely on it.
+  - Port 8127 does not appear in any code or config file in this repo. If a run uses 8127, it was set by `HL_APP_PORT` in the env file outside the repo. Confirm it there before you rely on it.
 - The UI writes `live_config.json` in the audit folder for the network pair. It does not trade.
 
 ## Config location
