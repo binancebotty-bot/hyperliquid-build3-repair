@@ -6116,6 +6116,11 @@ class SenderGateway:
             if net_part <= 0:
                 return False, 0.0, f"ledger net {led_net} != exchange net {ex_net}; readable net below one size step; owed {excess}"
             return True, net_part, ""
+        if ex_net * delta >= 0 and abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
+            # Alert only (coordinator 00:19Z): the owned size goes out as the leader sized it (line 9; nothing is held), and
+            # our ledger and the exchange disagree on this coin. Logged for the operator; the send is unchanged.
+            log_error("close_ledger_exchange_mismatch", RuntimeError(
+                f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized (same side)"))
         pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
         return pure_reduce, new_size, ""
 
@@ -9779,7 +9784,9 @@ class LiveCopyCore:
         self._copy_ingest_lock = threading.RLock()  # copy-fill ownership from the cycle and from limit withdrawals
         self._copy_poll_lock = threading.Lock()  # one copy read at a time (cycle or copy thread)
         self._snapshot_lock = threading.Lock()
-        self._last_copy_sweep = 0.0
+        # never swept yet: the first hot read is a full sweep whatever the clock says. A 0.0 sentinel compared against
+        # time.monotonic() (seconds since boot) made the first read a plain hot read on a host up less than 60 s.
+        self._last_copy_sweep = float("-inf")
         self._copy_thread: Optional[threading.Thread] = None
         self._copy_last: Dict[str, Any] = {}
         self._converge_thread: Optional[threading.Thread] = None

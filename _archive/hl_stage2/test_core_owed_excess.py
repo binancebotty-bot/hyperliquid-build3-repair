@@ -102,6 +102,17 @@ check("MISMATCH_SHARED_SENDS_NET_PART_REDUCE_ONLY", r == (True, 10.0, ""), str(r
 st["net"] -= r[1]
 check("MISMATCH_EXCHANGE_ENDS_FLAT_NOT_SHORT", abs(st["net"]) < 1e-9, str(st["net"]))
 
+# 9) same side, ledger and exchange disagree (coordinator 00:19Z): exchange -2, ledger -8, owned SELL 12. The owned size goes out
+#    as the leader sized it (line 9 unchanged; nothing is held), and the mismatch is logged for the operator.
+_logged = []
+_real_log_error = c.log_error
+c.log_error = lambda context, exc: _logged.append((context, str(exc)))
+gw, led, st = world({A: 12.0, D: -20.0}, -2.0)
+r = send(gw, "SELL", 12)
+c.log_error = _real_log_error
+check("SAME_SIDE_MISMATCH_SENDS_OWNED_SIZE_AS_SIZED", r == (False, 12.0, ""), str(r))
+check("SAME_SIDE_MISMATCH_IS_LOGGED", any(ctx == "close_ledger_exchange_mismatch" for ctx, _m in _logged), str(_logged))
+
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
 raise SystemExit(1 if failed else 0)
