@@ -4599,7 +4599,8 @@ class OwedCloseQueue:
     def _save(self) -> None:
         atomic_write_json(self.path, self._data)
 
-    def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int) -> bool:
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int,
+            sleeve_after: Optional[float] = None) -> bool:
         if amount <= POSITION_EPSILON:
             return False
         k = self._key(wallet, coin)
@@ -4610,7 +4611,8 @@ class OwedCloseQueue:
             if e and str(intent_id) in e.get("intent_ids", []):
                 return False  # the same close attempt is never owed twice
             if not e:
-                e = {"side": side, "owed": 0.0, "created_ms": int(now_ms), "intent_ids": [], "stuck_alerted": False}
+                e = {"side": side, "owed": 0.0, "created_ms": int(now_ms), "intent_ids": [], "stuck_alerted": False,
+                     "sleeve_after": None if sleeve_after is None else round(float(sleeve_after), 10)}
                 self._data[k] = e
             e["owed"] = round(float(e["owed"]) + float(amount), 10)
             e.setdefault("intent_ids", []).append(str(intent_id))
@@ -6244,6 +6246,8 @@ class SenderGateway:
             ex_net = self._fresh_exchange_net(intent.fill.coin)
             if ex_net is None:
                 return False, size, ""
+        if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
         if ledger_may_lag:  # the ledger may not hold the part already filled: size from the exchange alone, never past flat
             if ex_net * delta >= 0 or abs(ex_net) <= POSITION_EPSILON:
                 return False, 0.0, f"exchange net {ex_net} has nothing left to close in the direction of this close ({delta})"
@@ -6315,7 +6319,11 @@ class SenderGateway:
                 engine_can_close="False", engine_can_send="False",
                 notes=f"owned close above the readable net {ex_net}: sent reduce-only {net_part}, owed {excess} not sent; "
                       f"intent_id={intent.intent_id}")
-            self.owed.add(wallet, key, intent.copy_side, excess, intent.intent_id, utc_now_ms())
+            # the position this owed part belongs to: our sleeve once the owned close has filled. A drain only follows while
+            # the sleeve still sits there, so a stale owed part is never sent on a reopened position.
+            owned_total = round(net_part + excess, 10)
+            sleeve_after = self._sleeve_now(intent) + ManualLedger.signed_delta(intent.copy_side, owned_total)
+            self.owed.add(wallet, key, intent.copy_side, excess, intent.intent_id, utc_now_ms(), sleeve_after=sleeve_after)
         except Exception as exc:
             log_error("owe_close_excess", exc)
 
@@ -6327,6 +6335,8 @@ class SenderGateway:
             entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
             if not entry or entry.get("side") != intent.copy_side:
                 return new_size
+            if entry.get("sleeve_after") is None or abs(self._sleeve_now(intent) - float(entry["sleeve_after"])) > POSITION_EPSILON:
+                return new_size  # the owed part belongs to an earlier position: held until flat clears it, never drained
             room = abs(ex_net)
             total = self._floor_wire_size(round(min(new_size + float(entry["owed"]), room), 10), sz_dec)
             drain = round(total - new_size, 10)
@@ -6339,12 +6349,18 @@ class SenderGateway:
             log_error("owed_drain", exc)
             return new_size
 
-    def _settle_owed_drain(self, intent: Intent, timing: Any) -> None:
-        """Called when the close fills: the owed part that rode along with it is settled."""
+    def _sleeve_now(self, intent: Intent) -> float:
+        """Our ledger sleeve for this leader and coin (signed)."""
+        return float(self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin)).get("signed_size") or 0.0)
+
+    def _settle_owed_drain(self, intent: Intent, timing: Any, filled: float) -> None:
+        """Called with the FILLED size of the close: only the filled part of the drained owed amount is settled; the unfilled
+        part stays owed."""
         try:
             drain = float(timing.get("owed_drain") or 0.0) if isinstance(timing, dict) else 0.0
-            if drain > POSITION_EPSILON:
-                self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, drain)
+            sent = min(drain, float(filled or 0.0))
+            if sent > POSITION_EPSILON:
+                self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, sent)
         except Exception as exc:
             log_error("owed_settle", exc)
 
@@ -7243,10 +7259,10 @@ class SenderGateway:
             if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
                 self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
-                self._settle_owed_drain(intent, timing)
                 # a close that only part-filled (thin book) leaves the rest standing as a reduce-only close at the
                 # same price, so the position still goes flat (run 4: leftovers stayed open as dust)
                 filled = self._filled_size(response)
+                self._settle_owed_drain(intent, timing, filled)
                 left = self._floor_wire_size(round(wire_size - filled, 10), sz_dec) if filled > 0 else 0.0
                 if left > 0:
                     self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response,

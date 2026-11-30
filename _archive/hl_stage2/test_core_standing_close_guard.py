@@ -83,6 +83,9 @@ def plan(side, size, ex, lag, mode="ON", min_ok=lambda s: True, intent_size=None
     me._reduce_only_for_intent = lambda i: True
     me._fresh_exchange_net = lambda coin: ex
     me._floor_wire_size = lambda s, d: round(s, d)
+    me._sleeve_now = lambda i: 1.0
+    me.owed = SimpleNamespace(clear=lambda *a: None)
+    me._with_owed_drain = lambda i, e, ns, sz, t: ns
     intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xw", coin="BTC"), copy_side=side,
                              copy_size=size if intent_size is None else intent_size)
     return c.SenderGateway._close_wire_plan(me, intent, size, 3, min_ok, None, lag)
