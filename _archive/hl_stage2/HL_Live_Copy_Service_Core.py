@@ -167,6 +167,9 @@ MAINNET_ORDERS_CONFIRMED = False
 EXPOSURE_FETCHER = None  # test seam for follower exposure reads; production uses HTTP
 LEADER_FETCHER = None  # test seam for leader equity reads; production uses HTTP
 MIDS_FETCHER = None  # test seam for follower mid reads; production uses HTTP
+DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -> USD); production reads metaAndAssetCtxs
+_DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
+DAY_NOTIONAL_TTL_MS = 60_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
 _FOLLOWER_MIDS: Dict[str, Any] = {"px": {}, "ms": 0}
@@ -231,6 +234,30 @@ def follower_dex_scope() -> List[str]:
             log_error("follower_dex_missing", RuntimeError(f"DEX '{d}' (from a leader market) does not exist on the follower network; not read"))
         learned -= gone
     return [""] + sorted(names | learned)
+
+
+def day_notional_usd(coin: str) -> Optional[float]:
+    """24h notional (USD) of a follower perp from the info endpoint's dayNtlVlm, cached for DAY_NOTIONAL_TTL_MS.
+    None when it cannot be read: the caller treats unknown as blocked for opens (fail closed)."""
+    key = canonical_coin_key(coin)
+    try:
+        now = utc_now_ms()
+        if now - int(_DAY_NOTIONAL_CACHE.get("ms") or 0) > DAY_NOTIONAL_TTL_MS or not _DAY_NOTIONAL_CACHE.get("vals"):
+            if DAY_VOLUME_FETCHER is not None:
+                vals = DAY_VOLUME_FETCHER() or {}
+            else:
+                r = requests.post(HL_INFO_URL, json={"type": "metaAndAssetCtxs"}, timeout=HTTP_TIMEOUT_SEC)
+                body = r.json() if r.status_code == 200 else None
+                if not isinstance(body, list) or len(body) != 2:
+                    return None
+                names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
+                vals = {canonical_coin_key(n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
+                        for n, ctx in zip(names, body[1] or [])}
+            _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = now, vals
+        v = _DAY_NOTIONAL_CACHE.get("vals", {}).get(key)
+        return None if v is None or v < 0 else float(v)
+    except Exception:
+        return None
 
 
 def follower_mid(coin: str) -> float:
@@ -3213,6 +3240,19 @@ class ConfigManager:
     def max_close_adverse_diff_pct(self) -> float:
         return max(0.0, fnum(self.global_controls.get("max_close_adverse_diff_pct"), 0.0))  # 0/missing = OFF
 
+    def liquidity_block(self, coin: str) -> Tuple[bool, str]:
+        """Testnet liquidity floor (Boss: block any market under 10k). Opens and adds only; a close is never blocked here.
+        Threshold is the global control min_24h_notional_usd (default 10000; 0 turns it off). Unknown volume fails closed."""
+        threshold = fnum(self.global_controls.get("min_24h_notional_usd"), 10000.0)
+        if threshold <= 0:
+            return True, ""
+        vol = day_notional_usd(coin)
+        if vol is None:
+            return False, f"24H_NOTIONAL_UNREADABLE for {canonical_coin_key(coin)}; opens blocked (fail closed)"
+        if vol < threshold:
+            return False, f"ILLIQUID_BELOW_24H_NOTIONAL {vol:.0f} < {threshold:.0f} USD"
+        return True, ""
+
     def is_symbol_allowed(self, coin: str) -> Tuple[bool, str]:
         coin = str(coin or "").upper()
         allow = (self.global_controls.get("symbol_allowlist") or
@@ -4411,6 +4451,9 @@ class IntentBuilder:
         allowed_symbol, reason = self.cfg.is_symbol_allowed(fill.coin)
         if not allowed_symbol and lifecycle in {"ENTRY", "ADD"}:
             return "SYMBOL_UNAVAILABLE", reason
+        liquid, liquid_reason = self.cfg.liquidity_block(fill.coin) if lifecycle in {"ENTRY", "ADD"} else (True, "")
+        if not liquid:
+            return "SYMBOL_UNAVAILABLE", liquid_reason
         # Guard: flat wallet receiving a leader close/reduce fill must not open a reverse position.
         # Only fires when raw fill data positively identifies a close-side event.
         if lifecycle == "ENTRY" and abs(before) <= POSITION_EPSILON and self._is_leader_close_fill(fill):

@@ -876,6 +876,7 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
     "symbol_blocklist": [],
+    "min_24h_notional_usd": 10000.0,  # NEW (coordinator decision, testnet): opens/adds blocked below this 24h notional; 0 = off
 }
 
 
@@ -883,6 +884,10 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
     out = dict(_GLOBAL_CONTROLS_DEFAULTS)
+    # keys this normaliser does not own are kept as saved (5be97974fc): dropping them lost other controls on save
+    for k, v in raw.items():
+        if k not in _GLOBAL_CONTROLS_DEFAULTS:
+            out[k] = v
     for k, default in _GLOBAL_CONTROLS_DEFAULTS.items():
         if k in raw:
             if isinstance(default, list):
