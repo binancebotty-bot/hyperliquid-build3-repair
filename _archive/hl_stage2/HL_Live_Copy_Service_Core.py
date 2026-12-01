@@ -11868,6 +11868,8 @@ class LiveCopyCore:
                 if why and fill.leader_fill_id not in self.dedupe.processed:
                     self._fill_trace("late_closed_row", fill)
                     self.dedupe.processed.add(fill.leader_fill_id)
+                    if self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms:
+                        continue  # pre-start history: cursor only, no rows
                     self.audit.append_reconciliation(
                         "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
                         leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
