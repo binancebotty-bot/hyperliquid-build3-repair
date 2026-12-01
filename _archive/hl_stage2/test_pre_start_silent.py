@@ -29,7 +29,8 @@ def _run() -> int:
         "size": "1", "timestamp_ms": str(old_ms), "recording_method": "WS_CAPTURED"}])
 
     def rows(path):
-        return len(m.read_csv_rows(path)) if path.exists() else 0
+        # count only rows about a leader fill: unrelated rows (e.g. the asset-metadata proxy refresh) are not history
+        return sum(1 for r in m.read_csv_rows(path) if r.get("leader_fill_id") or r.get("intent_id")) if path.exists() else 0
 
     before = {"recon": rows(m.RECONCILIATION_CSV), "intents": rows(m.ORDER_INTENTS_CSV), "sends": rows(m.SEND_ATTEMPTS_CSV)}
     core = m.LiveCopyCore(source_csv=m.RAW_LEADER_FILLS_CSV)

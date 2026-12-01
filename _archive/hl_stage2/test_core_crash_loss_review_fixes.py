@@ -28,7 +28,7 @@ class ExceptionAfterIntentWrite(unittest.TestCase):
         fill = fill_for("review-after-intent", "BUY", "Open Long", "4")
         sent = []
         core = make_core(self.d, sent)
-        core.dedupe.live_start_ms = 1 << 62  # every fill is "pre-cutover": the code after the intent write raises
+        core.dedupe.live_start_ms = 1  # a post-start fill: its intent is written, then the send step fails
         # deferral machinery: a live thread stands in so no retry thread starts; the defer path would release the id
         core._deferred_lock = threading.Lock()
         core._deferred = {}
@@ -36,16 +36,16 @@ class ExceptionAfterIntentWrite(unittest.TestCase):
         core._deferred_thread.start()
         rows = []
         def recording_append(kind, *a, **k):
-            if kind == "SEND_TERMINAL" and a and a[0] == "PRE_CUTOVER_NOT_SENT":
-                raise RuntimeError("boom after intent write")
             if kind in ("SEND_TERMINAL", "REPLAY_DEFERRED"):
                 rows.append((kind, a[0] if a else ""))
+        def boom(*a, **k):
+            raise RuntimeError("boom after intent write")
+        core.sender.send_if_allowed = boom
         core.audit.append_reconciliation = recording_append
-        with self.assertRaises(RuntimeError):
-            core._process_leader_fill_inner(fill, None, "")
-        core._terminal_after_exception(fill, RuntimeError("boom after intent write"))
-        self.assertIn(("SEND_TERMINAL", "BLOCKED_PROCESS_EXCEPTION"), rows,
-                      "past the intent write the error must take the terminal path (only the past-send branch writes this row)")
+        result = core._process_leader_fill_inner(fill, None, "")
+        self.assertEqual(result[1], "SEND_EXCEPTION", "the send step fails after the intent write and is handled, not raised")
+        self.assertIn(("SEND_TERMINAL", "BLOCKED_SEND_EXCEPTION"), rows,
+                      "a failed send after the intent write must leave a terminal row")
         self.assertNotIn(("REPLAY_DEFERRED", "REPLAY_DEFERRED_PROCESS_EXCEPTION"), rows, "must not be deferred for re-offer")
         self.assertIn(fill.leader_fill_id, core.dedupe.processed)
         core.dedupe.flush_jsonl()
