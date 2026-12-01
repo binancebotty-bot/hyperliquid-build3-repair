@@ -2590,6 +2590,8 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 coin_key = str(coin).upper()
                 target[coin_key] = target.get(coin_key, 0.0) + signed
     exchange_manual_mismatches: List[Dict[str, Any]] = []
+    # coins the operator has listed as held by the copy account but not opened by the engine: shown, never adopted or closed
+    known_external = {canonical_coin_key(c) for c in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
     archived_manual_residuals: List[Dict[str, Any]] = []
     if isinstance(exchange_positions, dict) and isinstance(manual_by_coin, dict):
         for coin in sorted(set(exchange_positions) | set(manual_by_coin)):
@@ -2616,6 +2618,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
                         "delta": delta,
                         "action": "NO_ACTION_ARCHIVED_LEDGER_RESIDUAL_ACCOUNTED",
                     })
+                    continue
+                if coin_key in known_external:
+                    archived_manual_residuals.append({"coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta, "action": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE"})
                     continue
                 exchange_manual_mismatches.append({
                     "coin": coin,
