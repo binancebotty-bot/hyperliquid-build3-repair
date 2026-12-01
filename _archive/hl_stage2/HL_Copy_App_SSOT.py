@@ -2927,6 +2927,16 @@ def _build_manual_reconciliation_rows(manual_positions: Dict[str, Any], exchange
                     "count": 1,
                     "action_available": False,
                 })
+    # held by the copy account but not opened by the engine (listed in the live config): shown plainly, never adopted or closed
+    _known_ext = {str(c).upper() for c in (load_json(LIVE_COPY_CONFIG_FILE, {}).get("known_external_coins") or [])}
+    _engine_pos = load_json(LIVE_COPY_AUDIT_DIR / "exchange_account_snapshot.json", {}).get("positions_by_coin") or {}
+    _listed = {str(r.get("coin")) for r in rows}
+    for _coin in sorted(_known_ext):
+        _raw = _engine_pos.get(_coin)
+        _size = fnum(_raw.get("signed_size")) if isinstance(_raw, dict) else fnum(_raw)
+        if abs(_size) <= 1e-12 or _coin in _listed:
+            continue
+        rows.append({"severity": "INFO", "wallet": "not opened by engine", "coin": _coin, "side": "LONG" if _size > 0 else "SHORT", "issue": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE", "manual_signed_size": 0.0, "exchange_signed_size": _size, "last_intent_id": "—", "last_oid": "—", "last_updated_at": "—", "latest_error": "held by the copy account, not opened by the engine: left alone (no adopt, no close)", "count": 1, "action_available": False})
     return rows[:50]
 
 
