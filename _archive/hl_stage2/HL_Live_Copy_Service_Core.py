@@ -2619,7 +2619,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
                         "action": "NO_ACTION_ARCHIVED_LEDGER_RESIDUAL_ACCOUNTED",
                     })
                     continue
-                if coin_key in known_external:
+                if coin_key in known_external and abs(manual_size) <= POSITION_EPSILON:  # engine-opened size in a listed coin stays a mismatch
                     archived_manual_residuals.append({"coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta, "action": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE"})
                     continue
                 exchange_manual_mismatches.append({
