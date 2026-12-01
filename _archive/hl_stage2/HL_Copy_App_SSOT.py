@@ -2165,6 +2165,17 @@ def _summarize_exchange_closed_pnl_rows(rows: List[Dict[str, Any]], start_ms: in
     }
 
 
+def _since_live_start(rows: List[Dict[str, Any]], live_start_ms: int) -> List[Dict[str, Any]]:
+    """Activity is shown only from the engine's live start: fills older than it are dropped before the P&L tally."""
+    if live_start_ms <= 0:
+        return rows
+    return [r for r in rows if _row_time_ms(r) >= live_start_ms]
+
+
+def _engine_live_start_ms() -> int:
+    return inum(load_json(LIVE_COPY_AUDIT_DIR / "clean_core_runtime_state.json", {}).get("live_start_ms"))
+
+
 def _fetch_user_realized_pnl_snapshot(account: Optional[str] = None, baseline_timestamp: str = "") -> Dict[str, Any]:
     account = (account or _public_account_address()).lower().strip()
     now_ms = int(time.time() * 1000)
@@ -2203,8 +2214,10 @@ def _fetch_user_realized_pnl_snapshot(account: Optional[str] = None, baseline_ti
     if tally_start_ms > 0:
         fetch_candidates.append(tally_start_ms)
     fetch_start_ms = min(x for x in fetch_candidates if x > 0)
+    fetch_start_ms = max(fetch_start_ms, _engine_live_start_ms())
     paged = _fetch_user_fills_cached(account, fetch_start_ms, now_ms)
     rows = paged["rows"] if paged.get("ok") else None
+    rows = _since_live_start(rows, _engine_live_start_ms()) if rows is not None else rows
     if rows is None:
         return {
             "ok": False,

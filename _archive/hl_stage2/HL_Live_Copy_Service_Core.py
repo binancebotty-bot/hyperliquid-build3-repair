@@ -9952,6 +9952,11 @@ class LiveCopyCore:
                 + "). Fix or remove the file, then restart; do not start with a partial dedupe set.")
         if not self.dedupe.live_start_ms:
             self.dedupe.live_start_ms = utc_now_ms()
+            with RUNTIME_STATE_LOCK:  # persist now: a restart before any cycle write must keep this cutover
+                _rt = load_json(CORE_RUNTIME_STATE_FILE, {})
+                _rt = _rt if isinstance(_rt, dict) else {}
+                _rt["live_start_ms"] = self.dedupe.live_start_ms
+                atomic_write_json(CORE_RUNTIME_STATE_FILE, _rt)
         self.wallets = self.cfg.stream_wallets()
         self._send_lock = TimedLock()  # held for local ledger/intent work only: no network call under it (run 5)
         # PRE-SEND IDEMPOTENCY GUARD â€" plain Lock (not RLock), so re-entrancy from the
@@ -10778,6 +10783,9 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        if self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms:
+            self.dedupe.processed.add(fill.leader_fill_id)  # pre-start history: cursor only, no rows
+            return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             self.audit.append_reconciliation(
@@ -12033,10 +12041,11 @@ def run_self_test() -> None:
             "global_controls": {"min_notional": 10, "max_order_notional_usd": 0, "marketable_bps": 25},
         })
         _write_csv(RAW_LEADER_FILLS_CSV, [{
-            "fill_id": "leader-a-ton-buy-1", "wallet": wallet_a, "coin": "TON", "side": "BUY", "price": "2.0", "size": "10", "timestamp_ms": "1000", "source": "ws", "recording_method": "WS_CAPTURED",
+            "fill_id": "leader-a-ton-buy-1", "wallet": wallet_a, "coin": "TON", "side": "BUY", "price": "2.0", "size": "10", "timestamp_ms": str(utc_now_ms()), "source": "ws", "recording_method": "WS_CAPTURED",
         }])
         os.environ["HL_LIVE_AUTO_SEND_ENABLED"] = "0"
         os.environ.pop("HL_LIVE_MOCK_SEND", None)
+        atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})  # fills in this block are after the engine start
         core = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         summary = core.run_cycle(use_source_csv=True, poll_live=False, reconcile_exchange=False)
         _check("master gate disabled keeps leader_sends_attempted zero", summary.leader_sends_attempted == 0, str(summary))
@@ -12057,7 +12066,7 @@ def run_self_test() -> None:
         ensure_csv_header(SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS)
         ensure_csv_header(LIVE_FILLS_CSV, LIVE_FILL_FIELDS)
         _write_csv(RAW_LEADER_FILLS_CSV, [{
-            "fill_id": "leader-a-eth-buy-1", "wallet": wallet_a, "coin": "ETH", "side": "BUY", "price": "1000", "size": "1", "timestamp_ms": "2000", "source": "ws", "recording_method": "WS_CAPTURED",
+            "fill_id": "leader-a-eth-buy-1", "wallet": wallet_a, "coin": "ETH", "side": "BUY", "price": "1000", "size": "1", "timestamp_ms": str(utc_now_ms()), "source": "ws", "recording_method": "WS_CAPTURED",
         }])
         atomic_write_json(SERVICE_STATE_FILE, {})
         atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
@@ -12075,7 +12084,7 @@ def run_self_test() -> None:
                summary.leader_intents_written >= 1, "LIVE wallet generated an intent")
 
         # Copy fill fallback matching: exchange fills do not carry our internal intent_id.
-        core.matcher.match_and_apply({"coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01", "time": 2050, "hash": "copy-eth-1"}, core.intents_by_id)
+        core.matcher.match_and_apply({"coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01", "time": utc_now_ms() + 50, "hash": "copy-eth-1"}, core.intents_by_id)
         _check("copy fill fallback matches by coin/side/time", len(read_csv_rows(LIVE_FILLS_CSV)) == 1)
 
         # Clean-start copy account baseline: historical copy fills become cursor only.
@@ -12265,9 +12274,9 @@ def run_self_test() -> None:
         _co_attempts_before = len(read_csv_rows(SEND_ATTEMPTS_CSV))
         _core_co1 = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         _sum_co1 = _core_co1.run_cycle(use_source_csv=True, poll_live=False)
-        _check("cutover: pre-cutover fill writes intent",
-               _sum_co1.leader_intents_written == 1 and
-               len(read_csv_rows(ORDER_INTENTS_CSV)) == _co_intents_before + 1,
+        _check("cutover: pre-start fill is silent (no intent)",
+               _sum_co1.leader_intents_written == 0 and
+               len(read_csv_rows(ORDER_INTENTS_CSV)) == _co_intents_before,
                str(_sum_co1))
         _check("cutover: pre-cutover fill does not send",
                _sum_co1.leader_sends_attempted == 0 and
@@ -12296,6 +12305,8 @@ def run_self_test() -> None:
                _core_t1.dedupe.live_start_ms > 0)
         _t1 = _core_t1.dedupe.live_start_ms
         _core_t1.run_cycle(use_source_csv=False)
+        for _w in list(_STATUS_WRITE_WORKERS):  # drain queued state writes from the earlier core before reading the file
+            _w.join_until(time.monotonic() + 5.0)
         _core_t2 = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         _check("cutover: live_start_ms unchanged across restart",
                _core_t2.dedupe.live_start_ms == _t1,
