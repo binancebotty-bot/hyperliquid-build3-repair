@@ -23,7 +23,7 @@ class RecordingIngestor:
 
 class DurableCursorReplayTest(unittest.TestCase):
     def test_stale_durable_cursor_replays_real_run_cycle(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             tmp = Path(td)
             engine.BASE_DIR = tmp
             engine.ENGINE_OUTPUT_DIR = tmp / 'out'
