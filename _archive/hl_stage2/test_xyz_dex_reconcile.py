@@ -25,7 +25,12 @@ def _run() -> int:
     st2 = m.build_live_integrity_status()
     ok2 = st2.get("counts", {}).get("exchange_manual_mismatch", -1) >= 1 and any("unverified" in r for r in st2.get("reasons", []))
     print(("PASS" if ok2 else "FAIL") + ": unreadable XYZ read keeps the record and shows 'XYZ positions unverified'")
-    return 0 if (ok1 and ok2) else 1
+    # 3) empty record and ledger with unreadable exchange must not be GREEN
+    (audit / "xyz_position_state.json").write_text(json.dumps({"positions_by_coin": {}}), encoding="utf-8")
+    st3 = m.build_live_integrity_status()
+    ok3 = st3.get("status") != "GREEN" and any("unverified" in r for r in st3.get("reasons", []))
+    print(("PASS" if ok3 else "FAIL") + ": empty XYZ record with unreadable read is not GREEN :: risk=" + str(st3.get("status")))
+    return 0 if (ok1 and ok2 and ok3) else 1
 
 
 def test_xyz_dex_reconcile():

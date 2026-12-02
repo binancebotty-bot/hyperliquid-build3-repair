@@ -2710,6 +2710,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
     risk = "GREEN"
     reasons: List[str] = []
     if xyz_exchange is None:
+        risk = "AMBER"
         reasons.append("XYZ positions unverified")
     if issues["filled_awaiting_copy_poll"] or issues["missed_entry"] or issues["missed_add"] or issues["entry_add_recovery_active"] or issues["latency_warnings"] or issues["copy_poll_network_warnings"]:
         risk = "AMBER"
