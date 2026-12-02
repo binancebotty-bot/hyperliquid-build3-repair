@@ -2619,8 +2619,16 @@ def build_live_integrity_status() -> Dict[str, Any]:
                         "action": "NO_ACTION_ARCHIVED_LEDGER_RESIDUAL_ACCOUNTED",
                     })
                     continue
-                if coin_key in known_external and abs(manual_size) <= POSITION_EPSILON:  # engine-opened size in a listed coin stays a mismatch
-                    archived_manual_residuals.append({"coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta, "action": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE"})
+                if abs(manual_size) <= POSITION_EPSILON:
+                    # No engine record of this coin at all: it predates the engine or is the operator's own.
+                    # A pre-existing user position is not an engine fault - it is listed and left alone.
+                    # The dangerous case (engine opened it, ledger lost it) is caught separately by the
+                    # service_created_unledgered detector, so it does not rely on this branch.
+                    archived_manual_residuals.append({
+                        "coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta,
+                        "action": ("KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE" if coin_key in known_external
+                                   else "PRE_EXISTING_USER_POSITION_LEFT_ALONE"),
+                    })
                     continue
                 exchange_manual_mismatches.append({
                     "coin": coin,
@@ -2709,7 +2717,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append("exchange/manual position mismatch requires assignment or repair")
     if risk == "RED":
         for key, value in issues.items():
-            if value and key not in {"missed_entry", "missed_add", "entry_add_recovery_active", "latency_warnings", "filled_awaiting_copy_poll", "historical_known_terminal", "historical_service_created_unledgered_stale_resolved", "ownership_gate_blocks"}:
+            if value and key not in {"missed_entry", "missed_add", "entry_add_recovery_active", "latency_warnings", "filled_awaiting_copy_poll", "historical_known_terminal", "historical_service_created_unledgered_stale_resolved", "ownership_gate_blocks", "archived_manual_residual_accounted"}:
                 reasons.append(key)
     return {
         "created_at": utc_now_iso(),
@@ -9803,6 +9811,11 @@ class ExchangeReconciler:
         for coin in all_coins:
             m = fnum(manual.get(coin), 0.0)
             e = self._exchange_signed_size(exchange.get(coin))
+            if abs(m) <= POSITION_EPSILON and abs(e) > POSITION_EPSILON:
+                # a coin the ledger has never held is the operator's own / pre-existing position:
+                # it is listed under position_assignment as a residual and must not be reported
+                # as a ledger-vs-exchange mismatch on every cycle.
+                continue
             if abs(m - e) > POSITION_EPSILON:
                 mismatch = True
                 self.audit.append_reconciliation("EXCHANGE_RECON", "LEDGER_EXCHANGE_NET_MISMATCH", coin=coin, manual_net=m, exchange_net=e, notes="manual ledger differs from exchange snapshot; no auto-correction")
