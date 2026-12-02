@@ -1787,6 +1787,34 @@ def _coin_key_map() -> Dict[str, str]:
     return mapping
 
 
+def _fetch_xyz_dex_positions(account: Optional[str] = None) -> Optional[Dict[str, float]]:
+    if requests is None:
+        return None
+    try:
+        response = requests.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": account or USER_WALLET, "dex": "xyz"}, timeout=min(5.0, HTTP_TIMEOUT_SEC))
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or "error" in data:
+            return None
+        asset_positions = data.get("assetPositions")
+        if not isinstance(asset_positions, list):
+            return None
+        positions: Dict[str, float] = {}
+        for entry in asset_positions:
+            if not isinstance(entry, dict):
+                return None
+            pos = entry.get("position") if isinstance(entry.get("position"), dict) else entry
+            coin = canonical_coin_key("XYZ:" + str(pos.get("coin") or "").split(":")[-1].upper())
+            if not coin.startswith("XYZ:") or coin == "XYZ:":
+                return None
+            size = fnum(pos.get("szi", pos.get("signed_size")), 0.0)
+            if abs(size) > POSITION_EPSILON:
+                positions[coin] = size
+        return positions
+    except Exception:
+        return None
+
+
 def canonical_coin_key(coin: Any) -> str:
     raw = str(coin or "").strip()
     if not raw:
@@ -2568,6 +2596,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
     if isinstance(exchange_positions, dict):
         exchange_positions = dict(exchange_positions)
         exchange_positions.update(xyz_state_positions(include_zero=False))
+        xyz_exchange = _fetch_xyz_dex_positions()
+        if xyz_exchange is not None:
+            exchange_positions = {k: v for k, v in exchange_positions.items() if not canonical_coin_key(k).startswith("XYZ:")}
+            exchange_positions.update(xyz_exchange)
     xyz_state = load_xyz_position_state()
     xyz_known = xyz_state.get("positions_by_coin") if isinstance(xyz_state.get("positions_by_coin"), dict) else {}
     manual_by_coin = manual.get("by_coin_net") if isinstance(manual.get("by_coin_net"), dict) else {}
@@ -2594,6 +2626,11 @@ def build_live_integrity_status() -> Dict[str, Any]:
     known_external = {canonical_coin_key(c) for c in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
     archived_manual_residuals: List[Dict[str, Any]] = []
     if isinstance(exchange_positions, dict) and isinstance(manual_by_coin, dict):
+        if xyz_exchange is not None:
+            for coin, pos in xyz_known.items():
+                coin_key = canonical_coin_key(coin)
+                if coin_key.startswith("XYZ:") and coin_key in xyz_exchange and isinstance(pos, dict):
+                    manual_by_coin[coin_key] = {"signed_size": fnum(pos.get("signed_size"), 0.0)}
         for coin in sorted(set(exchange_positions) | set(manual_by_coin)):
             coin_key = canonical_coin_key(coin)
             if coin_key.startswith("XYZ:") and coin_key not in exchange_positions and coin_key not in xyz_known:
@@ -2672,6 +2709,8 @@ def build_live_integrity_status() -> Dict[str, Any]:
     }
     risk = "GREEN"
     reasons: List[str] = []
+    if xyz_exchange is None:
+        reasons.append("XYZ positions unverified")
     if issues["filled_awaiting_copy_poll"] or issues["missed_entry"] or issues["missed_add"] or issues["entry_add_recovery_active"] or issues["latency_warnings"] or issues["copy_poll_network_warnings"]:
         risk = "AMBER"
     if issues["filled_awaiting_copy_poll"]:
@@ -9595,6 +9634,9 @@ class ExchangeReconciler:
                 # clearinghouseState omits XYZ/exotic perp positions; supplement from fill history.
                 xyz_positions = self._xyz_positions_from_app_snapshot()
                 xyz_positions.update(xyz_state_positions(include_zero=False))
+                xyz_exchange = _fetch_xyz_dex_positions()
+                if xyz_exchange is not None:
+                    xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
                 snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
