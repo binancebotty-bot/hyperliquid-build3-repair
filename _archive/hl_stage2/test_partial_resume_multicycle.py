@@ -100,9 +100,11 @@ class PartialResumeMultiCycleTest(unittest.TestCase):
                              f'call 1 start {recorder.calls[0][1]} != cursor-overlap {expected_call1}')
             state1 = engine.load_json(engine.CORE_RUNTIME_STATE_FILE, {})
             durable_cursor = state1['last_leader_poll_cursor_ms'][wallet.lower()]
-            expected_call2 = t2 + engine.LEADER_POLL_OVERLAP_MS
-            self.assertEqual(durable_cursor, expected_call2,
-                             f'durable partial cursor {durable_cursor} != T2+overlap {expected_call2}')
+            expected_durable = t2 + engine.LEADER_POLL_OVERLAP_MS
+            self.assertEqual(durable_cursor, expected_durable,
+                             f'durable partial cursor {durable_cursor} != T2+overlap {expected_durable}')
+            # the read subtracts the overlap, so the next request starts exactly at T2
+            expected_call2 = t2
 
             second = self.make_core(wallet, recorder)
             second._leader_poll_cursors = {wallet: durable_cursor}
@@ -110,15 +112,19 @@ class PartialResumeMultiCycleTest(unittest.TestCase):
             second.run_cycle(use_source_csv=False, poll_live=True, poll_copy=False)
             actual_call2 = recorder.calls[1][1]
             print('OBSERVED call1_start', recorder.calls[0][1], 'expected', expected_call1, flush=True)
-            print('OBSERVED durable_partial_cursor', durable_cursor, 'expected', expected_call2, flush=True)
+            print('OBSERVED durable_partial_cursor', durable_cursor, 'expected', expected_durable, flush=True)
             print('OBSERVED call2_start', actual_call2, 'expected', expected_call2, flush=True)
             intents = engine.read_csv_rows(engine.ORDER_INTENTS_CSV)
+            recon = engine.read_csv_rows(engine.RECONCILIATION_CSV)
             intent_ids = {row.get('leader_fill_id') for row in intents}
+            recon_ids = {row.get('leader_fill_id') for row in recon}
+            # "every leader fill ends in a row": either its own order intent, or a merged-fill
+            # ledger row (consecutive same-coin fills ride on one order - see FILL_MERGED).
             for fill_id in ('partial-T1', 'partial-T2', 'partial-T3'):
-                self.assertIn(fill_id, intent_ids, f'{fill_id} missing from order_intents; ids={intent_ids}')
-            self.assertEqual(sum(1 for row in intents if row.get('leader_fill_id') in
-                                 {'partial-T1', 'partial-T2', 'partial-T3'}), 3,
-                             f'expected three distinct intent rows, got {intents}')
+                self.assertTrue(fill_id in intent_ids or fill_id in recon_ids,
+                                f'{fill_id} ended in no row at all; intents={intent_ids} recon={recon_ids}')
+            self.assertIn('partial-T1', intent_ids, f'T1 should head the order; intents={intent_ids}')
+            self.assertIn('partial-T3', intent_ids, f'T3 should have its own order; intents={intent_ids}')
             state2 = engine.load_json(engine.CORE_RUNTIME_STATE_FILE, {})
             ok_cursor = state2['last_leader_poll_cursor_ms'][wallet.lower()]
             print('OBSERVED distinct_intent_ids', sorted(intent_ids.intersection({'partial-T1', 'partial-T2', 'partial-T3'})), flush=True)
