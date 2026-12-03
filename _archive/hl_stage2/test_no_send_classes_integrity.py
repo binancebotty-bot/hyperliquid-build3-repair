@@ -31,6 +31,9 @@ def _run() -> int:
     m._fetch_xyz_dex_positions = lambda *a, **k: {}
     m.append_csv(m.ORDER_INTENTS_CSV, m.ORDER_INTENT_FIELDS, intent("sym01", "BOGUS", "SYMBOL_UNAVAILABLE"))
     m.append_csv(m.ORDER_INTENTS_CSV, m.ORDER_INTENT_FIELDS, intent("min01", "SOL", "BELOW_MIN_NOTIONAL"))
+    # a send attempt on a below-minimum intent is not a no-send: it must keep its red class
+    m.append_csv(m.ORDER_INTENTS_CSV, m.ORDER_INTENT_FIELDS, intent("sendred", "ETH", "BELOW_MIN_NOTIONAL"))
+    m.append_csv(m.SEND_ATTEMPTS_CSV, m.SEND_ATTEMPT_FIELDS, {"created_at": "2026-12-03T04:50:00+00:00", "created_at_ms": str(m.utc_now_ms()), "intent_id": "sendred", "status": "SEND_ATTEMPTED", "terminal_state": "", "coin": "ETH", "leader_wallet": "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0"})
 
     hard = m.build_live_integrity_status().get("hard_copy_invariant", {})
     hc = hard.get("counts", {})
@@ -39,6 +42,7 @@ def _run() -> int:
         ("SYMBOL_UNAVAILABLE no-send is VALID_EXCLUDED_SYMBOL_UNAVAILABLE", hc.get("VALID_EXCLUDED_SYMBOL_UNAVAILABLE", 0) == 1),
         ("BELOW_MIN_NOTIONAL ENTRY no-send is VALID_BLOCKED_BY_MIN_NOTIONAL", hc.get("VALID_BLOCKED_BY_MIN_NOTIONAL", 0) == 1),
         ("no UNCLASSIFIED rows left", hc.get("UNCLASSIFIED", 0) == 0),
+        ("send-attempt row keeps its red class (ACTIVE_RED), not a no-send class", hc.get("ACTIVE_RED", 0) == 1 and hc.get("VALID_BLOCKED_BY_MIN_NOTIONAL", 0) == 1),
     ]
     for label, ok in checks:
         print(("PASS" if ok else "FAIL") + ": " + label + " :: counts=" + str({k: hc.get(k) for k in ("VALID_EXCLUDED_SYMBOL_UNAVAILABLE", "VALID_BLOCKED_BY_MIN_NOTIONAL", "UNCLASSIFIED")}))
