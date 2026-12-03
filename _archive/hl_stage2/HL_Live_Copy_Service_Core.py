@@ -2380,6 +2380,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
         elif decision == "SYMBOL_UNAVAILABLE":
             classification = "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
             reason = "this symbol cannot be traded on the follower account, so no order was sent"
+        elif decision == "BELOW_MIN_NOTIONAL" and lifecycle in {"ENTRY", "ADD"}:
+            classification = "VALID_BLOCKED_BY_MIN_NOTIONAL"
+            reason = "entry/add notional below the minimum; decided before any send, no order sent"
         elif decision in {"EXCLUDED_BY_CONFIG", "SKIPPED_BY_CONFIG", "COPY_DISABLED_BY_CONFIG"}:
             classification = "EXPLICITLY_EXCLUDED_BY_CONFIG"
             reason = "intent decision proves config exclusion"
