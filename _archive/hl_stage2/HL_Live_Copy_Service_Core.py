@@ -1787,6 +1787,34 @@ def _coin_key_map() -> Dict[str, str]:
     return mapping
 
 
+def _fetch_xyz_dex_positions(account: Optional[str] = None) -> Optional[Dict[str, float]]:
+    if requests is None:
+        return None
+    try:
+        response = requests.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": account or USER_WALLET, "dex": "xyz"}, timeout=min(5.0, HTTP_TIMEOUT_SEC))
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or "error" in data:
+            return None
+        asset_positions = data.get("assetPositions")
+        if not isinstance(asset_positions, list):
+            return None
+        positions: Dict[str, float] = {}
+        for entry in asset_positions:
+            if not isinstance(entry, dict):
+                return None
+            pos = entry.get("position") if isinstance(entry.get("position"), dict) else entry
+            coin = canonical_coin_key("XYZ:" + str(pos.get("coin") or "").split(":")[-1].upper())
+            if not coin.startswith("XYZ:") or coin == "XYZ:":
+                return None
+            size = fnum(pos.get("szi", pos.get("signed_size")), 0.0)
+            if abs(size) > POSITION_EPSILON:
+                positions[coin] = size
+        return positions
+    except Exception:
+        return None
+
+
 def canonical_coin_key(coin: Any) -> str:
     raw = str(coin or "").strip()
     if not raw:
@@ -2349,6 +2377,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
             else:
                 classification = "ACTIVE_RED"
                 reason = "send_attempt exists but is not proven copied and reconciled"
+        elif decision == "SYMBOL_UNAVAILABLE":
+            classification = "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
+            reason = "this symbol cannot be traded on the follower account, so no order was sent"
         elif decision in {"EXCLUDED_BY_CONFIG", "SKIPPED_BY_CONFIG", "COPY_DISABLED_BY_CONFIG"}:
             classification = "EXPLICITLY_EXCLUDED_BY_CONFIG"
             reason = "intent decision proves config exclusion"
@@ -2568,6 +2599,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
     if isinstance(exchange_positions, dict):
         exchange_positions = dict(exchange_positions)
         exchange_positions.update(xyz_state_positions(include_zero=False))
+        xyz_exchange = _fetch_xyz_dex_positions()
+        if xyz_exchange is not None:
+            exchange_positions = {k: v for k, v in exchange_positions.items() if not canonical_coin_key(k).startswith("XYZ:")}
+            exchange_positions.update(xyz_exchange)
     xyz_state = load_xyz_position_state()
     xyz_known = xyz_state.get("positions_by_coin") if isinstance(xyz_state.get("positions_by_coin"), dict) else {}
     manual_by_coin = manual.get("by_coin_net") if isinstance(manual.get("by_coin_net"), dict) else {}
@@ -2594,6 +2629,11 @@ def build_live_integrity_status() -> Dict[str, Any]:
     known_external = {canonical_coin_key(c) for c in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
     archived_manual_residuals: List[Dict[str, Any]] = []
     if isinstance(exchange_positions, dict) and isinstance(manual_by_coin, dict):
+        if xyz_exchange is not None:
+            for coin, pos in xyz_known.items():
+                coin_key = canonical_coin_key(coin)
+                if coin_key.startswith("XYZ:") and coin_key in xyz_exchange and isinstance(pos, dict):
+                    manual_by_coin[coin_key] = {"signed_size": fnum(pos.get("signed_size"), 0.0)}
         for coin in sorted(set(exchange_positions) | set(manual_by_coin)):
             coin_key = canonical_coin_key(coin)
             if coin_key.startswith("XYZ:") and coin_key not in exchange_positions and coin_key not in xyz_known:
@@ -2672,6 +2712,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
     }
     risk = "GREEN"
     reasons: List[str] = []
+    if xyz_exchange is None:
+        risk = "AMBER"
+        reasons.append("XYZ positions unverified")
     if issues["filled_awaiting_copy_poll"] or issues["missed_entry"] or issues["missed_add"] or issues["entry_add_recovery_active"] or issues["latency_warnings"] or issues["copy_poll_network_warnings"]:
         risk = "AMBER"
     if issues["filled_awaiting_copy_poll"]:
@@ -9583,6 +9626,7 @@ class ExchangeReconciler:
     def __init__(self, ledger: ManualLedger, audit: AuditLogWriter):
         self.ledger = ledger
         self.audit = audit
+        self._known_external_last: Dict[str, Tuple[float, str]] = {}
 
     def fetch_snapshot(self) -> Tuple[Dict[str, Any], str]:
         if not USER_WALLET or requests is None:
@@ -9595,6 +9639,9 @@ class ExchangeReconciler:
                 # clearinghouseState omits XYZ/exotic perp positions; supplement from fill history.
                 xyz_positions = self._xyz_positions_from_app_snapshot()
                 xyz_positions.update(xyz_state_positions(include_zero=False))
+                xyz_exchange = _fetch_xyz_dex_positions()
+                if xyz_exchange is not None:
+                    xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
                 snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
@@ -9798,11 +9845,19 @@ class ExchangeReconciler:
         if not isinstance(exchange, dict):
             exchange = {}
         manual = {coin: fnum(v.get("signed_size"), 0.0) for coin, v in (self.ledger.data.get("by_coin_net") or {}).items() if isinstance(v, dict)}
+        known_external = {canonical_coin_key(coin) for coin in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
         all_coins = sorted(set(manual) | set(exchange))
         mismatch = False
         for coin in all_coins:
             m = fnum(manual.get(coin), 0.0)
             e = self._exchange_signed_size(exchange.get(coin))
+            if abs(m) <= POSITION_EPSILON and canonical_coin_key(coin) in known_external:
+                state = (e, "KNOWN_EXTERNAL_POSITION_LEFT_ALONE")
+                previous = self._known_external_last.get(coin)
+                if previous is None or previous[1] != state[1] or abs(previous[0] - e) > POSITION_EPSILON:
+                    self.audit.append_reconciliation("EXCHANGE_RECON", "KNOWN_EXTERNAL_POSITION_LEFT_ALONE", coin=coin, manual_net=m, exchange_net=e, notes="known external position is not adopted into the manual ledger")
+                    self._known_external_last[coin] = state
+                continue
             if abs(m - e) > POSITION_EPSILON:
                 mismatch = True
                 self.audit.append_reconciliation("EXCHANGE_RECON", "LEDGER_EXCHANGE_NET_MISMATCH", coin=coin, manual_net=m, exchange_net=e, notes="manual ledger differs from exchange snapshot; no auto-correction")
@@ -11769,25 +11824,22 @@ class LiveCopyCore:
                 poll_status = "POLL_OK"
                 now = utc_now_ms()
                 _cursor_updates: Dict[str, int] = {}
-                # backstop to the live feed: catches up from the last good poll, however long ago
-                # (HL_LIVE_POLL_MAX_CATCHUP_MS, default 7 days); first poll backfills the 24 h window.
+                # Durable cursors replay without an age limit; first poll backfills the 24 h window.
                 # Run 3: the leaders are read in parallel and re-read only LEADER_POLL_OVERLAP_MS back
                 # (was 5 min of thousands of already-handled fills per busy wallet per cycle).
-                _catchup_ms = max(POLL_WINDOW_MS, int(fnum(os.getenv("HL_LIVE_POLL_MAX_CATCHUP_MS"), 7 * 86400000)))
                 _jobs: List[Tuple[str, int]] = []
                 for w in self.poll_wallets():
                     # Skip wallets that are turned off — no fills to copy, avoids wasteful network calls.
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = (max(_cursor - LEADER_POLL_OVERLAP_MS, now - _catchup_ms)
-                              if _cursor > 0 else max(0, now - POLL_WINDOW_MS - POLL_OVERLAP_MS))
-                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - _catchup_ms:
+                    _start = (_cursor - LEADER_POLL_OVERLAP_MS if _cursor > 0
+                              else max(0, now - POLL_WINDOW_MS - POLL_OVERLAP_MS))
+                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
-                            "SEND_TERMINAL", "LEADER_HISTORY_GAP", leader_wallet=w,
-                            action="MANUAL_REVIEW_LEADER_HISTORY_GAP", terminal_state="LEADER_HISTORY_GAP",
-                            notes=(f"last good leader poll {_cursor} is older than the catch-up window "
-                                   f"({_catchup_ms} ms); fills before {now - _catchup_ms} are not replayed"))
+                            'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
+                            action='INFORMATIONAL_UNBOUNDED_REPLAY', terminal_state='LEADER_HISTORY_GAP',
+                            notes=f'durable cursor {_cursor} is old; unbounded replay from {_start} is being performed')
                     _jobs.append((w, _start))
                 _results: Dict[str, Tuple[List[LeaderFill], str]] = {}
                 if len(_jobs) > 1:
