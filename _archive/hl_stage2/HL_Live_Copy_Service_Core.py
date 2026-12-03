@@ -1791,7 +1791,7 @@ def _fetch_xyz_dex_positions(account: Optional[str] = None) -> Optional[Dict[str
     if requests is None:
         return None
     try:
-        response = requests.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": account or USER_WALLET, "dex": "xyz"}, timeout=min(5.0, HTTP_TIMEOUT_SEC))
+        response = requests.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": account or USER_WALLET, "dex": "xyz"}, timeout=min(1.0, HTTP_TIMEOUT_SEC))
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict) or "error" in data:
