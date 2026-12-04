@@ -3441,6 +3441,10 @@ class DedupeStore:
         self.copy_account_baseline_fill_count: int = int(fnum(state.get("copy_account_baseline_fill_count"), 0))
         self.copy_account_baseline_max_ts_ms: int = int(fnum(state.get("copy_account_baseline_max_ts_ms"), 0))
         self.live_start_ms: int = int(fnum(state.get("live_start_ms"), 0))
+        # per-wallet enable time (first sight of the wallet as active); a wallet absent from a state written before this
+        # field existed takes the engine start instead, so current wallets keep today's behaviour
+        self.wallet_enabled_ms: Dict[str, int] = {normalise_wallet(k): int(fnum(v, 0)) for k, v in (state.get("wallet_enabled_ms") or {}).items()}
+        self._wallet_map_unseeded: bool = "wallet_enabled_ms" not in state
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
         self._state_dir = Path(state_dir) if state_dir else None
         self._jsonl_new_leader: List[str] = []
@@ -3461,6 +3465,20 @@ class DedupeStore:
         self._jsonl_flush_failures: int = 0
         self._jsonl_lines: int = 0  # lines in the JSONL, tracked in memory: no file re-read per flush
         self._migrate_from_legacy_json(state)
+
+    def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
+        """True if a leader fill predates the engine start or this wallet's enable time: it is history, never copied."""
+        with self._lock:
+            ms = max(self.live_start_ms, self.wallet_enabled_ms.get(normalise_wallet(wallet), 0))
+        return ms > 0 and int(fnum(ts_ms, 0)) < ms
+
+    def note_active_wallets(self, wallets: List[str], now_ms: int) -> None:
+        with self._lock:
+            for w in wallets:
+                k = normalise_wallet(w)
+                if k and k not in self.wallet_enabled_ms:
+                    self.wallet_enabled_ms[k] = self.live_start_ms if self._wallet_map_unseeded else now_ms
+            self._wallet_map_unseeded = False
 
     def accept_leader(self, fill_id: str) -> bool:
         with self._lock:
@@ -3558,6 +3576,7 @@ class DedupeStore:
             "copy_account_baseline_fill_count": self.copy_account_baseline_fill_count,
             "copy_account_baseline_max_ts_ms": self.copy_account_baseline_max_ts_ms,
             "live_start_ms": self.live_start_ms,
+            "wallet_enabled_ms": dict(self.wallet_enabled_ms),
         }
 
     def flush_jsonl(self) -> None:
@@ -10711,6 +10730,21 @@ class LiveCopyCore:
             except Exception as exc:
                 log_error("held_sibling_row", exc)
 
+    def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
+        """Catch-up: a late entry the leader already closed again. One durable row; a fill older than its wallet's
+        enable time (or the engine start) is silent. Either way the id is confirmed, so a restart does not replay it."""
+        self.dedupe.accept_leader(fill.leader_fill_id)
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.confirm_leader(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
+            return
+        self.audit.append_reconciliation(
+            "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
+            leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
+            terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
+            notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
+        self.dedupe.confirm_leader(fill.leader_fill_id)
+        self._rows_for_closed_late_siblings(fill, why)
+
     def _rows_for_closed_late_siblings(self, fill: LeaderFill, why: str) -> None:
         """A stale net fill skipped because the leader went flat later carries the ids it replaced: each gets its row and is marked handled."""
         for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
@@ -10789,7 +10823,7 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
-        if self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms:
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-start history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
@@ -10906,7 +10940,7 @@ class LiveCopyCore:
                     self.intents_by_id.pop(_iid, None)
             if summary is not None:
                 summary.leader_intents_written += 1
-            is_pre_cutover = self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms
+            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
         # The audit rows are written AFTER the send lock is released (and still before any order can be sent): the
         # CSV append waits on the shared file lock, which a big audit read can hold for seconds, and held inside the
         # send lock that wait stopped every other worker from building its intent (replay throughput, run 6).
@@ -11658,6 +11692,8 @@ class LiveCopyCore:
             self.sender.cfg = self.cfg
         except Exception as exc:
             log_error("hot_config_reload", exc)
+        if getattr(self, "dedupe", None) is not None:
+            self.dedupe.note_active_wallets(self.poll_wallets(), utc_now_ms())  # first sight = enable time, survives restarts
         wallet_modes = self.cfg.wallet_mode_counts()
         master_enabled = self.cfg.master_real_orders_enabled
         summary = CycleSummary(
@@ -11870,17 +11906,7 @@ class LiveCopyCore:
                 why = closed_late.get(fill.leader_fill_id)
                 if why and fill.leader_fill_id not in self.dedupe.processed:
                     self._fill_trace("late_closed_row", fill)
-                    self.dedupe.accept_leader(fill.leader_fill_id)
-                    if self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms:
-                        self.dedupe.confirm_leader(fill.leader_fill_id)  # pre-start history: cursor only, no rows, never replayed
-                        continue
-                    self.audit.append_reconciliation(
-                        "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
-                        leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
-                        terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
-                        notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
-                    self.dedupe.confirm_leader(fill.leader_fill_id)
-                    self._rows_for_closed_late_siblings(fill, why)
+                    self._record_late_closed(fill, why)
                     continue
                 if self._already_handled(fill):  # run 3: thousands of re-read fills per cycle starved the loop
                     summary.leader_fills_deduped += 1
