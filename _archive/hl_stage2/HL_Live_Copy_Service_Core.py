@@ -879,6 +879,15 @@ def reject_category_from_text(text: str) -> str:
     return classify_reject_category(text, None)
 
 
+def send_block_needs_unclassified_terminal(send_status: str) -> bool:
+    """True when a send-allowed intent's block status has no terminal row of its own, so the catch-all must write one."""
+    own_terminal = {"ORDER_REJECTED", "ORDER_FILLED", "ORDER_RESTING", "ORDER_UNKNOWN", "EXCHANGE_ERROR",
+                    "MOCK_ORDER_SUPPRESSED", "PENDING_EXIT_GUARD_ACTIVE", "LIQ_PARITY_BLOCKED"}
+    return (send_status not in own_terminal
+            and not send_status.startswith("OWNERSHIP_GATE_")
+            and not send_status.startswith("SEND_NOT_ATTEMPTED_"))
+
+
 def classify_send_lifecycle(intent: Any) -> str:
     note = str(getattr(intent, "notes", "") or "")
     if "lifecycle=" in note:
@@ -2430,6 +2439,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
             elif _has_ownership_gate_terminal_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_OWNERSHIP_GATE"
                 reason = "ownership gate wrote terminal no-send proof before exchange call"
+            elif any(str(r.get("terminal_state") or "").strip().upper() == "LIQ_PARITY_BLOCKED" for r in row_recon):
+                classification = "VALID_BLOCKED_BY_LIQ_PARITY"
+                reason = "liquidation parity check blocked the copy; a deliberate protective block, not a fault"
             elif lifecycle in {"CLOSE", "REDUCE"} and _has_pending_exit_guard_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_DUPLICATE_OR_REPLAY"
                 reason = "pending-exit guard blocked duplicate close while prior reduce-only close was in flight"
@@ -2597,6 +2609,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         else:
             if is_current_core_row(r):
                 service_created_unledgered.append(r)
+    xyz_exchange = None  # no exchange snapshot means the XYZ read is unverified (amber), not an unbound name
     exchange_positions = exchange_snapshot.get("positions_by_coin") if isinstance(exchange_snapshot, dict) else {}
     if isinstance(exchange_positions, dict):
         exchange_positions = dict(exchange_positions)
@@ -4921,7 +4934,14 @@ class SenderGateway:
         if raw is None:
             return None, "no follower account state to project from"
         summary = raw.get("crossMarginSummary") or raw.get("marginSummary") or {}
-        account_value = fnum(summary.get("accountValue"), 0.0)
+        # unified account: collateral sits in spot USDC and the perp accountValue is 0; take the larger of the two
+        # reads. Zero or unreadable equity is never projected from: the parity check then fails closed.
+        if snap.get("spot_usdc_read_ok") is not True and fnum(summary.get("accountValue"), 0.0) <= 0:
+            return None, "follower equity unreadable: spot USDC read failed and perp value is zero (projection unverified)"
+        spot_total = fnum(snap.get("spot_usdc_total"), 0.0) if snap.get("spot_usdc_read_ok") is True else 0.0
+        account_value = max(fnum(summary.get("accountValue"), 0.0), spot_total)
+        if account_value <= 0:
+            return None, "follower equity is zero (projection unverified)"
         maint = fnum(raw.get("crossMaintenanceMarginUsed"), 0.0)
         now_signed = 0.0
         for ap in raw.get("assetPositions") or []:
@@ -9673,7 +9693,21 @@ class ExchangeReconciler:
                 if xyz_exchange is not None:
                     xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
-                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None}
+                # unified account collateral is spot USDC; a failed spot read is recorded as unreadable, never as zero
+                spot_total, spot_ok = None, False
+                try:
+                    sr = requests.post(HL_INFO_URL, json={"type": "spotClearinghouseState", "user": USER_WALLET}, timeout=HTTP_TIMEOUT_SEC)
+                    sdata = sr.json()
+                    if isinstance(sdata, dict) and isinstance(sdata.get("balances"), list):
+                        usdc = [b for b in sdata["balances"] if isinstance(b, dict) and str(b.get("coin") or "").upper() == "USDC"]
+                        if usdc:
+                            spot_total, spot_ok = fnum(usdc[0].get("total"), 0.0), True
+                        else:
+                            spot_total, spot_ok = 0.0, True  # read succeeded and holds no USDC
+                except Exception as sexc:
+                    log_error("fetch_exchange_spot_state", sexc)
+                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None,
+                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
                 return snapshot, "SNAPSHOT_OK"
         except Exception as exc:
@@ -10716,12 +10750,7 @@ class LiveCopyCore:
                     f"coin={fill.coin}; side={fill.side}; copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
-        elif (intent.send_allowed
-              and not send_status.startswith("OWNERSHIP_GATE_")
-              and send_status != "MOCK_ORDER_SUPPRESSED"
-              and send_status != "PENDING_EXIT_GUARD_ACTIVE"  # recorded where it is decided: the sleeve's close is in flight
-              and send_status not in {"ORDER_REJECTED", "ORDER_FILLED", "ORDER_RESTING", "ORDER_UNKNOWN", "EXCHANGE_ERROR"}
-              and not send_status.startswith("SEND_NOT_ATTEMPTED_")):
+        elif intent.send_allowed and send_block_needs_unclassified_terminal(send_status):  # PENDING_EXIT_GUARD_ACTIVE is recorded where decided
             # Catch-all: send_allowed intent with unhandled block status — write explicit terminal
             # to prevent silent copy-required intents with no terminal proof.
             lifecycle = classify_send_lifecycle(intent)
