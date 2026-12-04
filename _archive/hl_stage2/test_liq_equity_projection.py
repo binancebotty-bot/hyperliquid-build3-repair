@@ -39,6 +39,7 @@ def raw_unified(account_value):
 
 class FollowerEquityProjectionTest(unittest.TestCase):
     def projection(self, snap, intent=None):
+        snap.setdefault("account_mode", "unified")  # these cases are the unified account; mode is covered in test_liq_account_mode.py
         snap_file = Path(TMP) / f"snap_{c.utc_now_ms()}.json"
         snap_file.write_text(json.dumps(snap), encoding="utf-8")
         c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE = snap_file

@@ -4624,6 +4624,17 @@ class IntentBuilder:
 
 
 
+def classify_account_abstraction(value: Any) -> str:
+    """Map the exchange's userAbstraction answer to 'unified', 'standard' or 'unknown'. Only the two documented answers
+    are trusted; anything else (including a failed read) is 'unknown', and the projection then fails closed."""
+    v = str(value or "").strip().lower() if isinstance(value, str) else ""
+    if v in {"unifiedaccount", "portfoliomargin"}:
+        return "unified"
+    if v == "disabled":
+        return "standard"
+    return "unknown"
+
+
 def project_liquidation_px(account_value: float, maintenance_used: float, coin_signed_now: float, coin_signed_after: float,
                            mark: float, max_leverage: float) -> Optional[float]:
     """Cross-margin liquidation price of one coin AFTER a trade (Hyperliquid's documented formula):
@@ -4934,14 +4945,24 @@ class SenderGateway:
         if raw is None:
             return None, "no follower account state to project from"
         summary = raw.get("crossMarginSummary") or raw.get("marginSummary") or {}
-        # unified account: collateral sits in spot USDC and the perp accountValue is 0; take the larger of the two
-        # reads. Zero or unreadable equity is never projected from: the parity check then fails closed.
-        if snap.get("spot_usdc_read_ok") is not True and fnum(summary.get("accountValue"), 0.0) <= 0:
-            return None, "follower equity unreadable: spot USDC read failed and perp value is zero (projection unverified)"
-        spot_total = fnum(snap.get("spot_usdc_total"), 0.0) if snap.get("spot_usdc_read_ok") is True else 0.0
-        account_value = max(fnum(summary.get("accountValue"), 0.0), spot_total)
-        if account_value <= 0:
-            return None, "follower equity is zero (projection unverified)"
+        # Equity depends on the account mode read from the exchange (userAbstraction). An unknown mode fails closed.
+        # A standard account's collateral is its perp accountValue only: idle spot USDC is not margin and is ignored.
+        # A unified account's collateral is spot USDC, so spot counts there, and only when its read succeeded.
+        mode = str(snap.get("account_mode") or "").strip().lower()  # already classified by the snapshot writer
+        if mode not in {"unified", "standard"}:
+            return None, "follower account mode unknown: projection unverified (fail closed)"
+        perp_value = fnum(summary.get("accountValue"), 0.0)
+        if mode == "standard":
+            if perp_value <= 0:
+                return None, "follower equity is zero on a standard account (projection unverified)"
+            account_value = perp_value
+        else:
+            if snap.get("spot_usdc_read_ok") is not True and perp_value <= 0:
+                return None, "follower equity unreadable: spot USDC read failed and perp value is zero (projection unverified)"
+            spot_total = fnum(snap.get("spot_usdc_total"), 0.0) if snap.get("spot_usdc_read_ok") is True else 0.0
+            account_value = max(perp_value, spot_total)
+            if account_value <= 0:
+                return None, "follower equity is zero (projection unverified)"
         maint = fnum(raw.get("crossMaintenanceMarginUsed"), 0.0)
         now_signed = 0.0
         for ap in raw.get("assetPositions") or []:
@@ -9693,6 +9714,13 @@ class ExchangeReconciler:
                 if xyz_exchange is not None:
                     xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
+                # the account mode decides whether spot USDC is margin at all; an unanswered read is 'unknown' (fails closed)
+                account_mode = "unknown"
+                try:
+                    ar = requests.post(HL_INFO_URL, json={"type": "userAbstraction", "user": USER_WALLET}, timeout=HTTP_TIMEOUT_SEC)
+                    account_mode = classify_account_abstraction(ar.json())
+                except Exception as aexc:
+                    log_error("fetch_exchange_account_mode", aexc)
                 # unified account collateral is spot USDC; a failed spot read is recorded as unreadable, never as zero
                 spot_total, spot_ok = None, False
                 try:
@@ -9707,7 +9735,7 @@ class ExchangeReconciler:
                 except Exception as sexc:
                     log_error("fetch_exchange_spot_state", sexc)
                 snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None,
-                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok}
+                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok, "account_mode": account_mode}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
                 return snapshot, "SNAPSHOT_OK"
         except Exception as exc:
