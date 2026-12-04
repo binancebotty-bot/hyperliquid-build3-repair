@@ -40,7 +40,15 @@ def _run() -> int:
     checks.append(("a changed row count brings the amber back", c["level"] == "amber", c["text"]))
 
     r = health({"UNCLASSIFIED": 4, "ACTIVE_RED": 1})
-    checks.append(("a new red row is not covered by the old acknowledgement", r["level"] == "amber" and "active red" in r["text"], r["text"]))
+    checks.append(("a new red row is red, not covered by the old acknowledgement", r["level"] == "red" and "active red" in r["text"], r["text"]))
+
+    ar = health({"UNCLASSIFIED": 0, "ACTIVE_RED": 1})
+    checks.append(("an active red row turns the banner red", ar["level"] == "red" and "active red" in ar["text"], ar["text"]))
+    checks.append(("an active red row offers no acknowledgement", not ar.get("ack_fingerprint"), ar.get("ack_fingerprint")))
+    m.HEALTH_ACK_LOG_FILE.write_text(json.dumps({"fingerprint": m._amber_fingerprint({"ACTIVE_RED": 1}), "at": "t"}) + "\n", encoding="utf-8")
+    ar2 = health({"UNCLASSIFIED": 0, "ACTIVE_RED": 1})
+    checks.append(("even a matching acknowledgement cannot hide an active red row", ar2["level"] == "red", ar2["text"]))
+    m.HEALTH_ACK_LOG_FILE.write_text(json.dumps({"fingerprint": fp, "at": "t", "note": ""}) + "\n", encoding="utf-8")
 
     st_red = dict(st, sender_key_invalid=True)
     red = m._build_health_summary(st_red, integ({"UNCLASSIFIED": 4}), now_ms=now)
