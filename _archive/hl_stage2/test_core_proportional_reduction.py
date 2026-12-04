@@ -184,6 +184,7 @@ class ProportionalReductionRegression(unittest.TestCase):
             processed = set()
             def accept_leader(self, _fid): return True
             def confirm_leader(self, _fid): pass
+            def pre_enable(self, _w, _ts): return False
         class Sender:
             def resting_entries_against(self, _fill): return []
             def cancel_resting_entries_against(self, _fill): return []

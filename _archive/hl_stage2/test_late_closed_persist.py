@@ -64,7 +64,7 @@ def _run() -> int:
 
     # 2. inline catch-up path: a late entry for a wallet enabled before the engine start -> one row, id durable
     tmp2 = Path(tempfile.mkdtemp(prefix="late_closed_inline_"))
-    store2 = core.DedupeStore({"live_start_ms": 1, "wallet_enabled_ms": {W_OLD: 1}}, state_dir=tmp2)
+    store2 = core.DedupeStore({"live_start_ms": 1}, state_dir=tmp2)
     fake2 = _fake_core(store2)
     f2 = _fill("0xINLINE", W_OLD, now)
     core.LiveCopyCore._record_late_closed(fake2, f2, "flat later")
@@ -74,24 +74,34 @@ def _run() -> int:
 
     # 3. the same inline fill is older than the wallet's enable time -> silent, id still durable (never replayed)
     tmp3 = Path(tempfile.mkdtemp(prefix="late_closed_pre_"))
-    store3 = core.DedupeStore({"live_start_ms": 1, "wallet_enabled_ms": {W_NEW: now + 60_000}}, state_dir=tmp3)
+    store3 = core.DedupeStore({"live_start_ms": 1}, state_dir=tmp3)
+    store3.set_enable_times({W_NEW: now + 60_000})  # the operator enabled this wallet after this fill
     fake3 = _fake_core(store3)
     core.LiveCopyCore._record_late_closed(fake3, _fill("0xOLD", W_NEW, now), "flat later")
     store3.flush_jsonl()
     _check(res, "pre-enable late fill writes no row", len(fake3.audit.rows) == 0, len(fake3.audit.rows))
     _check(res, "pre-enable late fill id still durable", "0xOLD" in _reload_ids(tmp3))
 
-    # 4. per-wallet enable time: first sight after the engine start is the enable time; it survives restart
-    tmp4 = Path(tempfile.mkdtemp(prefix="late_closed_enable_"))
-    s4 = core.DedupeStore({"live_start_ms": now - 3_600_000, "wallet_enabled_ms": {W_OLD: 1}}, state_dir=tmp4)
-    s4.note_active_wallets([W_NEW], now)
-    _check(res, "new wallet is silent for fills older than its first sight",
-           s4.pre_enable(W_NEW, now - 1000) and not s4.pre_enable(W_NEW, now + 1000))
-    exported = s4.export()
-    s5 = core.DedupeStore(exported, state_dir=tmp4)
-    _check(res, "wallet enable time survives a restart",
-           s5.pre_enable(W_NEW, now - 1000) and not s5.pre_enable(W_NEW, now + 1000))
-    _check(res, "existing wallet keeps the engine start as its enable time", not s5.pre_enable(W_OLD, now - 2_000_000))
+    # 4. explicit operator enable time (wallet config enabled_at_ms): history before it is silent, after it replays
+    now_min = now - 600_000  # wallet enabled 10 min ago, engine restarted now (wallet added while the engine was down)
+    s4 = core.DedupeStore({"live_start_ms": now - 3_600_000}, state_dir=Path(tempfile.mkdtemp(prefix="late_closed_enable_")))
+    s4.set_enable_times({W_NEW: now_min})
+    _check(res, "fill older than the explicit enable time is history",
+           s4.pre_enable(W_NEW, now_min - 300_000))
+    _check(res, "fill after the enable time replays (outage fills are not silenced)",
+           not s4.pre_enable(W_NEW, now_min + 60_000))
+    # 5. crash before any flush: the enable time lives in config, so a fresh process gets the same answer
+    s5 = core.DedupeStore({"live_start_ms": now - 3_600_000}, state_dir=Path(tempfile.mkdtemp(prefix="late_closed_crash_")))
+    s5.set_enable_times({W_NEW: now_min})
+    _check(res, "after a crash with no flush the enable time still applies",
+           s5.pre_enable(W_NEW, now_min - 300_000) and not s5.pre_enable(W_NEW, now_min + 60_000))
+    # 6. no explicit timestamp: no silence beyond the engine start (today's behaviour)
+    s6 = core.DedupeStore({"live_start_ms": now - 3_600_000}, state_dir=Path(tempfile.mkdtemp(prefix="late_closed_none_")))
+    s6.set_enable_times({W_NEW: 0})
+    _check(res, "no enable timestamp: a fill after the engine start is not silenced",
+           not s6.pre_enable(W_NEW, now - 1_800_000))
+    _check(res, "no enable timestamp: a fill before the engine start is still history",
+           s6.pre_enable(W_NEW, now - 7_200_000))
 
     ok = all(res)
     print(f"TOTAL={len(res)} FAILED={len(res) - sum(res)}")
