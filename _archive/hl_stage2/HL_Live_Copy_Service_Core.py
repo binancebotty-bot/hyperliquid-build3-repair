@@ -10715,13 +10715,14 @@ class LiveCopyCore:
         """A stale net fill skipped because the leader went flat later carries the ids it replaced: each gets its row and is marked handled."""
         for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
             try:
-                self.dedupe.processed.add(sid)
+                self.dedupe.accept_leader(sid)
                 with self._idem_lock:
                     self._idem_accepted.add(sid)
                 self.audit.append_reconciliation(
                     "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet, leader_fill_id=sid,
                     coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT", terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED",
                     engine_can_send="False", notes=f"stale fills netted into {fill.leader_fill_id} (net {fill.side} {fill.size}) not copied: {why}")
+                self.dedupe.confirm_leader(sid)  # persisted only once its row is on record, so a restart does not re-log it
             except Exception as exc:
                 log_error("closed_late_sibling_row", exc)
 
@@ -11869,14 +11870,16 @@ class LiveCopyCore:
                 why = closed_late.get(fill.leader_fill_id)
                 if why and fill.leader_fill_id not in self.dedupe.processed:
                     self._fill_trace("late_closed_row", fill)
-                    self.dedupe.processed.add(fill.leader_fill_id)
+                    self.dedupe.accept_leader(fill.leader_fill_id)
                     if self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms:
-                        continue  # pre-start history: cursor only, no rows
+                        self.dedupe.confirm_leader(fill.leader_fill_id)  # pre-start history: cursor only, no rows, never replayed
+                        continue
                     self.audit.append_reconciliation(
                         "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
                         leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
                         terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
                         notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
+                    self.dedupe.confirm_leader(fill.leader_fill_id)
                     self._rows_for_closed_late_siblings(fill, why)
                     continue
                 if self._already_handled(fill):  # run 3: thousands of re-read fills per cycle starved the loop
