@@ -3242,6 +3242,10 @@ class ConfigManager:
             mode = "ON"
         return mode if mode in {"ON", "CLO", "OFF"} else "OFF"
 
+    def enabled_at_ms(self, wallet: str) -> int:
+        """Operator's enable timestamp for this wallet (written when it is enabled); 0 = none recorded."""
+        return int(fnum(self.wallet_cfg(wallet).get("enabled_at_ms"), 0))
+
     def wallet_enabled(self, wallet: str) -> bool:
         return bval(self.wallet_cfg(wallet).get("enabled"), True)
 
@@ -3484,10 +3488,7 @@ class DedupeStore:
         self.copy_account_baseline_fill_count: int = int(fnum(state.get("copy_account_baseline_fill_count"), 0))
         self.copy_account_baseline_max_ts_ms: int = int(fnum(state.get("copy_account_baseline_max_ts_ms"), 0))
         self.live_start_ms: int = int(fnum(state.get("live_start_ms"), 0))
-        # per-wallet enable time (first sight of the wallet as active); a wallet absent from a state written before this
-        # field existed takes the engine start instead, so current wallets keep today's behaviour
-        self.wallet_enabled_ms: Dict[str, int] = {normalise_wallet(k): int(fnum(v, 0)) for k, v in (state.get("wallet_enabled_ms") or {}).items()}
-        self._wallet_map_unseeded: bool = "wallet_enabled_ms" not in state
+        self.wallet_enabled_ms: Dict[str, int] = {}  # explicit operator enable times from config (set_enable_times), not persisted here
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
         self._state_dir = Path(state_dir) if state_dir else None
         self._jsonl_new_leader: List[str] = []
@@ -3515,13 +3516,11 @@ class DedupeStore:
             ms = max(self.live_start_ms, self.wallet_enabled_ms.get(normalise_wallet(wallet), 0))
         return ms > 0 and int(fnum(ts_ms, 0)) < ms
 
-    def note_active_wallets(self, wallets: List[str], now_ms: int) -> None:
+    def set_enable_times(self, times: Dict[str, int]) -> None:
+        """Explicit per-wallet enable times from the wallet config (enabled_at_ms). The config is the durable record, so
+        nothing is kept here. No timestamp = no silence beyond the engine start."""
         with self._lock:
-            for w in wallets:
-                k = normalise_wallet(w)
-                if k and k not in self.wallet_enabled_ms:
-                    self.wallet_enabled_ms[k] = self.live_start_ms if self._wallet_map_unseeded else now_ms
-            self._wallet_map_unseeded = False
+            self.wallet_enabled_ms = {normalise_wallet(w): int(v) for w, v in times.items() if int(fnum(v, 0)) > 0}
 
     def accept_leader(self, fill_id: str) -> bool:
         with self._lock:
@@ -3619,7 +3618,7 @@ class DedupeStore:
             "copy_account_baseline_fill_count": self.copy_account_baseline_fill_count,
             "copy_account_baseline_max_ts_ms": self.copy_account_baseline_max_ts_ms,
             "live_start_ms": self.live_start_ms,
-            "wallet_enabled_ms": dict(self.wallet_enabled_ms),
+
         }
 
     def flush_jsonl(self) -> None:
@@ -11748,7 +11747,7 @@ class LiveCopyCore:
         except Exception as exc:
             log_error("hot_config_reload", exc)
         if getattr(self, "dedupe", None) is not None:
-            self.dedupe.note_active_wallets(self.poll_wallets(), utc_now_ms())  # first sight = enable time, survives restarts
+            self.dedupe.set_enable_times({w: self.cfg.enabled_at_ms(w) for w in set(self.poll_wallets()) | set(self.wallets)})
         wallet_modes = self.cfg.wallet_mode_counts()
         master_enabled = self.cfg.master_real_orders_enabled
         summary = CycleSummary(

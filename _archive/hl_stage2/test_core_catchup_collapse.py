@@ -111,7 +111,7 @@ from types import SimpleNamespace
 rows = []
 class Audit:
     def append_reconciliation(self, *a, **k): rows.append((a, k))
-me = SimpleNamespace(audit=Audit(), _idem_lock=threading.Lock(), _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()))
+me = SimpleNamespace(audit=Audit(), _idem_lock=threading.Lock(), _idem_accepted=set(), dedupe=c.DedupeStore({"live_start_ms": 1}))
 c.LiveCopyCore._rows_for_closed_late_siblings(me, net, "flat later")
 check("CLOSED_LATE_NET_HEAD_ROWS_FOR_SIBLINGS", [k["leader_fill_id"] for _a, k in rows] == [b.leader_fill_id] and b.leader_fill_id in me._idem_accepted and b.leader_fill_id in me.dedupe.processed)
 fails = [n for n, ok in R if not ok]
