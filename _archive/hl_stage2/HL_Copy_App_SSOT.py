@@ -1177,6 +1177,30 @@ def _load_resting_withdraw_pending() -> List[Dict[str, Any]]:
     return [dict(r) for r in rows if isinstance(r, dict) and r.get("withdraw_pending")]
 
 
+HEALTH_ACK_LOG_FILE = LIVE_COPY_AUDIT_DIR / "health_acknowledgements.jsonl"
+
+
+def _amber_fingerprint(hard_counts: Dict[str, Any]) -> str:
+    """The rows an operator may acknowledge. A new unclassified or red row changes it, so the banner asks again."""
+    return json.dumps({k: inum(hard_counts.get(k)) for k in ("UNCLASSIFIED", "ACTIVE_RED")}, sort_keys=True)
+
+
+def _health_ack_active(fingerprint: str) -> bool:
+    """True only if the operator's last acknowledgement in the log covers exactly these rows."""
+    try:
+        lines = HEALTH_ACK_LOG_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("fingerprint"):
+            return row.get("fingerprint") == fingerprint
+    return False
+
+
 def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[str, Any], now_ms: Optional[int] = None,
                           resting_pending: Optional[List[Dict[str, Any]]] = None,
                           reconciliation_rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -1209,7 +1233,7 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     mm_rows = [r for r in (pa.get("exchange_manual_mismatches") or []) if isinstance(r, dict)]
     records_disagree = (any(abs(fnum(r.get("manual"))) > 1e-12 for r in mm_rows) if mm_rows
                         else inum(counts.get("exchange_manual_mismatch")) > 0)
-    level, text = "green", "Healthy"
+    level, text, ack_fp = "green", "Healthy", ""
     beat = inum(st.get("last_state_write_ms") or st.get("created_at_ms"))
     nets = st.get("networks") if isinstance(st.get("networks"), dict) else {}
     if not st:
@@ -1231,9 +1255,19 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     elif st.get("entry_sends_blocked_reason"):
         level, text = "red", "Stopped: new entries paused because " + _plain_block_reason(str(st.get("entry_sends_blocked_reason"))) + " (exits still run)"
     elif integ in {"RED", "AMBER"}:
-        level, text = "amber", "Needs a look: see the Reconciliation tab"
+        # name the rows that drive the amber (the integrity check's own counts), not a generic pointer
+        causes = [f"{inum(hard_counts.get(k))} {k.lower().replace('_', ' ')}" for k in ("UNCLASSIFIED", "ACTIVE_RED")
+                  if inum(hard_counts.get(k)) > 0]
+        where = "integrity check on the Reconciliation tab" if causes else "Reconciliation tab"
+        # only reached when no red gate above fired, so an acknowledgement can never hide a red state
+        fp = _amber_fingerprint(hard_counts) if causes else ""
+        if fp and _health_ack_active(fp):
+            level, text = "green", "Healthy (acknowledged: " + ", ".join(causes) + ")"
+        else:
+            level, text = "amber", "Needs a look: " + (", ".join(causes) if causes else "integrity check " + integ.lower()) + f" (see {where})"
+            ack_fp = fp
     return {"level": level, "text": text, "technical": technical, "integrity_status": integ,
-            "engine_heartbeat_ms": beat}
+            "engine_heartbeat_ms": beat, "ack_fingerprint": ack_fp}
 
 
 def _build_live_top_status(
@@ -7114,7 +7148,7 @@ def render_live_copy_control_panel() -> str:
   <section class="lc-banner" id="lcBanner" aria-label="Overall status">
     <div class="lc-banner-cell"><div class="label" id="lcBannerAcctLabel">Account value</div><div class="value" id="lcBannerAcct">—</div></div>
     <div class="lc-banner-cell"><div class="label">Sending</div><div class="value" id="lcBannerSending">—</div><div class="lc-send-mode-controls" aria-label="Send mode"><button type="button" id="lcSendModeOff">OFF</button><button type="button" id="lcSendModeCloseOnly">CLOSE ONLY</button><button type="button" id="lcSendModeOn">ON</button><span id="lcSendModeStatus" class="lc-status" aria-live="polite"></span></div></div>
-    <div class="lc-banner-cell lc-banner-health"><div class="label">Health</div><div class="value" id="lcBannerHealth">—</div></div>
+    <div class="lc-banner-cell lc-banner-health"><div class="label">Health</div><div class="value" id="lcBannerHealth">—</div><button type="button" id="lcAckHealth" class="lc-muted" hidden onclick="ackHealth()">Acknowledge these rows</button></div>
     <div class="lc-banner-cell"><div class="label" id="lcBannerPnlLabel">Account change since run start</div><div class="value" id="lcBannerPnl">—</div></div>
     <div class="lc-banner-cell"><div class="label">Open positions</div><div class="value" id="lcBannerOpen">—</div></div>
     <div class="lc-banner-cell" id="lcBannerRestingCell" hidden><div class="label">Resting orders</div><div class="value" id="lcBannerResting">—</div></div>
@@ -7454,12 +7488,18 @@ function renderBanner(){
   const shownMode=mode==='CLOSE'?'CLOSE ONLY':(['OFF','ON'].includes(mode)?mode:'OFF');
   set('lcBannerSending',shownMode,shownMode==='ON'?'lc-green':shownMode==='CLOSE ONLY'?'lc-amber':'lc-grey',shownMode==='ON'?'new entries and closes may be sent':shownMode==='CLOSE ONLY'?'only closes may be sent':'sending is switched off');
  set('lcBannerHealth',h(hl.text||'—'),levelCls(hl.level),'');
+ const ab=root.querySelector('#lcAckHealth');if(ab)ab.hidden=!hl.ack_fingerprint;
  const pl=root.querySelector('#lcBannerPnlLabel');if(pl)pl.textContent='Account change since '+(b.net_pnl_start_time?fmtWhen(Date.parse(b.net_pnl_start_time)):'run start');
  set('lcBannerPnl',(b.net_pnl_since_start!=null?signedMoney(b.net_pnl_since_start):dash(b.net_pnl_reason||'start value unknown'))+(b.net_pnl_partial?' <span class="lc-tag lc-amber" title="part of the exchange history could not be read">partial</span>':''),signCls(b.net_pnl_since_start),'actual change in account value; breakdown in "Does the P&L add up?"');
  set('lcBannerOpen',b.open_positions!=null?String(b.open_positions):dash('exchange not readable'),'');
  const rc=root.querySelector('#lcBannerRestingCell');if(rc){rc.hidden=(b.resting_orders==null);if(b.resting_orders!=null)set('lcBannerResting',String(b.resting_orders),'');}
  const tech=root.querySelector('#lcHealthTechBody');if(tech)tech.innerHTML=(hl.technical||[]).map(t=>`<li>${h(t)}</li>`).join('')||'<li>nothing to report</li>';
  const rn=root.querySelector('#lcRestartNote');if(rn)rn.hidden=!st.ws_restart_needed;
+}
+async function ackHealth(){
+  const r=await fetch('/api/health/acknowledge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note:'acknowledged from the banner'})});
+  const j=await r.json().catch(()=>({ok:false,error:'no reply'}));
+  if(j.ok){location.reload();}else{alert('Not acknowledged: '+(j.error||'unknown error'));}
 }
 function renderTally(){
  const t=lcAudit.pnl_tally||{}, box=root.querySelector('#lcTally'); if(!box)return;
@@ -8132,6 +8172,26 @@ def get_live_audit_summary():
         if stale is not None:
             return JSONResponse({**stale, "cache_hit": True, "stale": True, "error": str(exc)})
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/health/acknowledge")
+async def acknowledge_health(req: Request):
+    """Log the operator's acknowledgement of the amber rows (never a red one: the banner only offers it when amber).
+    Appends to health_acknowledgements.jsonl; a later change in the rows brings the amber back."""
+    try:
+        body = await req.json()
+        integ = load_json(LIVE_COPY_INTEGRITY_STATUS_FILE, {})
+        hard = integ.get("hard_copy_invariant") if isinstance(integ.get("hard_copy_invariant"), dict) else {}
+        fp = _amber_fingerprint(hard.get("counts") if isinstance(hard.get("counts"), dict) else {})
+        if fp == _amber_fingerprint({}):
+            return JSONResponse({"ok": False, "error": "nothing to acknowledge: no unclassified or red rows"}, status_code=400)
+        row = {"at": datetime.now(timezone.utc).isoformat(), "fingerprint": fp,
+               "note": str(body.get("note") or "")[:200]}
+        with open(HEALTH_ACK_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+        return JSONResponse({"ok": True, "acknowledged": row})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": type(exc).__name__}, status_code=500)
 
 
 @app.post("/api/live-config/add-wallet")
