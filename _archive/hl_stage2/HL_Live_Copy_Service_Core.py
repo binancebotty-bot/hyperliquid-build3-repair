@@ -5595,9 +5595,9 @@ class SenderGateway:
                 return parsed, ""
             return {}, "exchange raw.assetPositions unavailable"
         parsed = ExchangeReconciler._positions_from_snapshot(raw)
-        # raw clearinghouseState omits XYZ; the snapshot's positions_by_coin carries them, so overlay those
+        # raw clearinghouseState omits XYZ; overlay the XYZ values only when this snapshot's XYZ read succeeded
         pbc = snapshot.get("positions_by_coin")
-        for k, v in (pbc.items() if isinstance(pbc, dict) else []):
+        for k, v in (pbc.items() if isinstance(pbc, dict) and snapshot.get("xyz_read_ok") is True else []):
             if canonical_coin_key(k).startswith("XYZ:"):
                 parsed[canonical_coin_key(k)] = fnum(v.get("signed_size") if isinstance(v, dict) else v, 0.0)
         return parsed, ""
@@ -9669,7 +9669,7 @@ class ExchangeReconciler:
                 if xyz_exchange is not None:
                     xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
-                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin}
+                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
                 return snapshot, "SNAPSHOT_OK"
         except Exception as exc:

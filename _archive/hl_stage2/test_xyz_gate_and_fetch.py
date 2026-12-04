@@ -29,12 +29,28 @@ def test_persisted_exchange_positions_includes_xyz_from_positions_by_coin(tmp_pa
     snap = _write_snapshot(tmp_path, {
         "raw": {"assetPositions": [{"position": {"coin": "ETH", "szi": "1.0"}}]},
         "positions_by_coin": {"ETH": 1.0, "XYZ:PLTR": 2.5},
+        "xyz_read_ok": True,
     })
     monkeypatch.setattr(c, "EXCHANGE_ACCOUNT_SNAPSHOT_FILE", snap)
     positions, reason = c.SenderGateway._persisted_exchange_positions()
     assert reason == ""
     assert positions.get(c.canonical_coin_key("ETH")) == 1.0
     assert positions.get(c.canonical_coin_key("XYZ:PLTR")) == 2.5, positions
+
+
+def test_failed_xyz_read_does_not_overlay_stale_xyz_estimate(tmp_path, monkeypatch):
+    # Closes are sacred: when the XYZ read failed, a stale XYZ estimate must not reach the gate as an exchange size,
+    # or an owned reduce/exit would be refused as unexplained. Entries stay amber via the reconcile risk flag.
+    snap = _write_snapshot(tmp_path, {
+        "raw": {"assetPositions": [{"position": {"coin": "ETH", "szi": "1.0"}}]},
+        "positions_by_coin": {"ETH": 1.0, "XYZ:PLTR": 9.0},
+        "xyz_read_ok": False,
+    })
+    monkeypatch.setattr(c, "EXCHANGE_ACCOUNT_SNAPSHOT_FILE", snap)
+    positions, reason = c.SenderGateway._persisted_exchange_positions()
+    assert reason == ""
+    assert c.canonical_coin_key("XYZ:PLTR") not in positions, positions
+    assert positions.get(c.canonical_coin_key("ETH")) == 1.0
 
 
 def test_persisted_exchange_positions_xyz_close_to_flat_is_seen(tmp_path, monkeypatch):
