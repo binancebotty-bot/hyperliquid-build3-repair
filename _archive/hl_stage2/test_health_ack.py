@@ -54,6 +54,13 @@ def _run() -> int:
     red = m._build_health_summary(st_red, integ({"UNCLASSIFIED": 4}), now_ms=now)
     checks.append(("a red state is never hidden by an acknowledgement", red["level"] == "red", red["text"]))
 
+    # guard: unowned closes (no sleeve or position to close) are not operator faults, however often they are re-logged
+    unowned = [{"status": s, "terminal_state": s, "created_at_ms": now - 1000}
+               for s in ("MISSED_ENTRY_LEADER_ALREADY_CLOSED", "NO_MANUAL_POSITION_TO_CLOSE")]
+    uo = m._build_health_summary(st, integ({"UNCLASSIFIED": 0, "ACTIVE_RED": 0}, "GREEN"), now_ms=now,
+                                 reconciliation_rows=unowned * 3)
+    checks.append(("unowned closes leave the banner green", uo["level"] == "green" and uo["text"] == "Healthy", uo["text"]))
+
     ok = True
     for label, passed, detail in checks:
         print(("PASS" if passed else "FAIL") + ": " + label + " :: " + str(detail))
