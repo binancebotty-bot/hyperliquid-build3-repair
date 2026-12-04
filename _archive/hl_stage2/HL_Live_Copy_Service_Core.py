@@ -5674,6 +5674,10 @@ class SenderGateway:
         exchange, exchange_reason = self._persisted_exchange_positions()
         if exchange_reason:
             return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_EXCHANGE_PROOF", exchange_reason)
+        snap = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
+        if lifecycle in {"ENTRY", "ADD"} and coin_key.startswith("XYZ:") and not (isinstance(snap, dict) and snap.get("xyz_read_ok") is True):
+            # the XYZ read failed, so the account may hold an unseen XYZ position; closes are never blocked here
+            return False, self._ownership_gate_block(intent, "XYZ_READ_UNVERIFIED_ENTRY_BLOCKED", "XYZ positions were not read this cycle; no new entries or adds in an XYZ coin until the read succeeds")
         exchange_net = fnum(exchange.get(coin_key), 0.0)
         manual_net = self.ledger.coin_net(coin_key) if self.ledger else 0.0
         sleeves = self._manual_sleeves_for_coin(coin_key)
