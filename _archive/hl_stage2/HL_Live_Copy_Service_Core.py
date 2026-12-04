@@ -1804,6 +1804,8 @@ def _fetch_xyz_dex_positions(account: Optional[str] = None) -> Optional[Dict[str
             if not isinstance(entry, dict):
                 return None
             pos = entry.get("position") if isinstance(entry.get("position"), dict) else entry
+            if "szi" not in pos and "signed_size" not in pos:
+                return None  # no size field: unverified, not an empty read
             coin = canonical_coin_key("XYZ:" + str(pos.get("coin") or "").split(":")[-1].upper())
             if not coin.startswith("XYZ:") or coin == "XYZ:":
                 return None
@@ -5592,7 +5594,13 @@ class SenderGateway:
                         parsed[canonical_coin_key(k)] = fnum(v, 0.0)
                 return parsed, ""
             return {}, "exchange raw.assetPositions unavailable"
-        return ExchangeReconciler._positions_from_snapshot(raw), ""
+        parsed = ExchangeReconciler._positions_from_snapshot(raw)
+        # raw clearinghouseState omits XYZ; the snapshot's positions_by_coin carries them, so overlay those
+        pbc = snapshot.get("positions_by_coin")
+        for k, v in (pbc.items() if isinstance(pbc, dict) else []):
+            if canonical_coin_key(k).startswith("XYZ:"):
+                parsed[canonical_coin_key(k)] = fnum(v.get("signed_size") if isinstance(v, dict) else v, 0.0)
+        return parsed, ""
 
     def _manual_sleeves_for_coin(self, coin: str) -> List[Tuple[str, Dict[str, Any]]]:
         if not self.ledger:
