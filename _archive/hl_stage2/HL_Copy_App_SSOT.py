@@ -1255,8 +1255,14 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     elif st.get("entry_sends_blocked_reason"):
         level, text = "red", "Stopped: new entries paused because " + _plain_block_reason(str(st.get("entry_sends_blocked_reason"))) + " (exits still run)"
     elif inum(hard_counts.get("ACTIVE_RED")) > 0:
-        # an active red row is a live fault: red, and never acknowledgeable
-        level, text = "red", f"Action needed: {inum(hard_counts.get('ACTIVE_RED'))} active red (see integrity check on the Reconciliation tab)"
+        # an active red row is a live fault: red, and never acknowledgeable. The banner counts the rows the Reconciliation
+        # tab lists (the engine saves the last 25) and names the total, so it never claims rows the page does not show
+        total_red = inum(hard_counts.get("ACTIVE_RED"))
+        shown_red = len(hard.get("active_red_rows") or []) or total_red
+        if shown_red == total_red:
+            level, text = "red", f"Action needed: {total_red} active red (see integrity check on the Reconciliation tab)"
+        else:
+            level, text = "red", f"Action needed: {shown_red} active red shown on the Reconciliation tab ({total_red} in total)"
     elif integ in {"RED", "AMBER"}:
         # name the rows that drive the amber (the integrity check's own counts), not a generic pointer
         causes = [f"{inum(hard_counts.get(k))} {k.lower().replace('_', ' ')}" for k in ("UNCLASSIFIED", "ACTIVE_RED")

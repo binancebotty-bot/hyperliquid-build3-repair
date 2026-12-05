@@ -2797,6 +2797,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "live_wallet_intents_checked": sum(hard_copy_counts.values()),
             "counts": hard_copy_counts,
             "active_red_rows": hard_copy_red_rows[-25:],
+            "active_red_rows_all": hard_copy_red_rows,  # the full red list with class; the page shows the last 25
             "unclassified_rows": hard_copy_unclassified_rows[-25:],
             "missed_terminal_rows": hard_copy_missed_terminal_rows[-25:],
             "historical_unresolved_active_red_count": len(historical_unresolved_active_red),

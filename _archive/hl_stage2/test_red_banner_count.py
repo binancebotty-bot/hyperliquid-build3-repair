@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Red-row banner (5 Dec): the banner counts the active red rows that Reconciliation actually shows (the engine saves the
+last 25), and says how many exist in total. It must not claim 103 rows when the page lists 25.
+Run: HL_LIVE_ENV_FILE=/nonexistent python test_red_banner_count.py"""
+import os, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+tmp = Path(tempfile.mkdtemp(prefix="red_banner_"))
+os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexistent", "HL_LEADER_NETWORK": "mainnet",
+                   "HL_FOLLOWER_NETWORK": "testnet"})
+import HL_Copy_App_SSOT as ui
+R = []
+def check(n, ok, d=""):
+    R.append(bool(ok)); print("RESULT::%s_%s%s" % (n, "PASS" if ok else "FAIL", (" | " + str(d)) if d and not ok else ""))
+
+now = int(time.time() * 1000)
+state = {"created_at_ms": now, "last_state_write_ms": now, "networks": {"leader": "mainnet", "follower": "testnet"},
+         "master_real_orders_enabled": True, "entry_sends_blocked_reason": "", "sender_key_invalid": ""}
+rows = [{"intent_id": "i%d" % k, "coin": "BTC", "classification": "ACTIVE_RED"} for k in range(25)]
+
+def banner(total, shown_rows):
+    integ = {"status": "RED", "available": True, "reasons": ["hard_copy_invariant_red"],
+             "counts": {}, "hard_copy_invariant": {"counts": {"ACTIVE_RED": total}, "active_red_rows": shown_rows}}
+    return ui._build_health_summary(state, integ, now)
+
+# B1: 103 red rows in total, 25 shown on Reconciliation: the banner says 25 shown and names the 103 in total
+b = banner(103, rows)
+check("B1_BANNER_COUNTS_ROWS_SHOWN", b["level"] == "red" and "25 active red shown" in b["text"] and "103 in total" in b["text"], b["text"])
+
+# B2: every red row is shown: the banner keeps the plain count
+b = banner(2, rows[:2])
+check("B2_BANNER_PLAIN_COUNT_WHEN_ALL_SHOWN", b["level"] == "red" and b["text"].startswith("Action needed: 2 active red"), b["text"])
+
+print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)
