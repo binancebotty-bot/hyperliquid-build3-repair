@@ -5492,6 +5492,16 @@ class SenderGateway:
         row = self.resting_entry_for(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side)
         if row is None:
             return None
+        try:  # the gap is a proof row, so it is counted and visible, not only a diff note
+            self.audit.append_reconciliation("RESTING_ENTRY_GAP", "OPEN_UNTIL_RESTING_FILLS",
+                                            leader_wallet=normalise_wallet(intent.fill.leader_wallet),
+                                            coin=canonical_coin_key(intent.fill.coin), action="HOLD_GAP",
+                                            terminal_state="MISSED_ENTRY_ALREADY_RESTING",
+                                            notes=(f"gap {intent.copy_size} {intent.copy_side} not sent: resting order "
+                                                   f"{row.get('oid')} ({row.get('size')} @ {row.get('limit_px')}); "
+                                                   f"intent_id={intent.intent_id}"))
+        except Exception as exc:
+            log_error("resting_gap_audit", exc)
         detail = (f"a {row.get('side')} entry limit for this leader and coin is already resting (order {row.get('oid')}, "
                   f"{row.get('size')} @ {row.get('limit_px')}); this further entry ({intent.copy_side} {intent.copy_size} after "
                   f"the leader's fill at {intent.fill.price}) is not sent; intent_id={intent.intent_id}")

@@ -130,4 +130,16 @@ g._pending_close_settle_sent(intent("BTC", "EXIT", "BUY", s), {"pending_close_me
 check("T7_PARTIAL_FILL_SETTLES_ONLY_WHAT_FILLED", abs(g.pending_close.balance(A, "BTC") - 2 * s) < 1e-12,
       g.pending_close.balance(A, "BTC"))
 
+# T8: an entry beyond a resting limit is not sent, and its gap is written as a proof row (RESTING_ENTRY_GAP), not only a diff
+g = setup("BTC", 0.0)
+g._resting_entries["1"] = {"oid": "1", "leader_wallet": A, "coin": "BTC", "side": "BUY", "size": 0.5, "limit_px": 100.0,
+                           "placed_ms": c.utc_now_ms()}
+rec_before = c.RECONCILIATION_CSV.read_text(encoding="utf-8") if c.RECONCILIATION_CSV.exists() else ""
+blocked = g._already_resting_block(intent("BTC", "ADD", "BUY", 0.3), {})
+rec_after = c.RECONCILIATION_CSV.read_text(encoding="utf-8") if c.RECONCILIATION_CSV.exists() else ""
+gap_rows = [ln for ln in rec_after[len(rec_before):].splitlines() if "RESTING_ENTRY_GAP" in ln]
+check("T8_RESTING_BLOCK_STILL_HOLDS", blocked is not None, blocked)
+check("T8_GAP_WRITTEN_AS_PROOF_ROW", len(gap_rows) == 1 and "0.3" in gap_rows[0], gap_rows)
+g._resting_entries.clear()
+
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)
