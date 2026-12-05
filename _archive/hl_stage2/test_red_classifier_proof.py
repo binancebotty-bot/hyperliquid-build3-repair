@@ -36,10 +36,10 @@ def send(iid, status, oid="", coin="BTC"):
                            "intent_id": iid, "leader_fill_id": iid + "_fill", "leader_wallet": A, "coin": coin, "side": "BUY",
                            "copy_size": 0.5, "status": status, "exchange_order_id": oid})
 
-def live_fill(iid, oid, coin="BTC"):
+def live_fill(iid, oid, coin="BTC", size=0.5):
     W.append_live_fill({"created_at": c.utc_now_iso(), "created_at_ms": c.utc_now_ms(), "copy_fill_id": iid + "_cf",
                         "intent_id": iid, "leader_fill_id": iid + "_fill", "leader_wallet": A, "coin": coin, "side": "BUY",
-                        "fill_price": PX, "fill_size": 0.5, "exchange_order_id": oid, "source": "T"})
+                        "fill_price": PX, "fill_size": size, "exchange_order_id": oid, "source": "T"})
 
 # scenarios: each row is its own intent, so the classifier reads them independently
 W.append_order_intent(intent("s1", "BTC", "ENTRY")); recon("s1", "SEND_TERMINAL", "DUST_BELOW_MIN_NOTIONAL", "DUST_BELOW_MIN_NOTIONAL")
@@ -58,6 +58,14 @@ send("s9", "ORDER_FILLED", oid="9003"); live_fill("s9", "9003")                 
 W.append_order_intent(intent("s11", "BTC", "ENTRY")); recon("s11", "FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", notes="merged")
 send("s11", "ORDER_FILLED", oid="9004")                                              # filled, but no live fill: stays red
 
+# (2b) a resting order is proof only when its fills sum to its size: 10 resting, 3 filled stays red; 6+4 is proof
+W.append_order_intent(intent("s12", "BTC", "ADD")); recon("s12", "SEND_TERMINAL", "MISSED_ENTRY_ALREADY_RESTING",
+                      "MISSED_ENTRY_ALREADY_RESTING", notes="a buy entry limit is already resting (order 9005, 10 @ 100)")
+live_fill("s12", "9005", size=3.0)
+W.append_order_intent(intent("s13", "BTC", "ADD")); recon("s13", "SEND_TERMINAL", "MISSED_ENTRY_ALREADY_RESTING",
+                      "MISSED_ENTRY_ALREADY_RESTING", notes="a buy entry limit is already resting (order 9006, 10 @ 100)")
+live_fill("s13a", "9006", size=6.0); live_fill("s13b", "9006", size=4.0)
+
 st = c.build_live_integrity_status()
 RED = {r.get("intent_id"): r.get("classification") for r in st["hard_copy_invariant"].get("active_red_rows_all", [])}
 def got(i): return RED.get(i, "NOT_RED")
@@ -72,6 +80,8 @@ check("R7_MERGED_NO_SEND_STAYS_RED", got("s8") == "ACTIVE_RED", got("s8"))
 check("R8_MERGED_FILLED_AND_MATCHED_IS_PROOF", "s9" not in RED, got("s9"))
 check("R9_MERGED_FILL_WITHOUT_LIVE_FILL_STAYS_RED", got("s11") == "ACTIVE_RED", got("s11"))
 check("R10_CLOSE_DUST_NEVER_CLEARED", got("s7") == "ACTIVE_RED", got("s7"))
+check("R11_PARTIAL_RESTING_FILL_STAYS_RED", got("s12") == "ACTIVE_RED", got("s12"))
+check("R12_RESTING_FILLS_SUM_TO_SIZE_IS_PROOF", "s13" not in RED, got("s13"))
 
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
 if __name__ == "__main__":

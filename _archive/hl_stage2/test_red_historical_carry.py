@@ -49,7 +49,7 @@ integ = {"status": "GREEN", "available": True, "reasons": [], "counts": {},
          "hard_copy_invariant": {"counts": {"ACTIVE_RED": 0}, "active_red_rows": [],
                                  "historical_unresolved_active_red_count": 1}}
 b = ui._build_health_summary(state, integ, now)
-check("R14_BANNER_NOT_GREEN_WITH_HISTORICAL_RED", b["level"] != "green" and "historical" in b["text"].lower(), b)
+check("R14_BANNER_RED_WITH_HISTORICAL_RED", b["level"] == "red" and "historical" in b["text"].lower(), b)
 
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
 if __name__ == "__main__":

@@ -2319,11 +2319,15 @@ def build_live_integrity_status() -> Dict[str, Any]:
         return False
 
     def _resting_join_filled(rows: List[Dict[str, str]]) -> bool:
-        # shortcut: the resting oid is parsed from the gap row's notes, upgrade to a stored intent-to-oid key when one exists
+        # shortcut: the resting oid and size are parsed from the gap row's notes; upgrade to a stored intent-to-oid key when one exists
         for p in rows:
             if str(p.get("terminal_state") or "").strip().upper() == "MISSED_ENTRY_ALREADY_RESTING":
-                m = re.search(r"(?:resting order|\(order) (\d+)", str(p.get("notes") or ""))
-                if m and m.group(1) in live_oids:
+                m = re.search(r"(?:resting order|\(order) (\d+)[ ,(]+([\d.]+) @", str(p.get("notes") or ""))
+                if not m:
+                    continue
+                size = fnum(m.group(2), 0.0)
+                filled = sum(fnum(f.get("fill_size"), 0.0) for f in fills if str(f.get("exchange_order_id") or "").strip() == m.group(1))
+                if size > 0 and filled >= size * (1 - 1e-6):
                     return True
         return False
 
