@@ -1263,6 +1263,9 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
             level, text = "red", f"Action needed: {total_red} active red (see integrity check on the Reconciliation tab)"
         else:
             level, text = "red", f"Action needed: {shown_red} active red shown on the Reconciliation tab ({total_red} in total)"
+    elif inum(hard.get("historical_unresolved_active_red_count")) > 0:
+        # a red from before the last restart stays visible until it is resolved, so a restart cannot make it vanish
+        level, text = "amber", f"Needs a look: {inum(hard.get('historical_unresolved_active_red_count'))} historical red from before the restart still unresolved (see Reconciliation tab)"
     elif integ in {"RED", "AMBER"}:
         # name the rows that drive the amber (the integrity check's own counts), not a generic pointer
         causes = [f"{inum(hard_counts.get(k))} {k.lower().replace('_', ' ')}" for k in ("UNCLASSIFIED", "ACTIVE_RED")

@@ -2318,9 +2318,19 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 return True
         return False
 
+    def _resting_join_filled(rows: List[Dict[str, str]]) -> bool:
+        # shortcut: the resting oid is parsed from the gap row's notes, upgrade to a stored intent-to-oid key when one exists
+        for p in rows:
+            if str(p.get("terminal_state") or "").strip().upper() == "MISSED_ENTRY_ALREADY_RESTING":
+                m = re.search(r"(?:resting order|\(order) (\d+)", str(p.get("notes") or ""))
+                if m and m.group(1) in live_oids:
+                    return True
+        return False
+
+    # pre-restart rows are classified too: a red one is carried forward as historical red, never dropped by the restart cutoff
+    historical_unresolved_active_red: List[Dict[str, str]] = []
     for row in intents:
-        if restart_ms and row_ms(row) < restart_ms:
-            continue
+        pre_restart = bool(restart_ms and row_ms(row) < restart_ms)
         wallet = _intent_wallet(row)
         if wallet not in live_wallets:
             continue
@@ -2443,6 +2453,12 @@ def build_live_integrity_status() -> Dict[str, Any]:
             elif any(str(r.get("terminal_state") or "").strip().upper() == "LIQ_PARITY_BLOCKED" for r in row_recon):
                 classification = "VALID_BLOCKED_BY_LIQ_PARITY"
                 reason = "liquidation parity check blocked the copy; a deliberate protective block, not a fault"
+            elif lifecycle in {"ENTRY", "ADD"} and _local_terminal_classification(row_recon)[0]:
+                # sub-minimum, invalid-size or risk-blocked entry/add: the terminal row is the proof (closes stay strict)
+                classification, reason = _local_terminal_classification(row_recon)
+            elif lifecycle in {"ENTRY", "ADD"} and _resting_join_filled(row_recon):
+                classification = "VALID_BLOCKED_ALREADY_RESTING_FILLED"
+                reason = "entry blocked: the resting order it cites filled and matched a live fill"
             elif lifecycle in {"CLOSE", "REDUCE"} and _has_pending_exit_guard_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_DUPLICATE_OR_REPLAY"
                 reason = "pending-exit guard blocked duplicate close while prior reduce-only close was in flight"
@@ -2466,6 +2482,14 @@ def build_live_integrity_status() -> Dict[str, Any]:
         else:
             classification = "UNCLASSIFIED"
             reason = "no hard-copy invariant outcome applies"
+        if pre_restart:
+            if classification == "ACTIVE_RED":
+                historical_unresolved_active_red.append({
+                    "created_at": str(row.get("created_at") or ""), "intent_id": intent_id, "leader_wallet": wallet,
+                    "coin": coin, "decision": decision, "leader_lifecycle": lifecycle,
+                    "classification": "HISTORICAL_UNRESOLVED_ACTIVE_RED", "reason": reason,
+                })
+            continue
         hard_copy_counts[classification] = hard_copy_counts.get(classification, 0) + 1
         if classification in {"ACTIVE_RED", "UNCLASSIFIED"}:
             out = {
@@ -2493,36 +2517,6 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 "classification": classification,
                 "reason": reason,
             })
-    # Historical ACTIVE_RED carry-forward: pre-restart ORDER_FILLED sends with no live_fills
-    # match are not silently dropped — they remain visible as historical_unresolved_active_red.
-    # Reporting only; does not block sends.
-    historical_unresolved_active_red: List[Dict[str, str]] = []
-    if restart_ms:
-        for row in intents:
-            if row_ms(row) >= restart_ms:
-                continue
-            wallet = _intent_wallet(row)
-            if wallet not in live_wallets:
-                continue
-            intent_id_h = str(row.get("intent_id") or "").strip()
-            decision_h = str(row.get("decision") or "").strip()
-            if decision_h not in copy_required_decisions:
-                continue
-            send_h = send_by_intent.get(intent_id_h)
-            if not send_h:
-                continue
-            oid_h = str(send_h.get("exchange_order_id") or "").strip()
-            if str(send_h.get("status") or "") == "ORDER_FILLED" and not (oid_h and oid_h in live_oids and recon_by_intent.get(intent_id_h)):
-                historical_unresolved_active_red.append({
-                    "created_at": str(row.get("created_at") or ""),
-                    "intent_id": intent_id_h,
-                    "leader_wallet": wallet,
-                    "coin": str(row.get("coin") or ""),
-                    "decision": decision_h,
-                    "leader_lifecycle": _leader_lifecycle(row),
-                    "classification": "HISTORICAL_UNRESOLVED_ACTIVE_RED",
-                    "reason": "pre-restart ORDER_FILLED send has no live_fills reconciliation",
-                })
 
     pending_filled: List[Dict[str, str]] = []
     stale_filled: List[Dict[str, str]] = []
