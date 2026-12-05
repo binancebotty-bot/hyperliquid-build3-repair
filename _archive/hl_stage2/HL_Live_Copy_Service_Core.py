@@ -132,6 +132,7 @@ MANUAL_LIVE_POSITIONS_FILE = AUDIT_DIR / "manual_live_positions.json"
 EXCHANGE_ACCOUNT_SNAPSHOT_FILE = AUDIT_DIR / "exchange_account_snapshot.json"
 RESTING_ENTRY_ORDERS_FILE = AUDIT_DIR / "resting_entry_orders.json"  # missed-entry limits resting at the leader's price
 STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # reduce-only recovery closes resting, by sleeve
+PENDING_CLOSE_FILE = AUDIT_DIR / "pending_close_balance.json"  # follower closes held below the minimum or lot size
 EXCHANGE_ACCOUNT_SNAPSHOT_APP_FILE = AUDIT_DIR / "exchange_account_snapshot_app.json"
 LIVE_INTEGRITY_STATUS_FILE = AUDIT_DIR / "live_integrity_status.json"
 ASSET_UNIVERSE_SNAPSHOT_FILE = AUDIT_DIR / "asset_universe_snapshot.json"
@@ -4749,12 +4750,72 @@ class OwedCloseQueue:
         return out
 
 
+class PendingCloseLedger:
+    """Follower closes held below the minimum notional or the lot size, to be sent as one close once they make a whole lot
+    (PENDING_CLOSE_DEFERRED). Keyed wallet|coin: {side, balance, created_ms}. Only leader closes add, so the balance never
+    exceeds the leader's close."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else PENDING_CLOSE_FILE
+        self._lock = threading.Lock()
+        raw = load_json(self.path, {})
+        self._data: Dict[str, Dict[str, Any]] = raw if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _key(wallet: Any, coin: Any) -> str:
+        return "%s|%s" % (normalise_wallet(wallet), canonical_coin_key(coin))
+
+    def _save(self) -> None:
+        atomic_write_json(self.path, self._data)
+
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, now_ms: int) -> None:
+        with self._lock:
+            k = self._key(wallet, coin)
+            e = self._data.get(k)
+            if e and e.get("side") != side:
+                raise ValueError("pending close on %s is %s; refusing %s" % (k, e.get("side"), side))
+            if not e:
+                e = {"side": side, "balance": 0.0, "created_ms": int(now_ms)}
+                self._data[k] = e
+            e["balance"] = round(float(e["balance"]) + float(amount), 10)
+            self._save()
+
+    def balance(self, wallet: Any, coin: Any) -> float:
+        with self._lock:
+            return float((self._data.get(self._key(wallet, coin)) or {}).get("balance") or 0.0)
+
+    def settle(self, wallet: Any, coin: Any, sent: float) -> float:
+        with self._lock:
+            k = self._key(wallet, coin)
+            e = self._data.get(k)
+            if not e:
+                return 0.0
+            left = round(max(0.0, float(e["balance"]) - float(sent)), 10)
+            if left <= POSITION_EPSILON:
+                self._data.pop(k, None)
+            else:
+                e["balance"] = left
+            self._save()
+            return left
+
+    def clear(self, wallet: Any, coin: Any) -> None:
+        with self._lock:
+            if self._data.pop(self._key(wallet, coin), None) is not None:
+                self._save()
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._data = {}
+            self._save()
+
+
 class SenderGateway:
     def __init__(self, cfg: ConfigManager, audit: AuditLogWriter, ledger: Optional[ManualLedger] = None):
         self.cfg = cfg
         self.audit = audit
         self.ledger = ledger
         self.owed = OwedCloseQueue()
+        self.pending_close = PendingCloseLedger()
         self.truth_refresh: Optional[Callable[[], None]] = None  # the service: bring ledger + exchange snapshot up to date
         self._meta_cache: Dict[str, Dict[str, Any]] = {}
         self._index_cache: Dict[int, str] = {}
@@ -7170,7 +7231,11 @@ class SenderGateway:
             if uplift_size > wire_size:
                 wire_size = uplift_size
                 wire_notional = abs(wire_size * limit_px)
+        wire_size, _ = self._merge_pending_close(intent, wire_size, sz_dec, limit_px, timing, resolved)
         if wire_size <= 0:
+            _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "rounds to zero at the lot size")
+            if _held is not None:
+                return False, _held[1]["status"], _held[1]
             _err = (f"wire_size<=0 after rounding; coin={sdk_coin}; copy_size={intent.copy_size}; "
                     f"sz_dec={sz_dec}; intent_id={intent.intent_id}")
             return False, "SEND_NOT_ATTEMPTED_INVALID_SIZE", {
@@ -7301,6 +7366,7 @@ class SenderGateway:
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
                                          cloid=cloid)
             timing["exchange_call_finished_ms"] = utc_now_ms()
+            self._pending_close_settle_sent(intent, timing, wire_size)  # shortcut: settles on any returned response, not a confirmed fill; upgrade to fill-based settle
             if rest_now:
                 return self._resting_entry_result(
                     intent, sdk_coin, response, limit_px, wire_size, timing, missed,
@@ -8031,6 +8097,85 @@ class SenderGateway:
         led_net = self.ledger.coin_net(key) if self.ledger else ex_net
         return abs(ex_net) > tol and abs(ex_net + delta) <= tol and abs(led_net - ex_net) <= tol
 
+    def _pending_close_eligible(self, intent: "Intent", size: float) -> Optional[float]:
+        """The exchange net in the coin (signed) when this EXIT/REDUCE may be held or merged: the close reduces the account
+        without crossing zero and the ledger agrees. A flat account clears the held balance. None otherwise (caller keeps its block)."""
+        if classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return None
+        exchange, reason = self._persisted_exchange_positions()
+        if reason:
+            return None
+        key = canonical_coin_key(intent.fill.coin)
+        ex_net = fnum(exchange.get(key), 0.0)
+        if abs(ex_net) <= POSITION_EPSILON:
+            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)
+            return None
+        new_net = ex_net + ManualLedger.signed_delta(intent.copy_side, abs(size))
+        led_net = self.ledger.coin_net(key) if self.ledger else ex_net
+        if abs(led_net - ex_net) > POSITION_EPSILON or abs(new_net) > abs(ex_net) + POSITION_EPSILON or ex_net * new_net < 0:
+            return None
+        return ex_net
+
+    def _pending_close_defer(self, intent: "Intent", sdk_coin: str, requested: float, limit_px: float, timing: Dict[str, Any],
+                             reason: str) -> Optional[Tuple[bool, Dict[str, Any]]]:
+        """Hold a sub-minimum or sub-lot close in the pending balance instead of dropping it (PENDING_CLOSE_DEFERRED).
+        Returns None when the close may not be held, so the caller keeps its block."""
+        size = abs(fnum(requested, 0.0))
+        if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
+            return None
+        if self._pending_close_eligible(intent, size) is None:
+            return None
+        try:
+            self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms())
+        except Exception as exc:  # fail closed: a close that could not be held is not sent
+            log_error("pending_close_add", exc)
+            return None
+        held = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+        detail = (f"{reason}: close {size} held in pending balance {held} (not dropped); coin={sdk_coin}; "
+                  f"intent_id={intent.intent_id}; leader_wallet={intent.fill.leader_wallet}")
+        timing["pending_close_deferred"] = size
+        try:
+            self.audit.append_reconciliation("PENDING_CLOSE_DEFERRED", "HELD_UNTIL_SENT",
+                                            leader_wallet=normalise_wallet(intent.fill.leader_wallet),
+                                            coin=canonical_coin_key(intent.fill.coin), action="HOLD_PENDING_CLOSE",
+                                            terminal_state="PENDING_CLOSE_DEFERRED", notes=detail)
+        except Exception as exc:
+            log_error("pending_close_audit", exc)
+        return False, {
+            "status": "PENDING_CLOSE_DEFERRED", "error": "", "exchange_response": {}, "oid": "",
+            "exchange_called": False, "write_send_attempt": True, "notes": detail,
+            "reject_category": "SIZE_OR_NOTIONAL_REJECTED", "terminal_state": "PENDING_CLOSE_DEFERRED",
+            "operator_action": "HOLD_PENDING_CLOSE", "timing": timing, "limit_px": limit_px, "wire_size": 0.0,
+        }
+
+    def _merge_pending_close(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
+                            timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+        """The close plus the held balance, once that is a whole lot at the minimum notional and never more than the exchange
+        holds in the coin. Returns (size, consumed); consumed is the part of the balance this close carries.
+        (wire_size, 0.0) when nothing is taken from the balance."""
+        ex_net = self._pending_close_eligible(intent, wire_size)
+        if ex_net is None:
+            return wire_size, 0.0
+        held = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+        if held <= POSITION_EPSILON:
+            return wire_size, 0.0
+        size = min(wire_size + held, abs(ex_net))
+        size = self._floor_wire_size(round(size, 10), sz_dec) if sz_dec is not None else round(size, 10)
+        consumed = round(size - wire_size, 10)
+        if consumed <= POSITION_EPSILON or abs(size * limit_px) < self._effective_symbol_min_notional(resolved or {}):
+            return wire_size, 0.0
+        timing["pending_close_base"] = wire_size
+        timing["pending_close_merged"] = consumed
+        return size, consumed
+
+    def _pending_close_settle_sent(self, intent: "Intent", timing: Dict[str, Any], sent_size: float) -> None:
+        """After the exchange call returns, the held balance this close carried is settled (only the part actually sent)."""
+        merged = float(timing.get("pending_close_merged") or 0.0)
+        base = float(timing.get("pending_close_base") or 0.0)
+        consumed = min(merged, max(0.0, round(float(sent_size) - base, 10)))
+        if consumed > POSITION_EPSILON:
+            self.pending_close.settle(intent.fill.leader_wallet, intent.fill.coin, consumed)
+
     def _validate_final_wire_order(
         self,
         intent: "Intent",
@@ -8133,6 +8278,9 @@ class SenderGateway:
         if wire_notional < cfg_min and dust_close:
             timing["dust_close_below_min_notional"] = f"{wire_notional:.4f}<{cfg_min:.2f}"
         if wire_notional < cfg_min and not dust_close:
+            _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "below min notional")
+            if _held is not None:
+                return _held
             error = (
                 f"blocked before exchange: notional < min_notional; "
                 f"coin={sdk_coin}; raw_coin={raw_coin}; "
