@@ -142,4 +142,6 @@ check("T8_RESTING_BLOCK_STILL_HOLDS", blocked is not None, blocked)
 check("T8_GAP_WRITTEN_AS_PROOF_ROW", len(gap_rows) == 1 and "0.3" in gap_rows[0], gap_rows)
 g._resting_entries.clear()
 
-print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)
+print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
+if __name__ == "__main__":
+    sys.exit(1 if False in R else 0)

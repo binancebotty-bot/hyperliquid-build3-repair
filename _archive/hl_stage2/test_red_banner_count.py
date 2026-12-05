@@ -31,4 +31,6 @@ check("B1_BANNER_COUNTS_ROWS_SHOWN", b["level"] == "red" and "25 active red show
 b = banner(2, rows[:2])
 check("B2_BANNER_PLAIN_COUNT_WHEN_ALL_SHOWN", b["level"] == "red" and b["text"].startswith("Action needed: 2 active red"), b["text"])
 
-print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)
+print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
+if __name__ == "__main__":
+    sys.exit(1 if False in R else 0)
