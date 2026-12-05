@@ -21,11 +21,13 @@ c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_cont
 MIN = c.DEFAULT_MIN_NOTIONAL
 PX = 100.0
 
-def setup(coin, exchange_net):
-    """A gateway whose exchange snapshot and ledger both read exchange_net for the coin."""
+def setup(coin, exchange_net, sleeve=None):
+    """A gateway whose exchange snapshot and ledger read exchange_net for the coin; our sleeve reads sleeve (default: the net)."""
     led = c.ManualLedger(path=tmp / ("led_%s.json" % coin))
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     led.coin_net = lambda k: exchange_net
+    sl = exchange_net if sleeve is None else sleeve
+    led.sleeve = lambda w, k, _s=sl: {"signed_size": _s}
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {coin: {"signed_size": exchange_net}}})
     g.pending_close.clear_all()
     return g
@@ -42,6 +44,11 @@ def resolved_for(coin):
 def gate(g, it, size, coin="BTC", px=PX):
     ok, info = g._validate_final_wire_order(it, resolved_for(coin), coin, size, px, {})
     return ok, str(info.get("terminal_state", ""))
+
+def filled(sz):
+    return {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"filled": {"totalSz": str(sz), "avgPx": "100", "oid": 1}}]}}}
+
+REJECTED = {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"error": "rejected"}]}}}
 
 tiny = MIN / 100.0 / 4            # notional MIN/4 at price 100: below the minimum, a partial close of a short of 15
 
@@ -83,7 +90,7 @@ for i in range(12):
         ok_m, ts_m = gate(g, intent("BTC", "EXIT", "BUY", merged), merged)
         check("T4_MERGED_LOT_PASSES_GATE_%02d" % i, ok_m is True, (ok_m, ts_m))
         g._pending_close_settle_sent(intent("BTC", "EXIT", "BUY", s), {"pending_close_merged": consumed,
-                                                                      "pending_close_base": s}, merged)
+                                                                      "pending_close_base": s}, filled(merged))
         sent_total += merged
         sent_rounds += 1
     else:
@@ -98,5 +105,29 @@ check("T4_BALANCE_EQUALS_CUMULATIVE_MINUS_SENT", abs(bal - (cum - sent_total)) <
 g = setup("BTC", 0.0)
 ok, ts = gate(g, intent("BTC", "EXIT", "SELL", tiny), tiny)
 check("T5_FLAT_SLEEVE_CLOSE_NEVER_OPENS", ok is False and abs(g.pending_close.balance(A, "BTC")) < 1e-12, (ok, ts))
+
+# T6: the merged close is capped at OUR sleeve, not only the account net: a sleeve of 0.2 carries the 0.1 lot, a sleeve of 0.05 does not
+g = setup("BTC", -15.0, sleeve=-0.2)
+for _ in range(3):
+    gate(g, intent("BTC", "EXIT", "BUY", s), s)
+merged, consumed = g._merge_pending_close(intent("BTC", "EXIT", "BUY", s), s, 4, PX, {})
+check("T6_SLEEVE_ROOM_CARRIES_THE_LOT", consumed > 0 and merged <= 0.2 + 1e-9, (merged, consumed))
+g = setup("BTC", -15.0, sleeve=-0.05)
+for _ in range(3):
+    gate(g, intent("BTC", "EXIT", "BUY", s), s)
+merged, consumed = g._merge_pending_close(intent("BTC", "EXIT", "BUY", s), s, 4, PX, {})
+check("T6_SLEEVE_CAP_NEVER_EXCEEDED", consumed == 0 and abs(g.pending_close.balance(A, "BTC") - 3 * s) < 1e-12,
+      (merged, consumed, g.pending_close.balance(A, "BTC")))
+
+# T7: the balance settles only on a confirmed fill: a rejected close keeps it; a partial fill settles only what filled
+g = setup("BTC", -15.0)
+for _ in range(4):
+    gate(g, intent("BTC", "EXIT", "BUY", s), s)
+merged, consumed = g._merge_pending_close(intent("BTC", "EXIT", "BUY", s), s, 4, PX, {})
+g._pending_close_settle_sent(intent("BTC", "EXIT", "BUY", s), {"pending_close_merged": consumed, "pending_close_base": s}, REJECTED)
+check("T7_REJECTED_CLOSE_KEEPS_BALANCE", abs(g.pending_close.balance(A, "BTC") - 4 * s) < 1e-12, g.pending_close.balance(A, "BTC"))
+g._pending_close_settle_sent(intent("BTC", "EXIT", "BUY", s), {"pending_close_merged": consumed, "pending_close_base": s}, filled(s + 2 * s))
+check("T7_PARTIAL_FILL_SETTLES_ONLY_WHAT_FILLED", abs(g.pending_close.balance(A, "BTC") - 2 * s) < 1e-12,
+      g.pending_close.balance(A, "BTC"))
 
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)

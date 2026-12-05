@@ -21,6 +21,7 @@ def gw(exchange_net):
     led = c.ManualLedger(path=tmp / "led.json")
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     led.coin_net = lambda k: exchange_net
+    led.sleeve = lambda w, k: {"signed_size": exchange_net}  # our sleeve holds the same net (one leader on the coin)
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": exchange_net}}})
     return g
 def intent(lifecycle, side, size):

@@ -7366,7 +7366,7 @@ class SenderGateway:
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
                                          cloid=cloid)
             timing["exchange_call_finished_ms"] = utc_now_ms()
-            self._pending_close_settle_sent(intent, timing, wire_size)  # shortcut: settles on any returned response, not a confirmed fill; upgrade to fill-based settle
+            self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
                 return self._resting_entry_result(
                     intent, sdk_coin, response, limit_px, wire_size, timing, missed,
@@ -7439,6 +7439,7 @@ class SenderGateway:
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                                      "Ioc", False)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
+                        self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
                         use_reduce_only = False
                         netting_note = (f"leaders net on one account: close resent without reduce-only once the ledger "
@@ -8107,14 +8108,15 @@ class SenderGateway:
             return None
         key = canonical_coin_key(intent.fill.coin)
         ex_net = fnum(exchange.get(key), 0.0)
-        if abs(ex_net) <= POSITION_EPSILON:
-            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)
+        sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0) if self.ledger else ex_net
+        if abs(ex_net) <= POSITION_EPSILON or abs(sleeve) <= POSITION_EPSILON:
+            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat account or flat sleeve: the held part is moot
             return None
         new_net = ex_net + ManualLedger.signed_delta(intent.copy_side, abs(size))
         led_net = self.ledger.coin_net(key) if self.ledger else ex_net
         if abs(led_net - ex_net) > POSITION_EPSILON or abs(new_net) > abs(ex_net) + POSITION_EPSILON or ex_net * new_net < 0:
             return None
-        return ex_net
+        return min(abs(ex_net), abs(sleeve))  # the cap: never more than the account holds or our own sleeve holds
 
     def _pending_close_defer(self, intent: "Intent", sdk_coin: str, requested: float, limit_px: float, timing: Dict[str, Any],
                              reason: str) -> Optional[Tuple[bool, Dict[str, Any]]]:
@@ -8168,11 +8170,19 @@ class SenderGateway:
         timing["pending_close_merged"] = consumed
         return size, consumed
 
-    def _pending_close_settle_sent(self, intent: "Intent", timing: Dict[str, Any], sent_size: float) -> None:
-        """After the exchange call returns, the held balance this close carried is settled (only the part actually sent)."""
+    def _pending_close_settle_sent(self, intent: "Intent", timing: Dict[str, Any], response: Any) -> None:
+        """Settle the held balance only on a confirmed fill of this close: a rejected close keeps it, and a partial fill
+        settles only the part that filled (the rest stays held)."""
         merged = float(timing.get("pending_close_merged") or 0.0)
         base = float(timing.get("pending_close_base") or 0.0)
-        consumed = min(merged, max(0.0, round(float(sent_size) - base, 10)))
+        _ok, status, _oid, _err = self._parse_hl_response(response)
+        if status != "ORDER_FILLED":
+            return
+        try:
+            filled = fnum(response["response"]["data"]["statuses"][0]["filled"]["totalSz"], 0.0)
+        except Exception:
+            return
+        consumed = min(merged, max(0.0, round(filled - base, 10)))
         if consumed > POSITION_EPSILON:
             self.pending_close.settle(intent.fill.leader_wallet, intent.fill.coin, consumed)
 
