@@ -15,6 +15,15 @@ from requests.adapters import HTTPAdapter
 META_PAYLOAD: Dict[str, Any] = {"type": "meta"}  # a read: the same call the engine already makes at startup
 
 
+def new_warm_session(pool_size: int = 4) -> Any:
+    """A session of the warmer's own: it shares no connection with the send session."""
+    import requests
+
+    s = requests.Session()
+    tune_session(s, pool_size)
+    return s
+
+
 def tune_session(session: Any, pool_size: int = 8) -> None:
     """Let concurrent requests on one session each use their own warm connection instead of queueing."""
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
