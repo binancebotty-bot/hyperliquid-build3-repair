@@ -36,6 +36,7 @@ class _LiquidEverything(dict):
     def get(self, key, default=None):
         return 1e12
 RESULTS = []
+ENV_BLOCKED = []   # checks that could not run (e.g. machine-wide engine lock held): not PASS, not FAIL, counted and reported
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "d" * 40
 M_INFO = "https://api.hyperliquid.xyz/info"
@@ -234,7 +235,14 @@ def main() -> None:
     env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env")})
     r = subprocess.run([sys.executable, "HL_Live_Copy_Service_Core.py", "--once"], cwd=str(HERE), env=env,
                        capture_output=True, text=True, timeout=180)
-    check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr, r.stderr[-300:])
+    w2_ok = r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr
+    if not w2_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in r.stderr:
+        # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
+        # Reported as ENV_BLOCKED, not PASS or FAIL, and not counted in the total.
+        ENV_BLOCKED.append("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START")
+        print("RESULT::W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
+    else:
+        check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", w2_ok, r.stderr[-300:])
     config(all_wallets=wallets(11))
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.run_cycle(use_source_csv=False)
@@ -248,8 +256,8 @@ def main() -> None:
           core._entry_sends_blocked_reason)
 
     failed = [n for n, ok in RESULTS if not ok]
-    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")
-    raise SystemExit(1 if failed else 0)
+    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)} ENV_BLOCKED={len(ENV_BLOCKED)}")
+    raise SystemExit(1 if failed else (2 if ENV_BLOCKED else 0))
 
 
 if __name__ == "__main__":
