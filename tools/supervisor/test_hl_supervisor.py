@@ -17,16 +17,17 @@ WINDOWS = os.name == "nt"
 
 
 def svc(name="engine", last_start=0.0, restarts=None):
-    return hs.Service(name, argv=LIVE_ENGINE_ARGV if name == "engine" else hs.UI_ARGV,
+    return hs.Service(name, argv=LIVE_ENGINE_ARGV if name == "engine" else hs.ui_argv("python.exe"),
                       cwd=".", pid_file="p", max_per_hour=3 if name == "engine" else 12,
                       restarts=list(restarts or []), last_start=last_start)
 
 
 class ArgvIsTheLiveCommandLine(unittest.TestCase):
-    def test_engine_argv_matches_live_engine_exactly(self):
+    def test_engine_argv_flags_match_live_engine_exactly(self):
         # Live CommandLine read from Win32_Process on 2026-12-06 (pid 24908):
         # pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange
-        self.assertEqual(hs.ENGINE_ARGV, LIVE_ENGINE_ARGV)
+        pyw, _ = hs.interpreters()
+        self.assertEqual(hs.engine_argv(pyw)[1:], LIVE_ENGINE_ARGV[1:])
 
     def test_cmdline_must_contain_every_flag_not_just_the_filename(self):
         self.assertTrue(hs.cmdline_matches(
@@ -129,12 +130,30 @@ class ChildEnvironment(unittest.TestCase):
 
 
 class InterpreterPaths(unittest.TestCase):
-    def test_engine_and_ui_use_absolute_interpreter_paths(self):
-        # Scheduled tasks do not inherit a user PATH reliably, so the launch command names the interpreter in full.
-        self.assertTrue(os.path.isabs(hs.ENGINE_ARGV[0]))
-        self.assertTrue(os.path.isabs(hs.UI_ARGV[0]))
-        self.assertTrue(hs.ENGINE_ARGV[0].lower().endswith("pythonw.exe"))
-        self.assertEqual(hs.ENGINE_ARGV[0], hs.PYTHONW)  # same interpreter as the live engine command line
+    def test_interpreters_are_resolved_from_this_python_and_absolute(self):
+        # Resolved at start from sys.executable's folder (not hard-coded), so scheduled tasks never rely on PATH.
+        pyw, py = hs.interpreters()
+        self.assertTrue(os.path.isabs(pyw) and os.path.isabs(py))
+        self.assertTrue(pyw.lower().endswith("pythonw.exe") and py.lower().endswith("python.exe"))
+        self.assertTrue(os.path.exists(pyw) and os.path.exists(py))
+        self.assertEqual(Path(pyw).parent, Path(sys.executable).resolve().parent)
+
+    def test_built_argv_uses_resolved_interpreter_and_live_flags(self):
+        pyw, py = hs.interpreters()
+        self.assertEqual(hs.engine_argv(pyw)[0], pyw)
+        self.assertEqual(hs.engine_argv(pyw)[1:], LIVE_ENGINE_ARGV[1:])
+        self.assertEqual(hs.ui_argv(py)[0], py)
+
+
+class AdoptRunningService(unittest.TestCase):
+    def test_running_ui_is_adopted_not_started_twice(self):
+        rows = [(41, "python.exe -m uvicorn HL_Copy_App_SSOT:app --host 127.0.0.1 --port 8000")]
+        self.assertEqual(hs.pids_matching_argv(rows, hs.ui_argv("python.exe"), own_pid=99), [41])
+
+    def test_adoption_ignores_unrelated_and_own_processes(self):
+        rows = [(99, "python.exe -m uvicorn HL_Copy_App_SSOT:app --host 127.0.0.1 --port 8000"),
+                (42, "python.exe -m uvicorn other:app --port 9000")]
+        self.assertEqual(hs.pids_matching_argv(rows, hs.ui_argv("python.exe"), own_pid=99), [])
 
 
 class LogRotation(unittest.TestCase):

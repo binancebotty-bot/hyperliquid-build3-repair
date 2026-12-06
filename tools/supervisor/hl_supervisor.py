@@ -26,14 +26,24 @@ RESTART_BACKOFF_S = 15
 CHECK_INTERVAL_S = 15
 ENGINE_SCRIPT = "HL_Live_Copy_Service_Core.py"
 
-# Interpreters named in full: scheduled tasks do not reliably inherit a user PATH.
-PYTHONW = r"C:\Users\wigmore\AppData\Local\Python\pythoncore-3.14-64\pythonw.exe"
-PYTHON = r"C:\Users\wigmore\AppData\Local\Python\pythoncore-3.14-64\python.exe"
+def interpreters() -> Tuple[str, str]:
+    """Absolute pythonw.exe and python.exe taken from the folder of the interpreter running this supervisor.
+    Nothing is hard-coded to a user profile, and scheduled tasks need no PATH."""
+    exe = Path(sys.executable).resolve()
+    pyw, py = exe.parent / "pythonw.exe", exe.parent / "python.exe"
+    if not (pyw.exists() and py.exists()):
+        raise RuntimeError("pythonw.exe/python.exe not found next to %s" % exe)
+    return str(pyw), str(py)
 
-# Exact live engine command line (Win32_Process CommandLine, pid 24908, 2026-12-06):
-#   pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange
-ENGINE_ARGV = [PYTHONW, ENGINE_SCRIPT, "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
-UI_ARGV = [PYTHON, "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"]
+
+def engine_argv(pythonw: str) -> List[str]:
+    # The live command line (pid 24908, 2026-12-06): pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws
+    # --poll-live --poll-copy --reconcile-exchange. Only the interpreter path differs, and it is resolved at start.
+    return [pythonw, ENGINE_SCRIPT, "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
+
+
+def ui_argv(python: str) -> List[str]:
+    return [python, "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"]
 
 # HL_* environment of the RUNNING engine, read with dump_env.py on pid 24908 (2026-12-06): only HL_ENABLE_LIVE_SEND=0.
 # The engine's other settings come from defaults and its state folder. The runbook's HL_LIVE_HOT_SEND_WORKERS=12 is
@@ -120,6 +130,18 @@ def exit_record(name: str, returncode: Optional[int], started_at: float, now: fl
             "lived_s": int(now - started_at)}
 
 
+def pids_matching_argv(rows: Sequence[Tuple[int, str]], argv: Sequence[str], own_pid: int) -> List[int]:
+    """Processes already running with this service's command line (started by hand before the supervisor).
+    They are adopted, so the supervisor never starts a second copy of a service that is already up."""
+    out = []
+    for pid, cmd in rows:
+        if pid == own_pid or "hl_supervisor" in cmd:
+            continue
+        if cmdline_matches(cmd, argv) and cmd.strip():
+            out.append(pid)
+    return sorted(out)
+
+
 def engine_pids_from_process_rows(rows: Sequence[Tuple[int, str]], own_pid: int) -> List[int]:
     """Engine processes found by command line: the fallback when the holder sidecar is missing."""
     out = []
@@ -189,11 +211,19 @@ def _cmdline_of(pid: int) -> str:
 
 
 def service_alive(svc: Service) -> bool:
+    """Alive means: the recorded pid is live with the full command line, or a matching process is already running
+    (adopted and its pid recorded). A process started by hand is never duplicated."""
     try:
         pid = int(Path(svc.pid_file).read_text(encoding="utf-8").strip())
+        if _is_alive(pid) and cmdline_matches(_cmdline_of(pid), svc.argv):
+            return True
     except (OSError, ValueError):
-        return False
-    return _is_alive(pid) and cmdline_matches(_cmdline_of(pid), svc.argv)
+        pass
+    found = pids_matching_argv(_process_rows(), svc.argv, own_pid=os.getpid())
+    if found:
+        Path(svc.pid_file).write_text(str(found[0]), encoding="utf-8")
+        return True
+    return False
 
 
 def lock_holder_alive(lock_file: Path) -> bool:
@@ -288,9 +318,11 @@ def main() -> int:
     if mutex is None:
         print("another supervisor is running; exiting")
         return 0
+    pyw, py = interpreters()
+    audit(state_dir / "supervisor_audit.jsonl", {"action": "INTERPRETERS", "pythonw": pyw, "python": py})
     services = [
-        Service("engine", ENGINE_ARGV, str(code_dir), str(state_dir / "engine.pid"), max_per_hour=3),
-        Service("ui", UI_ARGV, str(code_dir), str(state_dir / "ui.pid"), max_per_hour=12),
+        Service("engine", engine_argv(pyw), str(code_dir), str(state_dir / "engine.pid"), max_per_hour=3),
+        Service("ui", ui_argv(py), str(code_dir), str(state_dir / "ui.pid"), max_per_hour=12),
     ]
     lock_file = Path(os.environ.get("HL_GLOBAL_LOCK_FILE", r"C:\ProgramData\HL_Live_Copy_Service_Core\engine-global.lock"))
     try:
