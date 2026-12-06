@@ -883,7 +883,7 @@ def reject_category_from_text(text: str) -> str:
 def send_block_needs_unclassified_terminal(send_status: str) -> bool:
     """True when a send-allowed intent's block status has no terminal row of its own, so the catch-all must write one."""
     own_terminal = {"ORDER_REJECTED", "ORDER_FILLED", "ORDER_RESTING", "ORDER_UNKNOWN", "EXCHANGE_ERROR",
-                    "MOCK_ORDER_SUPPRESSED", "PENDING_EXIT_GUARD_ACTIVE", "LIQ_PARITY_BLOCKED"}
+                    "MOCK_ORDER_SUPPRESSED", "PENDING_EXIT_GUARD_ACTIVE", "LIQ_PARITY_BLOCKED", "PENDING_CLOSE_DEFERRED"}
     return (send_status not in own_terminal
             and not send_status.startswith("OWNERSHIP_GATE_")
             and not send_status.startswith("SEND_NOT_ATTEMPTED_"))
@@ -2463,6 +2463,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
             elif lifecycle in {"ENTRY", "ADD"} and _resting_join_filled(row_recon):
                 classification = "VALID_BLOCKED_ALREADY_RESTING_FILLED"
                 reason = "entry blocked: the resting order it cites filled and matched a live fill"
+            elif lifecycle in {"CLOSE", "REDUCE"} and any(str(r.get("terminal_state") or "") == "PENDING_CLOSE_DEFERRED" for r in row_recon):
+                # held in the persisted pending-close balance and sent later: the designed no-send proof
+                classification = "VALID_PENDING_CLOSE_HELD"
+                reason = "close below minimum held in the pending-close balance; not dropped, sent when the balance is large enough"
             elif lifecycle in {"CLOSE", "REDUCE"} and _has_pending_exit_guard_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_DUPLICATE_OR_REPLAY"
                 reason = "pending-exit guard blocked duplicate close while prior reduce-only close was in flight"
