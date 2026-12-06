@@ -77,19 +77,51 @@ def run_starter(script, label):
         return False
 
 
-ENGINE_ARGS = ("HL_Live_Copy_Service_Core.py", "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange")
+ENGINE_SCRIPT = "HL_Live_Copy_Service_Core.py"
 HEARTBEAT = AUDIT / "live_service_state.json"  # rewritten every few seconds by a live engine
+HOLDER = Path(r"C:\ProgramData\HL_Live_Copy_Service_Core\engine-global.lock.holder.json")  # written by the engine
+ALARM = LOGS / "engine_hung.alarm"
+STALE_LOCK_S = 600  # a guard run takes ~30 s; a lock older than this was left behind by a killed run
 
 
 def is_engine_cmdline(cmd):
-    """True only for the engine process: its script and every flag of the live command line."""
+    """True for any process running the engine script. Flags are not compared: the runbook start uses different
+    flags, and a flag-exact match made a healthy engine look absent, so the guard tried to start a second one."""
     if not cmd or "hl_guard" in cmd:
         return False
-    return all(tok in cmd for tok in ENGINE_ARGS)
+    return ENGINE_SCRIPT in cmd
 
 
 def engine_pids(rows):
-    return sorted(pid for pid, cmd in rows if is_engine_cmdline(cmd) and pid)
+    """Engine pids: the holder sidecar's pid first (the engine's own record of the lock), then a process scan."""
+    found = set(pid for pid, cmd in rows if is_engine_cmdline(cmd) and pid)
+    try:
+        holder = int(json.loads(HOLDER.read_text(encoding="utf-8")).get("pid") or 0)
+    except (OSError, ValueError, AttributeError):
+        holder = 0
+    if holder and any(pid == holder and is_engine_cmdline(cmd) for pid, cmd in rows):
+        found.add(holder)
+    return sorted(found)
+
+
+def clear_stale_lock(lock, max_age_s=STALE_LOCK_S):
+    """Remove a guard lock left by a killed run. Returns True when one was removed."""
+    try:
+        if time.time() - lock.stat().st_mtime > max_age_s:
+            lock.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def alarm_action(decision):
+    """Sticky alarm: written when the engine is alive but not writing its heartbeat, cleared on recovery."""
+    if decision == "HUNG_NO_START":
+        return "write"
+    if decision == "NONE":
+        return "clear"
+    return None
 
 
 def heartbeat_age():
@@ -125,6 +157,8 @@ def process_rows():
 
 def main():
     LOGS.mkdir(parents=True, exist_ok=True)
+    if clear_stale_lock(LOCK):
+        log("STALE_LOCK_CLEARED")
     try:
         fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
@@ -148,6 +182,12 @@ def main():
             log("ENGINE_VERIFY %s" % ("running" if engine_pids(process_rows()) else "not_running_after_start"))
         elif decision == "HUNG_NO_START":
             log("ENGINE_HUNG_NO_START alive=%s heartbeat_age=%s" % (alive, "none" if hb is None else "%.0fs" % hb))
+        action = alarm_action(decision)
+        if action == "write":
+            ALARM.write_text("engine alive but heartbeat stale since %s; not restarted (single-engine lock)\n" % now(),
+                             encoding="utf-8")
+        elif action == "clear" and ALARM.exists():
+            ALARM.unlink()
     finally:
         try:
             LOCK.unlink()

@@ -28,14 +28,53 @@ class EngineDecision(unittest.TestCase):
 
 
 class ProcessMatch(unittest.TestCase):
-    def test_engine_command_line_must_carry_every_flag(self):
+    def test_engine_is_identified_by_script_name_not_flag_list(self):
         self.assertTrue(g.is_engine_cmdline(LIVE))
-        self.assertFalse(g.is_engine_cmdline('pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws'))
+        self.assertTrue(g.is_engine_cmdline('pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws'))
 
     def test_guard_and_unrelated_processes_are_not_engines(self):
         rows = [(1, LIVE), (2, "python.exe hl_guard.py HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange"),
                 (3, "python.exe -m uvicorn HL_Copy_App_SSOT:app")]
         self.assertEqual(g.engine_pids(rows), [1])
+
+
+RUNBOOK = 'python.exe HL_Live_Copy_Service_Core.py --ws --loop --interval 10 --poll-live --poll-copy'
+
+
+class RunbookFormAndSidecar(unittest.TestCase):
+    def test_runbook_form_engine_is_seen_by_script_name(self):
+        # Runbook start (--interval 10, no --reconcile-exchange) must not look like "no engine": that start-loops.
+        self.assertEqual(g.engine_pids([(7, RUNBOOK)]), [7])
+
+    def test_script_name_alone_identifies_the_engine_not_the_guard(self):
+        self.assertFalse(g.is_engine_cmdline("python.exe hl_guard.py HL_Live_Copy_Service_Core.py"))
+
+
+class StaleLock(unittest.TestCase):
+    def test_lock_older_than_ten_minutes_is_removed(self):
+        import tempfile, os, time
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "guard.lock"
+            lock.write_text("x")
+            old = time.time() - 11 * 60
+            os.utime(lock, (old, old))
+            self.assertTrue(g.clear_stale_lock(lock))
+            self.assertFalse(lock.exists())
+
+    def test_fresh_lock_is_kept(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "guard.lock"
+            lock.write_text("x")
+            self.assertFalse(g.clear_stale_lock(lock))
+            self.assertTrue(lock.exists())
+
+
+class HungAlarm(unittest.TestCase):
+    def test_hung_decision_writes_alarm_and_recovery_clears_it(self):
+        self.assertEqual(g.alarm_action("HUNG_NO_START"), "write")
+        self.assertEqual(g.alarm_action("NONE"), "clear")
+        self.assertIsNone(g.alarm_action("START"))
 
 
 if __name__ == "__main__":
