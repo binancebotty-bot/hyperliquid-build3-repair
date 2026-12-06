@@ -4452,11 +4452,19 @@ class IntentBuilder:
                 if abs(exchange_net) > POSITION_EPSILON and exchange_net * before > 0:
                     if abs(exchange_net) + POSITION_EPSILON < copy_size:
                         # the exchange holds less than the sleeve asks to close: never silent, leave a visible audit row
-                        AuditLogWriter().append_reconciliation(
-                            "CONVERGE_CLOSE_CAPPED", "CAPPED", leader_wallet=wallet, leader_fill_id=fill.leader_fill_id,
-                            coin=coin, manual_net=before, exchange_net=exchange_net, action="CAPPED_TO_EXCHANGE_NET",
-                            notes=(f"sleeve {before} vs exchange {exchange_net}: close capped at {abs(exchange_net)} "
-                                   f"(requested {copy_size}); the sleeve held more than the exchange"))
+                        # written directly, not via append_reconciliation: that marks the fill as rowed, which would hide a
+                        # later block of this close. An IO error here is logged and never aborts the close intent.
+                        try:
+                            now_ms = utc_now_ms()
+                            append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, {
+                                "created_at": utc_now_iso(), "created_at_ms": now_ms, "event": "CONVERGE_CLOSE_CAPPED",
+                                "status": "CAPPED", "leader_wallet": wallet, "leader_fill_id": fill.leader_fill_id,
+                                "coin": coin, "manual_net": before, "exchange_net": exchange_net,
+                                "action": "CAPPED_TO_EXCHANGE_NET",
+                                "notes": (f"sleeve {before} vs exchange {exchange_net}: close capped at {abs(exchange_net)} "
+                                          f"(requested {copy_size}); the sleeve held more than the exchange")})
+                        except Exception as exc:
+                            log_error("converge_close_cap_audit", exc)
                     copy_size = min(copy_size, abs(exchange_net))
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":

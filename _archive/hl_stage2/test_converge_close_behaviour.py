@@ -105,5 +105,37 @@ class ConvergeCloseBehaviour(unittest.TestCase):
         self.assertAlmostEqual(self._converge_close(WALLET_B, "LIT", "BUY", 20.0), 5.0)
 
 
+    def test_capped_close_does_not_mark_fill_as_rowed(self):
+        # the sender relies on a fill staying unrowed for its own terminal row: the cap audit must not mark it rowed
+        marked = []
+        original = core.AuditLogWriter._note_fill_row
+        core.AuditLogWriter._note_fill_row = lambda self, fid, state="": marked.append(fid)
+        try:
+            self._open(WALLET_A, "LIT", "SELL", 20.0, "a20row")
+            self._set_exchange({"LIT": -15.0})
+            self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
+        finally:
+            core.AuditLogWriter._note_fill_row = original
+        self.assertEqual(marked, [], "the capped audit row must not mark the close fill as rowed")
+
+    def test_audit_io_error_never_aborts_the_close(self):
+        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20io")
+        self._set_exchange({"LIT": -15.0})
+        logged = []
+        original_append, original_log = core.append_csv, core.log_error
+
+        def broken_append(*a, **k):
+            raise OSError("disk full")
+
+        core.append_csv = broken_append
+        core.log_error = lambda context, exc: logged.append(context)
+        try:
+            size = self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
+        finally:
+            core.append_csv, core.log_error = original_append, original_log
+        self.assertAlmostEqual(size, 15.0)
+        self.assertIn("converge_close_cap_audit", logged)
+
+
 if __name__ == "__main__":
     unittest.main()
