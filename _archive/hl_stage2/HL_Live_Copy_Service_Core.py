@@ -18,7 +18,6 @@ This file is intentionally independent of the legacy HL_Live_Copy_Service.py flo
 It is safe to compile and run --self-test without network or orders.
 """
 from __future__ import annotations
-from close_cap import capped_close_size
 
 import argparse
 import atexit
@@ -4443,12 +4442,15 @@ class IntentBuilder:
             # A converge close is a full close of the engine sleeve by construction: the leader is flat or already on the
             # other side, so there is no reduction fraction to establish. Closes are never blocked for a missing fraction.
             copy_size = min(abs(before), round(abs(fill.size), 8))
-            exchange_positions, exchange_reason = self._persisted_exchange_positions()
-            if not exchange_reason:
-                # The exchange net caps the converge close: a sleeve that reads larger than the account's real position
-                # (LIT 0xa1d4: sleeve -20, exchange -15) must never overshoot. An unreadable snapshot keeps the sleeve cap.
-                copy_size = capped_close_size(before, fnum(exchange_positions.get(canonical_coin_key(coin)), 0.0),
-                                              round(abs(fill.size), 8), fill.side)
+            exchange_positions, exchange_reason = SenderGateway._persisted_exchange_positions()
+            exchange_key = canonical_coin_key(coin)
+            if not exchange_reason and exchange_key in exchange_positions:
+                # Cap by the exchange net only when it is positively known and on the sleeve's side (LIT 0xa1d4: sleeve -20,
+                # exchange -15 caps at 15). Netting (other leaders on the other side) or an unknown net keeps the sleeve cap:
+                # a close is never sized to 0 here, because a legitimate owned close must still go out.
+                exchange_net = fnum(exchange_positions[exchange_key], 0.0)
+                if abs(exchange_net) > POSITION_EPSILON and exchange_net * before > 0:
+                    copy_size = min(copy_size, abs(exchange_net))
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
