@@ -161,6 +161,7 @@ def main() -> None:
     config(copy_mode="proportional")
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core._hot_queues = [queue.Queue() for _ in range(core.hot_send_workers)]   # not drained: look at what is queued
+    core.dedupe.live_start_ms = 1   # fixture: these fills are live-period fills (timestamps are minutes old), not pre-start history
     burst = [fill(price=100.0 + i * 0.01, size=0.1, oid="555", d="Open Long", ts=c.utc_now_ms() - 600000 + i)
              for i in range(300)]
     for f in burst:          # the live feed
