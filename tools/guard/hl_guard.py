@@ -11,6 +11,7 @@ Actions are appended to _launch/logs/guard.log (one line per action only).
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -84,12 +85,23 @@ ALARM = LOGS / "engine_hung.alarm"
 STALE_LOCK_S = 600  # a guard run takes ~30 s; a lock older than this was left behind by a killed run
 
 
+ENGINE_EXES = ("python.exe", "pythonw.exe")
+
+
+def _basename(token):
+    return re.split(r"[\\/]", token)[-1].lower()
+
+
 def is_engine_cmdline(cmd):
-    """True for any process running the engine script. Flags are not compared: the runbook start uses different
-    flags, and a flag-exact match made a healthy engine look absent, so the guard tried to start a second one."""
+    """True only for the engine: a python interpreter whose first argument is exactly the engine script and that has
+    --loop. Flags beyond --loop are not compared (runbook and live starts differ). Any other process that merely
+    mentions the script (an editor, a --once run, a .py.bak copy) is not the engine."""
     if not cmd or "hl_guard" in cmd:
         return False
-    return ENGINE_SCRIPT in cmd
+    toks = [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', cmd)]
+    if len(toks) < 2 or _basename(toks[0]) not in ENGINE_EXES:
+        return False
+    return _basename(toks[1]) == ENGINE_SCRIPT.lower() and "--loop" in toks[2:]
 
 
 def engine_pids(rows):

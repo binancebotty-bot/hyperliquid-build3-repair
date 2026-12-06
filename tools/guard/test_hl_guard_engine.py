@@ -28,9 +28,24 @@ class EngineDecision(unittest.TestCase):
 
 
 class ProcessMatch(unittest.TestCase):
-    def test_engine_is_identified_by_script_name_not_flag_list(self):
+    def test_live_and_runbook_forms_are_the_engine(self):
         self.assertTrue(g.is_engine_cmdline(LIVE))
-        self.assertTrue(g.is_engine_cmdline('pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws'))
+        self.assertTrue(g.is_engine_cmdline(RUNBOOK))
+
+    def test_non_engine_processes_that_mention_the_script_are_not_the_engine(self):
+        for cmd in [
+            "notepad.exe HL_Live_Copy_Service_Core.py --loop",
+            'powershell.exe -Command "type HL_Live_Copy_Service_Core.py --loop"',
+            "python.exe HL_Live_Copy_Service_Core.py --once",
+            "python.exe HL_Live_Copy_Service_Core.py.bak --loop",
+            "python.exe OtherEngine.py --loop",
+            "python.exe hl_supervisor.py HL_Live_Copy_Service_Core.py --loop",
+        ]:
+            self.assertFalse(g.is_engine_cmdline(cmd), cmd)
+
+    def test_quoted_interpreter_path_with_spaces_is_the_engine(self):
+        self.assertTrue(g.is_engine_cmdline(
+            '"C:\\Program Files\\Python\\pythonw.exe" "C:\\hl dir\\HL_Live_Copy_Service_Core.py" --loop --ws'))
 
     def test_guard_and_unrelated_processes_are_not_engines(self):
         rows = [(1, LIVE), (2, "python.exe hl_guard.py HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange"),
