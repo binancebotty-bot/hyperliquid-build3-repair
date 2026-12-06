@@ -127,6 +127,14 @@ def clear_stale_lock(lock, max_age_s=STALE_LOCK_S):
     return False
 
 
+ENGINE_FILE = AUDIT.parent / ENGINE_SCRIPT  # deployed engine: _archive\hl_stage2\HL_Live_Copy_Service_Core.py
+
+
+def engine_script_present(path=ENGINE_FILE):
+    """Refuse to start the engine from a missing or moved folder, so a wrong deploy shows as a log line, not a loop."""
+    return Path(path).is_file()
+
+
 def alarm_action(decision):
     """Sticky alarm: written when the engine is alive but not writing its heartbeat, cleared on recovery."""
     if decision == "HUNG_NO_START":
@@ -188,7 +196,9 @@ def main():
         alive = bool(engine_pids(rows))
         hb = heartbeat_age()
         decision = decide_engine(alive, hb)
-        if decision == "START":
+        if decision == "START" and not engine_script_present():
+            log("ENGINE_SCRIPT_MISSING %s" % ENGINE_FILE)
+        elif decision == "START":
             run_starter(ENGINE_STARTER, "engine")
             time.sleep(10)
             log("ENGINE_VERIFY %s" % ("running" if engine_pids(process_rows()) else "not_running_after_start"))

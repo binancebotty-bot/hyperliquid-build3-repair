@@ -85,6 +85,18 @@ class StaleLock(unittest.TestCase):
             self.assertTrue(lock.exists())
 
 
+class ScriptFolder(unittest.TestCase):
+    def test_missing_engine_script_is_refused(self):
+        self.assertFalse(g.engine_script_present(Path(r"C:\no_such_dir_hl\HL_Live_Copy_Service_Core.py")))
+
+    def test_present_engine_script_is_accepted(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "HL_Live_Copy_Service_Core.py"
+            f.write_text("#", encoding="utf-8")
+            self.assertTrue(g.engine_script_present(f))
+
+
 class HungAlarm(unittest.TestCase):
     def test_hung_decision_writes_alarm_and_recovery_clears_it(self):
         self.assertEqual(g.alarm_action("HUNG_NO_START"), "write")
