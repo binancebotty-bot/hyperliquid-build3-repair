@@ -1,7 +1,7 @@
 """Behavioural tests: build() sizes a converge (owned) close through the real IntentBuilder and ledger.
 
-Rules: a close is capped by the exchange net only when that net is positively known and on the sleeve's side.
-Netting (other leaders on the other side) or an unknown net keeps the sleeve cap. Closes are never sized to 0 here.
+Rule: a converge close is sized by the leader's own sleeve and the fill size only. The exchange net is NOT a cap:
+other leaders' sleeves net against it (LIT 5 Dec: A's short -20, B's long +5, net -15; A's full close is 20).
 Run: python -m unittest test_converge_close_behaviour
 """
 import tempfile
@@ -61,85 +61,32 @@ class ConvergeCloseBehaviour(unittest.TestCase):
                                {"converge_reason": "LEADER_FLAT"})
         return core.IntentBuilder(core.ConfigManager(), self.ledger).build(fill).copy_size
 
-    def test_lit_sleeve_larger_than_exchange_caps_at_exchange_net(self):
-        # 5 Dec incident: sleeve short 20, exchange short 15 -> a BUY 20 converge close sends 15, not 20
+    def test_netted_leader_full_close_sends_its_own_sleeve_not_the_net(self):
+        # 5 Dec LIT: A short 20 (sleeve -20), B long 5, exchange net -15. A's full close is 20; capping at the net would
+        # leave A with a real -5 unclosed. This test stops anyone re-adding an exchange-net cap.
         self._open(WALLET_A, "LIT", "SELL", 20.0, "a20")
+        self._open(WALLET_B, "LIT", "BUY", 5.0, "b5long")
         self._set_exchange({"LIT": -15.0})
-        self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 20.0), 15.0)
-
-    def test_cap_below_sleeve_writes_visible_audit_row(self):
-        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20audit")
-        self._set_exchange({"LIT": -15.0})
-        self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
-        text = core.RECONCILIATION_CSV.read_text(encoding="utf-8") if core.RECONCILIATION_CSV.exists() else ""
-        self.assertIn("CONVERGE_CLOSE_CAPPED", text)
-        self.assertIn("LIT", text)
+        self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 20.0), 20.0)
 
     def test_sleeve_equal_to_exchange_closes_full(self):
         self._open(WALLET_A, "LIT", "SELL", 15.0, "a15")
         self._set_exchange({"LIT": -15.0})
         self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 15.0), 15.0)
 
-    def test_netted_account_owned_close_sends_sleeve_size(self):
-        # A long 10 and B short 15 on the same coin: exchange net is short 5. A's SELL 10 is an owned close and must send 10.
-        self._open(WALLET_A, "ETH", "BUY", 10.0, "a10")
-        self._open(WALLET_B, "ETH", "SELL", 15.0, "b15")
-        self._set_exchange({"ETH": -5.0})
-        self.assertAlmostEqual(self._converge_close(WALLET_A, "ETH", "SELL", 10.0), 10.0)
-
-    def test_unreadable_xyz_net_owned_close_still_sends(self):
-        # XYZ read failed: the coin is absent from the snapshot. An owned close of the sleeve must still send, sleeve-capped.
-        self._open(WALLET_A, "XYZ:GOLD", "BUY", 10.0, "x10")
-        self._set_exchange({})
-        self.assertAlmostEqual(self._converge_close(WALLET_A, "XYZ:GOLD", "SELL", 10.0), 10.0)
-
-    def test_unreadable_snapshot_keeps_sleeve_cap(self):
-        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20u")
-        if self.snapshot.exists():
-            self.snapshot.unlink()
-        self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 20.0), 20.0)
-
     def test_other_leaders_small_sleeve_caps_at_its_own_size(self):
         self._open(WALLET_B, "LIT", "SELL", 5.0, "b5")
         self._set_exchange({"LIT": -15.0})
         self.assertAlmostEqual(self._converge_close(WALLET_B, "LIT", "BUY", 20.0), 5.0)
 
+    def test_unreadable_snapshot_does_not_change_the_close(self):
+        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20u")
+        if self.snapshot.exists():
+            self.snapshot.unlink()
+        self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 20.0), 20.0)
 
-    def test_capped_close_does_not_mark_fill_as_rowed(self):
-        # the sender relies on a fill staying unrowed for its own terminal row: the cap audit must not mark it rowed
-        marked = []
-        original = core.AuditLogWriter._note_fill_row
-        core.AuditLogWriter._note_fill_row = lambda self, fid, state="": marked.append(fid)
-        try:
-            self._open(WALLET_A, "LIT", "SELL", 20.0, "a20row")
-            self._set_exchange({"LIT": -15.0})
-            self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
-        finally:
-            core.AuditLogWriter._note_fill_row = original
-        self.assertEqual(marked, [], "the capped audit row must not mark the close fill as rowed")
-
-    def test_audit_io_error_never_aborts_the_close(self):
-        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20io")
-        self._set_exchange({"LIT": -15.0})
-        logged = []
-        original_append, original_log = core.append_csv, core.log_error
-
-        def broken_append(*a, **k):
-            raise OSError("disk full")
-
-        core.append_csv = broken_append
-        core.log_error = lambda context, exc: logged.append(context)
-        try:
-            size = self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
-        finally:
-            core.append_csv, core.log_error = original_append, original_log
-        self.assertAlmostEqual(size, 15.0)
-        self.assertIn("converge_close_cap_audit", logged)
-
-
-    def test_capped_close_then_not_sent_yields_exactly_one_send_terminal_row(self):
-        # end to end on the sender's fallback: a capped close, then the intent is blocked before send, must leave one
-        # SEND_TERMINAL row for that fill (the cap audit row must not hide it, and the terminal row must not be doubled).
+    def test_converge_close_then_not_sent_yields_exactly_one_send_terminal_row(self):
+        # end to end on the sender's fallback: a close blocked before send must leave one SEND_TERMINAL row for its fill
         import csv
         import dataclasses
         from types import SimpleNamespace
@@ -148,17 +95,14 @@ class ConvergeCloseBehaviour(unittest.TestCase):
         fill = core.LeaderFill("converge:e2e:LIT:1", WALLET_A, "LIT", "BUY", 2.0, 20.0, 7000, "CONVERGE", 0,
                                {"converge_reason": "LEADER_FLAT"})
         intent = core.IntentBuilder(core.ConfigManager(), self.ledger).build(fill)
-        self.assertAlmostEqual(intent.copy_size, 15.0)
+        self.assertAlmostEqual(intent.copy_size, 20.0)
         blocked = dataclasses.replace(intent, decision="BLOCKED_OFF", reason="wallet OFF")
         owner = next(c for c in vars(core).values() if isinstance(c, type) and "_append_send_terminal" in vars(c))
-        audit = core.AuditLogWriter()
-        owner._append_send_terminal(SimpleNamespace(audit=audit), fill, blocked, "INTENT_NOT_SEND_ALLOWED")
+        owner._append_send_terminal(SimpleNamespace(audit=core.AuditLogWriter()), fill, blocked, "INTENT_NOT_SEND_ALLOWED")
         with open(core.RECONCILIATION_CSV, encoding="utf-8", newline="") as fh:
-            rows = list(csv.DictReader(fh))
-        mine = [r for r in rows if r.get("leader_fill_id") == fill.leader_fill_id]
+            mine = [r for r in csv.DictReader(fh) if r.get("leader_fill_id") == fill.leader_fill_id]
         terminal = [r for r in mine if r.get("event") == "SEND_TERMINAL"]
         self.assertEqual(len(terminal), 1, f"want exactly one SEND_TERMINAL row, got {[r.get('event') for r in mine]}")
-        self.assertTrue(any(r.get("event") == "CONVERGE_CLOSE_CAPPED" for r in mine))
 
 
 if __name__ == "__main__":

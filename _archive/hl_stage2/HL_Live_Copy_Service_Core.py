@@ -4458,30 +4458,6 @@ class IntentBuilder:
             # A converge close is a full close of the engine sleeve by construction: the leader is flat or already on the
             # other side, so there is no reduction fraction to establish. Closes are never blocked for a missing fraction.
             copy_size = min(abs(before), round(abs(fill.size), 8))
-            exchange_positions, exchange_reason = SenderGateway._persisted_exchange_positions()
-            exchange_key = canonical_coin_key(coin)
-            if not exchange_reason and exchange_key in exchange_positions:
-                # Cap by the exchange net only when it is positively known and on the sleeve's side (LIT 0xa1d4: sleeve -20,
-                # exchange -15 caps at 15). Netting (other leaders on the other side) or an unknown net keeps the sleeve cap:
-                # a close is never sized to 0 here, because a legitimate owned close must still go out.
-                exchange_net = fnum(exchange_positions[exchange_key], 0.0)
-                if abs(exchange_net) > POSITION_EPSILON and exchange_net * before > 0:
-                    if abs(exchange_net) + POSITION_EPSILON < copy_size:
-                        # the exchange holds less than the sleeve asks to close: never silent, leave a visible audit row
-                        # written directly, not via append_reconciliation: that marks the fill as rowed, which would hide a
-                        # later block of this close. An IO error here is logged and never aborts the close intent.
-                        try:
-                            now_ms = utc_now_ms()
-                            append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, {
-                                "created_at": utc_now_iso(), "created_at_ms": now_ms, "event": "CONVERGE_CLOSE_CAPPED",
-                                "status": "CAPPED", "leader_wallet": wallet, "leader_fill_id": fill.leader_fill_id,
-                                "coin": coin, "manual_net": before, "exchange_net": exchange_net,
-                                "action": "CAPPED_TO_EXCHANGE_NET",
-                                "notes": (f"sleeve {before} vs exchange {exchange_net}: close capped at {abs(exchange_net)} "
-                                          f"(requested {copy_size}); the sleeve held more than the exchange")})
-                        except Exception as exc:
-                            log_error("converge_close_cap_audit", exc)
-                    copy_size = min(copy_size, abs(exchange_net))
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
