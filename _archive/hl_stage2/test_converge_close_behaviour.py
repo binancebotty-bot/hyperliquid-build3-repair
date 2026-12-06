@@ -137,5 +137,29 @@ class ConvergeCloseBehaviour(unittest.TestCase):
         self.assertIn("converge_close_cap_audit", logged)
 
 
+    def test_capped_close_then_not_sent_yields_exactly_one_send_terminal_row(self):
+        # end to end on the sender's fallback: a capped close, then the intent is blocked before send, must leave one
+        # SEND_TERMINAL row for that fill (the cap audit row must not hide it, and the terminal row must not be doubled).
+        import csv
+        import dataclasses
+        from types import SimpleNamespace
+        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20e2e")
+        self._set_exchange({"LIT": -15.0})
+        fill = core.LeaderFill("converge:e2e:LIT:1", WALLET_A, "LIT", "BUY", 2.0, 20.0, 7000, "CONVERGE", 0,
+                               {"converge_reason": "LEADER_FLAT"})
+        intent = core.IntentBuilder(core.ConfigManager(), self.ledger).build(fill)
+        self.assertAlmostEqual(intent.copy_size, 15.0)
+        blocked = dataclasses.replace(intent, decision="BLOCKED_OFF", reason="wallet OFF")
+        owner = next(c for c in vars(core).values() if isinstance(c, type) and "_append_send_terminal" in vars(c))
+        audit = core.AuditLogWriter()
+        owner._append_send_terminal(SimpleNamespace(audit=audit), fill, blocked, "INTENT_NOT_SEND_ALLOWED")
+        with open(core.RECONCILIATION_CSV, encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        mine = [r for r in rows if r.get("leader_fill_id") == fill.leader_fill_id]
+        terminal = [r for r in mine if r.get("event") == "SEND_TERMINAL"]
+        self.assertEqual(len(terminal), 1, f"want exactly one SEND_TERMINAL row, got {[r.get('event') for r in mine]}")
+        self.assertTrue(any(r.get("event") == "CONVERGE_CLOSE_CAPPED" for r in mine))
+
+
 if __name__ == "__main__":
     unittest.main()

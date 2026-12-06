@@ -2822,6 +2822,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "missed_terminal_rows": hard_copy_missed_terminal_rows[-25:],
             "historical_unresolved_active_red_count": len(historical_unresolved_active_red),
             "historical_unresolved_active_red_rows": historical_unresolved_active_red[-25:],
+            "historical_unresolved_active_red_rows_all": historical_unresolved_active_red,  # full list for the Clear control
         },
         "reasons": reasons,
         "pending_grace_ms": pending_grace_ms,
