@@ -128,6 +128,13 @@ APPEND_ONLY_DIR = AUDIT_DIR / "append_only"
 LIVE_CONFIG_FILE = AUDIT_DIR / "live_config.json"
 SERVICE_STATE_FILE = AUDIT_DIR / "live_service_state.json"
 _CYCLE_MS_RECENT: List[int] = []  # per-cycle wall time in ms, rolling; written as cycle_ms_* in the service state
+
+
+def _cycle_ms_stats(samples: List[int]) -> Dict[str, int]:
+    if not samples:
+        return {"cycle_ms_max": 0, "cycle_ms_p95": 0, "cycle_ms_samples": 0}
+    s = sorted(samples)
+    return {"cycle_ms_max": s[-1], "cycle_ms_p95": s[(95 * len(s) + 99) // 100 - 1], "cycle_ms_samples": len(s)}  # nearest rank
 CORE_RUNTIME_STATE_FILE = AUDIT_DIR / "clean_core_runtime_state.json"
 # the copy thread's cursor and lag record (run 5): a few KB, so each poll no longer re-reads and rewrites the
 # multi-MB runtime state (its de-dup sets) and holds the file lock that every audit append waits for
@@ -10240,9 +10247,7 @@ class ServiceStateWriter:
             "config_path": str(LIVE_CONFIG_FILE.resolve()),
             **asdict(summary),
             "cycle_time_budget_exceeded": summary.budget_exceeded,
-            "cycle_ms_max": max(_CYCLE_MS_RECENT, default=0),
-            "cycle_ms_p95": sorted(_CYCLE_MS_RECENT)[int(0.95 * (len(_CYCLE_MS_RECENT) - 1))] if _CYCLE_MS_RECENT else 0,
-            "cycle_ms_samples": len(_CYCLE_MS_RECENT),
+            **_cycle_ms_stats(_CYCLE_MS_RECENT),
             "budget_exceeded_note": "cycle_timing_only — not a financial cap; applies no order blocks",
             "effective_global_controls": _eff_gc,
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},

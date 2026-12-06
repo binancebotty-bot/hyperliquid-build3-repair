@@ -1214,6 +1214,7 @@ def _integrity_clear_open(integrity_status: Dict[str, Any]) -> Dict[str, Any]:
     unlisted_active = max(0, inum(counts.get("ACTIVE_RED")) - listed_active)
     acked_active = listed_active - len(state["active_unacked"])
     return {"rows": rows, "active_unacked_count": len(state["active_unacked"]) + unlisted_active,
+            "listed_active_unacked_count": len(state["active_unacked"]), "unlisted_active_count": unlisted_active,
             "acknowledged_active_count": acked_active, "historical_open": state["historical_open"]}
 
 
@@ -1277,7 +1278,8 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     ws = ws if isinstance(ws, dict) else {}
     ws_status = str(ws.get("ws_status") or "").upper()
     ws_degraded = ws_status not in {"", "WS_DISABLED", "WS_STARTING", "WS_OK"}
-    ws_dead = ws_degraded and not ws.get("socket_open") and now_ms - inum(ws.get("last_pong_ms")) > int(fnum(os.getenv("HL_SCREEN_WS_DEAD_MS"), 120_000))
+    # no pong for 2 min (socket down or stalled): red; a stall shorter than that is amber (WS_DEGRADED from the core)
+    ws_dead = ws_degraded and now_ms - inum(ws.get("last_pong_ms")) > int(fnum(os.getenv("HL_SCREEN_WS_DEAD_MS"), 120_000))
     clr = _integrity_clear_open(integrity_status)  # what is still open after the operator's clears
     level, text, ack_fp = "green", "Healthy", ""
     beat = inum(st.get("last_state_write_ms") or st.get("created_at_ms"))
@@ -1305,8 +1307,10 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     elif clr["active_unacked_count"] > 0:
         # an active red row is a live fault: red until the operator acknowledges it with a typed reason (audit-only;
         # nothing is sent or cleared by that). A new unacknowledged active red always raises it again
-        total_red = clr["active_unacked_count"]
-        level, text = "red", f"Action needed: {total_red} active red not yet acknowledged (see integrity check on the Reconciliation tab)"
+        # the number counts rows the page lists; rows the engine counts but does not list stay red and are named as such
+        listed_red, unlisted_red = clr["listed_active_unacked_count"], clr["unlisted_active_count"]
+        more = f", plus {unlisted_red} more the Reconciliation page does not list" if unlisted_red > 0 else ""
+        level, text = "red", f"Action needed: {listed_red} active red not yet acknowledged{more} (see integrity check on the Reconciliation tab)"
     elif clr["historical_open"] > 0:
         # a red from before the last restart stays visible until the operator clears it, so a restart cannot make it vanish
         level, text = "red", f"Action needed: {clr['historical_open']} historical red from before the restart not yet cleared (see Reconciliation tab)"

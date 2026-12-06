@@ -81,6 +81,12 @@ def main() -> int:
     ws_dead = m._build_health_summary(st, integ({}), now_ms=now,
                                       ws={"ws_status": "WS_DEGRADED", "socket_open": False, "last_pong_ms": now - 600_000})
     check("F4_ws_dead_past_window_is_red", ws_dead["level"] == "red", ws_dead["text"])
+    stall_amber = m._build_health_summary(st, integ({}), now_ms=now,
+                                          ws={"ws_status": "WS_DEGRADED", "socket_open": True, "last_pong_ms": now - 60_000})
+    check("F4_stalled_pong_60s_is_amber", stall_amber["level"] == "amber", stall_amber["text"])
+    stall_red = m._build_health_summary(st, integ({}), now_ms=now,
+                                        ws={"ws_status": "WS_DEGRADED", "socket_open": True, "last_pong_ms": now - 150_000})
+    check("F4_stalled_pong_150s_is_red", stall_red["level"] == "red", stall_red["text"])
     ws_start = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_STARTING", "socket_open": False})
     check("F4_ws_startup_grace_stays_green", ws_start["level"] == "green", ws_start["text"])
     ws_ok = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_OK", "socket_open": True, "last_pong_ms": now})
@@ -118,6 +124,24 @@ def main() -> int:
     check("F6_pong_stalled_socket_is_not_ok", grade() != "WS_OK", grade())
     ws._last_pong_ms = now - 5_000
     check("F6_pong_recovered_clears", grade() == "WS_OK", grade())
+
+    # F7. Cycle stats: empty gives zeros; nearest-rank p95; a failing service-state writer never fails a cycle
+    check("F7_empty_cycle_stats_are_zero", c._cycle_ms_stats([]) == {"cycle_ms_max": 0, "cycle_ms_p95": 0, "cycle_ms_samples": 0},
+          c._cycle_ms_stats([]))
+    s4 = c._cycle_ms_stats([10, 20, 30, 1000])
+    check("F7_cycle_stats_max_and_p95", s4["cycle_ms_max"] == 1000 and s4["cycle_ms_p95"] == 1000 and s4["cycle_ms_samples"] == 4, s4)
+    s20 = c._cycle_ms_stats(list(range(1, 21)))
+    check("F7_cycle_p95_nearest_rank_of_20", s20["cycle_ms_p95"] == 19, s20)
+    worker = c._LatestStatusWriteWorker("proof-writer")
+    seen = []
+    worker.report_failure = lambda exc: seen.append(type(exc).__name__)
+
+    def failing_writer():
+        raise OSError("disk full")
+
+    worker.submit(failing_writer)  # would raise here if the worker let the error out
+    worker.join_until(time.monotonic() + 5)
+    check("F7_failing_writer_reported_as_failure", seen == ["OSError"], seen)
 
     failures = [r for r in RESULTS if not r[1]]
     print("TOTAL=%d FAILED=%d" % (len(RESULTS), len(failures)))
