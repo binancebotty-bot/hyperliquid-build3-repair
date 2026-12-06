@@ -26,14 +26,27 @@ RESTART_BACKOFF_S = 15
 CHECK_INTERVAL_S = 15
 ENGINE_SCRIPT = "HL_Live_Copy_Service_Core.py"
 
-def interpreters() -> Tuple[str, str]:
-    """Absolute pythonw.exe and python.exe taken from the folder of the interpreter running this supervisor.
-    Nothing is hard-coded to a user profile, and scheduled tasks need no PATH."""
-    exe = Path(sys.executable).resolve()
+def interpreters(exe: Optional[Path] = None) -> Tuple[str, str]:
+    """Absolute pythonw.exe and python.exe taken from the folder of the interpreter running this supervisor
+    (or the given one). Nothing is hard-coded to a user profile, and scheduled tasks need no PATH."""
+    exe = Path(exe or sys.executable).resolve()
     pyw, py = exe.parent / "pythonw.exe", exe.parent / "python.exe"
     if not (pyw.exists() and py.exists()):
         raise RuntimeError("pythonw.exe/python.exe not found next to %s" % exe)
     return str(pyw), str(py)
+
+
+def resolve_or_alarm(state_dir: Path, exe: Optional[Path] = None) -> Optional[Tuple[str, str]]:
+    """Interpreter resolution that can never fail silently: on failure it writes an audit row and a sticky alarm,
+    and returns None so the caller exits non-zero."""
+    try:
+        pyw, py = interpreters(exe)
+    except RuntimeError as exc:
+        audit(state_dir / "supervisor_audit.jsonl", {"action": "INTERPRETERS_MISSING", "error": str(exc)})
+        set_alarm(state_dir / "alarm.json", "supervisor", "interpreters missing: " + str(exc))
+        return None
+    audit(state_dir / "supervisor_audit.jsonl", {"action": "INTERPRETERS", "pythonw": pyw, "python": py})
+    return pyw, py
 
 
 def engine_argv(pythonw: str) -> List[str]:
@@ -318,8 +331,11 @@ def main() -> int:
     if mutex is None:
         print("another supervisor is running; exiting")
         return 0
-    pyw, py = interpreters()
-    audit(state_dir / "supervisor_audit.jsonl", {"action": "INTERPRETERS", "pythonw": pyw, "python": py})
+    resolved = resolve_or_alarm(state_dir)
+    if resolved is None:
+        release_singleton(mutex)
+        return 3  # non-zero: the scheduled task shows the failure, and the alarm file is in place
+    pyw, py = resolved
     services = [
         Service("engine", engine_argv(pyw), str(code_dir), str(state_dir / "engine.pid"), max_per_hour=3),
         Service("ui", ui_argv(py), str(code_dir), str(state_dir / "ui.pid"), max_per_hour=12),

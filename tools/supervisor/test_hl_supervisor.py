@@ -145,6 +145,28 @@ class InterpreterPaths(unittest.TestCase):
         self.assertEqual(hs.ui_argv(py)[0], py)
 
 
+class InterpreterFailureIsVisible(unittest.TestCase):
+    def test_missing_interpreter_raises_for_an_explicit_path(self):
+        with self.assertRaises(RuntimeError):
+            hs.interpreters(Path(tempfile.gettempdir()) / "no_such_folder_hl" / "python.exe")
+
+    def test_missing_interpreter_writes_audit_row_and_sticky_alarm_then_returns_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            got = hs.resolve_or_alarm(state, Path(d) / "missing" / "python.exe")
+            self.assertIsNone(got)
+            rows = [json.loads(l) for l in (state / "supervisor_audit.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[-1]["action"], "INTERPRETERS_MISSING")
+            self.assertTrue((state / "alarm.json").exists())  # sticky: a human must clear it
+
+    def test_present_interpreters_return_pair_and_write_no_alarm(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            got = hs.resolve_or_alarm(state, Path(sys.executable))
+            self.assertIsNotNone(got)
+            self.assertFalse((state / "alarm.json").exists())
+
+
 class AdoptRunningService(unittest.TestCase):
     def test_running_ui_is_adopted_not_started_twice(self):
         rows = [(41, "python.exe -m uvicorn HL_Copy_App_SSOT:app --host 127.0.0.1 --port 8000")]
