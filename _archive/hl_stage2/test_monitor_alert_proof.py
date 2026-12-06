@@ -64,12 +64,27 @@ def main() -> int:
     check("F3_sender_key_block_visible_on_banner", burst["level"] == "red", burst["text"])
     cleared = health(st)
     check("F3_send_block_clears_on_recovery", cleared["level"] == "green", cleared["text"])
-    rej = health(dict(st, send_rejects_last_5min=25, send_block_reason="SYMBOL_REJECT_CIRCUIT"))
-    check("F3_reject_burst_raises_banner_alert", rej["level"] in {"red", "amber"}, rej["text"])
+    def rejects(n, cat="SIZE_OR_NOTIONAL_REJECTED"):
+        return [{"status": "ORDER_REJECTED", "reject_category": cat, "created_at_ms": now - 1000} for _ in range(n)]
+
+    rej = m._build_health_summary(st, integ({}), now_ms=now, send_attempts=rejects(25))
+    check("F3_reject_burst_raises_banner_alert", rej["level"] == "amber" and "rejected" in rej["text"], rej["text"])
+    ioc = m._build_health_summary(st, integ({}), now_ms=now, send_attempts=rejects(25, "IOC_NO_IMMEDIATE_MATCH"))
+    check("F3_ioc_no_match_rejects_stay_green", ioc["level"] == "green", ioc["text"])
+    old = [dict(r, created_at_ms=now - 900_000) for r in rejects(25)]
+    check("F3_reject_burst_clears_outside_window", m._build_health_summary(st, integ({}), now_ms=now, send_attempts=old)["level"] == "green", "")
 
     # F4. Dead / unhealthy websocket feed reaches the banner?
-    ws_deg = health(dict(st, ws_status="WS_DEGRADED", ws_enabled=True))
-    check("F4_ws_degraded_reaches_banner", ws_deg["level"] in {"red", "amber"}, ws_deg["text"])
+    ws_deg = m._build_health_summary(st, integ({}), now_ms=now,
+                                     ws={"ws_status": "WS_DEGRADED", "socket_open": True, "last_pong_ms": now - 1000})
+    check("F4_ws_degraded_reaches_banner", ws_deg["level"] == "amber" and "websocket" in ws_deg["text"], ws_deg["text"])
+    ws_dead = m._build_health_summary(st, integ({}), now_ms=now,
+                                      ws={"ws_status": "WS_DEGRADED", "socket_open": False, "last_pong_ms": now - 600_000})
+    check("F4_ws_dead_past_window_is_red", ws_dead["level"] == "red", ws_dead["text"])
+    ws_start = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_STARTING", "socket_open": False})
+    check("F4_ws_startup_grace_stays_green", ws_start["level"] == "green", ws_start["text"])
+    ws_ok = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_OK", "socket_open": True, "last_pong_ms": now})
+    check("F4_ws_ok_is_green", ws_ok["level"] == "green", ws_ok["text"])
 
     # F5. Account / position mismatch
     pa_bad = {"exchange_manual_mismatches": [{"coin": "XYZ", "manual": 0.3}]}
