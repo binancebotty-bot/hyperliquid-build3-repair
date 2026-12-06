@@ -761,7 +761,22 @@ LIVE_FILL_FIELDS = [
     "sleeve_id", "position_id", "coin", "side", "fill_price", "fill_size", "fill_notional",
     "fee", "source", "exchange_hash", "exchange_order_id", "ledger_action", "wallet_position_before",
     "wallet_position_after", "coin_net_after", "notes",
+    "leader_fill_timestamp_ms", "leader_ws_received_ms", "live_fill_written_ms", "leader_to_live_fill_ms",
 ]
+
+
+def leader_timing_columns(fill: Any, written_ms: int) -> Dict[str, Any]:
+    """Latency audit only: the leader fill's own timestamp and websocket receipt, and the lag to this live_fills row.
+    Blank (never a guessed value) when the fill has no leader timestamp. Never read for a decision."""
+    ts = int(fnum(getattr(fill, "timestamp_ms", 0), 0))
+    recv = int(fnum(getattr(fill, "ws_received_ms", 0), 0))
+    lag = int(written_ms) - ts if ts > 0 else ""
+    return {
+        "leader_fill_timestamp_ms": ts if ts > 0 else "",
+        "leader_ws_received_ms": recv if recv > 0 else "",
+        "live_fill_written_ms": int(written_ms),
+        "leader_to_live_fill_ms": lag,
+    }
 
 RECONCILIATION_FIELDS = [
     "created_at", "created_at_ms", "event", "status", "leader_wallet", "leader_fill_id", "intent_id",
@@ -9370,6 +9385,7 @@ class CopyFillMatcher:
             "created_at": utc_now_iso(),
             "created_at_ms": utc_now_ms(),
             "copy_fill_id": copy_id,
+            **leader_timing_columns(synthetic_intent.fill, utc_now_ms()),
             "intent_id": synthetic_intent.intent_id,
             "leader_fill_id": synthetic_intent.fill.leader_fill_id,
             "leader_wallet": synthetic_intent.fill.leader_wallet,
@@ -9857,6 +9873,7 @@ class CopyFillMatcher:
             "created_at": utc_now_iso(),
             "created_at_ms": utc_now_ms(),
             "copy_fill_id": copy_id,
+            **leader_timing_columns(intent.fill, utc_now_ms()),
             "intent_id": intent.intent_id,
             "leader_fill_id": intent.fill.leader_fill_id,
             "leader_wallet": intent.fill.leader_wallet,
