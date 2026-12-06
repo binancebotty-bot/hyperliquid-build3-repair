@@ -234,7 +234,13 @@ def main() -> None:
     env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env")})
     r = subprocess.run([sys.executable, "HL_Live_Copy_Service_Core.py", "--once"], cwd=str(HERE), env=env,
                        capture_output=True, text=True, timeout=180)
-    check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr, r.stderr[-300:])
+    w2_ok = r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr
+    if not w2_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in r.stderr:
+        # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
+        # Reported as ENV_BLOCKED, not PASS or FAIL, and not counted in the total.
+        print("RESULT::W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
+    else:
+        check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", w2_ok, r.stderr[-300:])
     config(all_wallets=wallets(11))
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.run_cycle(use_source_csv=False)

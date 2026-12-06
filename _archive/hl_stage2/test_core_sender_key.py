@@ -216,8 +216,12 @@ def main() -> None:
             refused = str(exc)
         finally:
             sys.argv = argv
-        check("K5_ENGINE_REFUSES_TO_START", refused.startswith("SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK")
-              and FAKE_KEY[2:] not in refused, refused)
+        k5_ok = refused.startswith("SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK") and FAKE_KEY[2:] not in refused
+        if not k5_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in refused:
+            # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
+            print("RESULT::K5_ENGINE_REFUSES_TO_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
+        else:
+            check("K5_ENGINE_REFUSES_TO_START", k5_ok, refused)
     finally:
         c.HLAccount = saved_acct
         for k in ("HL_LIVE_HL_PRIVATE_KEY", "HL_LIVE_HL_ACCOUNT_ADDRESS"):
