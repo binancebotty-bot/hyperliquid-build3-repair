@@ -4450,6 +4450,13 @@ class IntentBuilder:
                 # a close is never sized to 0 here, because a legitimate owned close must still go out.
                 exchange_net = fnum(exchange_positions[exchange_key], 0.0)
                 if abs(exchange_net) > POSITION_EPSILON and exchange_net * before > 0:
+                    if abs(exchange_net) + POSITION_EPSILON < copy_size:
+                        # the exchange holds less than the sleeve asks to close: never silent, leave a visible audit row
+                        AuditLogWriter().append_reconciliation(
+                            "CONVERGE_CLOSE_CAPPED", "CAPPED", leader_wallet=wallet, leader_fill_id=fill.leader_fill_id,
+                            coin=coin, manual_net=before, exchange_net=exchange_net, action="CAPPED_TO_EXCHANGE_NET",
+                            notes=(f"sleeve {before} vs exchange {exchange_net}: close capped at {abs(exchange_net)} "
+                                   f"(requested {copy_size}); the sleeve held more than the exchange"))
                     copy_size = min(copy_size, abs(exchange_net))
             copy_notional = copy_size * fill.price
         elif lifecycle == "EXIT":

@@ -23,7 +23,7 @@ class ConvergeCloseBehaviour(unittest.TestCase):
             "BASE_DIR": tmp, "ENGINE_OUTPUT_DIR": tmp / "out", "AUDIT_DIR": audit, "APPEND_ONLY_DIR": audit / "append_only",
             "LIVE_CONFIG_FILE": audit / "live_config.json", "EXCHANGE_ACCOUNT_SNAPSHOT_FILE": audit / "exchange_account_snapshot.json",
             "MANUAL_WALLETS_FILE": tmp / "manual_wallets.txt", "WALLET_GATE_FILE": tmp / "wallet_gate.json",
-            "UI_STATE_FILE": tmp / "ui_state.json",
+            "UI_STATE_FILE": tmp / "ui_state.json", "RECONCILIATION_CSV": audit / "append_only" / "reconciliation.csv",
         }
         self._saved = {}
         for name, value in overrides.items():
@@ -66,6 +66,14 @@ class ConvergeCloseBehaviour(unittest.TestCase):
         self._open(WALLET_A, "LIT", "SELL", 20.0, "a20")
         self._set_exchange({"LIT": -15.0})
         self.assertAlmostEqual(self._converge_close(WALLET_A, "LIT", "BUY", 20.0), 15.0)
+
+    def test_cap_below_sleeve_writes_visible_audit_row(self):
+        self._open(WALLET_A, "LIT", "SELL", 20.0, "a20audit")
+        self._set_exchange({"LIT": -15.0})
+        self._converge_close(WALLET_A, "LIT", "BUY", 20.0)
+        text = core.RECONCILIATION_CSV.read_text(encoding="utf-8") if core.RECONCILIATION_CSV.exists() else ""
+        self.assertIn("CONVERGE_CLOSE_CAPPED", text)
+        self.assertIn("LIT", text)
 
     def test_sleeve_equal_to_exchange_closes_full(self):
         self._open(WALLET_A, "LIT", "SELL", 15.0, "a15")
