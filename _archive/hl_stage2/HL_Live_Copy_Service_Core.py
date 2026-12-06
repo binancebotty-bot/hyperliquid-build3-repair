@@ -36,6 +36,10 @@ import math
 import os
 import re
 import queue
+try:  # keep-alive pool helpers; a missing module only means cold connections, never a failed start
+    import connection_warm
+except Exception:  # pragma: no cover
+    connection_warm = None
 import signal
 import sys
 import threading
@@ -7583,7 +7587,18 @@ class SenderGateway:
             if perp_dexs is not None:
                 exchange_kwargs["perp_dexs"] = perp_dexs
             self._exchange_cache[cache_key] = Exchange(account, **exchange_kwargs)
+            if connection_warm is not None:  # keep-alive pool: a send reuses a warm connection, never queues on one
+                connection_warm.tune_session(self._exchange_cache[cache_key].session)
+                connection_warm.tune_session(self._exchange_cache[cache_key].info.session)
         return self._exchange_cache[cache_key]
+
+    def _start_connection_warmer(self, exchange: Any, base_url: str) -> None:
+        """Keeps 4 keep-alive connections to the info endpoint open on the exchange session. Read-only posts, own
+        daemon thread: never on the send path, never an /exchange post (a retried order must not happen)."""
+        if connection_warm is None or getattr(self, "_conn_warmer", None) is not None:
+            return
+        self._conn_warmer = connection_warm.ConnectionWarmer(exchange.session, base_url + "/info", 4, interval_s=20.0)
+        self._conn_warmer.start()
 
     def warm_symbol_cache(self) -> None:
         self._fetch_core_meta()
@@ -7604,7 +7619,8 @@ class SenderGateway:
             if base_url.endswith("/exchange"):
                 base_url = base_url[:-len("/exchange")]
             account_address = os.getenv("HL_LIVE_HL_ACCOUNT_ADDRESS", "").strip() or None
-            self._get_exchange_client(HLAccount, HLExchange, private_key, base_url, account_address, None)
+            main_exchange = self._get_exchange_client(HLAccount, HLExchange, private_key, base_url, account_address, None)
+            self._start_connection_warmer(main_exchange, base_url)
             dex_sets: set[Tuple[str, ...]] = set()
             for item in self._meta_cache.values():
                 if not isinstance(item, dict):
