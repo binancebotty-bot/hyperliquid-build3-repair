@@ -127,6 +127,14 @@ APPEND_ONLY_DIR = AUDIT_DIR / "append_only"
 
 LIVE_CONFIG_FILE = AUDIT_DIR / "live_config.json"
 SERVICE_STATE_FILE = AUDIT_DIR / "live_service_state.json"
+_CYCLE_MS_RECENT: List[int] = []  # per-cycle wall time in ms, rolling; written as cycle_ms_* in the service state
+
+
+def _cycle_ms_stats(samples: List[int]) -> Dict[str, int]:
+    if not samples:
+        return {"cycle_ms_max": 0, "cycle_ms_p95": 0, "cycle_ms_samples": 0}
+    s = sorted(samples)
+    return {"cycle_ms_max": s[-1], "cycle_ms_p95": s[(95 * len(s) + 99) // 100 - 1], "cycle_ms_samples": len(s)}  # nearest rank
 CORE_RUNTIME_STATE_FILE = AUDIT_DIR / "clean_core_runtime_state.json"
 # the copy thread's cursor and lag record (run 5): a few KB, so each poll no longer re-reads and rewrites the
 # multi-MB runtime state (its de-dup sets) and holds the file lock that every audit append waits for
@@ -9049,6 +9057,9 @@ class WSManager:
         any_ack_or_msg = bool(self._subscribed) or any(int(v) > 0 for v in self.last_msg_ms.values())
         subscribe_pending = bool(socket_open and not any_ack_or_msg and self._socket_opened_at_ms
                                  and (now - self._socket_opened_at_ms) > sub_grace_ms)
+        # a socket that is open but has not answered our app ping for 2 heartbeats is a silent dead feed, not WS_OK
+        pong_stalled = bool(socket_open and self._last_ping_ms
+                            and now - max(self._last_pong_ms, self._socket_opened_at_ms) > 2 * self._heartbeat_interval * 1000)
         wallets: Dict[str, Any] = {}
         stale_count = 0
         for w in self.wallets:
@@ -9085,6 +9096,8 @@ class WSManager:
         elif subscribe_pending:
             # R0: socket open but no wallet acked or delivered a message within the bound.
             ws_status, worst_grade = "WS_DEGRADED", "DEGRADED"
+        elif pong_stalled:
+            ws_status, worst_grade = "WS_DEGRADED", "DEGRADED"
         elif socket_open and stale_count == 0:
             ws_status, worst_grade = "WS_OK", "OK"
         elif socket_open and stale_count > 0:
@@ -9112,6 +9125,8 @@ class WSManager:
             "last_socket_error": self._last_socket_error,
             "last_ping_ms": self._last_ping_ms,
             "last_pong_ms": self._last_pong_ms,
+            "pong_stalled": pong_stalled,
+            "socket_opened_at_ms": self._socket_opened_at_ms,
         }
         payload = {"created_at": utc_now_iso(), "created_at_ms": now, "ws_summary": summary, "wallets": wallets}
         atomic_write_json(LIVE_WS_HEALTH_FILE, payload)
@@ -10233,6 +10248,7 @@ class ServiceStateWriter:
             "config_path": str(LIVE_CONFIG_FILE.resolve()),
             **asdict(summary),
             "cycle_time_budget_exceeded": summary.budget_exceeded,
+            **_cycle_ms_stats(_CYCLE_MS_RECENT),
             "budget_exceeded_note": "cycle_timing_only — not a financial cap; applies no order blocks",
             "effective_global_controls": _eff_gc,
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},
@@ -12294,6 +12310,9 @@ class LiveCopyCore:
             summary.fatal_errors += 1
             log_error("run_cycle", exc)
         finally:
+            _cycle_ms = int((time.monotonic() - started) * 1000)
+            _CYCLE_MS_RECENT.append(_cycle_ms)
+            del _CYCLE_MS_RECENT[:-500]  # rolling window: last 500 cycles feed the max/p95 in the service state
             if time.monotonic() - started > fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0):
                 summary.budget_exceeded = True
             try:
