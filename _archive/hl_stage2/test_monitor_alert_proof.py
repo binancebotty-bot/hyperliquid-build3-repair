@@ -87,6 +87,14 @@ def main() -> int:
     stall_red = m._build_health_summary(st, integ({}), now_ms=now,
                                         ws={"ws_status": "WS_DEGRADED", "socket_open": True, "last_pong_ms": now - 150_000})
     check("F4_stalled_pong_150s_is_red", stall_red["level"] == "red", stall_red["text"])
+    # a reconnect: the old socket's pong is 10 min old, the new socket opened 30 s ago - must not be red
+    reconn = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_DEGRADED", "socket_open": True,
+                                     "last_pong_ms": now - 600_000, "socket_opened_at_ms": now - 30_000})
+    check("F4_reconnect_is_not_a_false_red", reconn["level"] == "amber", reconn["text"])
+    # an open socket whose last pong is 3 min old (opened long ago) stays red
+    stuck = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_DEGRADED", "socket_open": True,
+                                    "last_pong_ms": now - 180_000, "socket_opened_at_ms": now - 3_600_000})
+    check("F4_open_socket_pong_3min_old_stays_red", stuck["level"] == "red", stuck["text"])
     ws_start = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_STARTING", "socket_open": False})
     check("F4_ws_startup_grace_stays_green", ws_start["level"] == "green", ws_start["text"])
     ws_ok = m._build_health_summary(st, integ({}), now_ms=now, ws={"ws_status": "WS_OK", "socket_open": True, "last_pong_ms": now})

@@ -1279,7 +1279,9 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     ws_status = str(ws.get("ws_status") or "").upper()
     ws_degraded = ws_status not in {"", "WS_DISABLED", "WS_STARTING", "WS_OK"}
     # no pong for 2 min (socket down or stalled): red; a stall shorter than that is amber (WS_DEGRADED from the core)
-    ws_dead = ws_degraded and now_ms - inum(ws.get("last_pong_ms")) > int(fnum(os.getenv("HL_SCREEN_WS_DEAD_MS"), 120_000))
+    # the clock starts at the later of the last pong and this socket's open, so a reconnect is not judged by the old socket's pong
+    ws_last_alive = max(inum(ws.get("last_pong_ms")), inum(ws.get("socket_opened_at_ms")))
+    ws_dead = ws_degraded and now_ms - ws_last_alive > int(fnum(os.getenv("HL_SCREEN_WS_DEAD_MS"), 120_000))
     clr = _integrity_clear_open(integrity_status)  # what is still open after the operator's clears
     level, text, ack_fp = "green", "Healthy", ""
     beat = inum(st.get("last_state_write_ms") or st.get("created_at_ms"))
@@ -1299,7 +1301,7 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     elif records_disagree:
         level, text = "red", "Action needed: the engine's records and the exchange disagree — check the Reconciliation tab"
     elif ws_dead:
-        level, text = "red", "Action needed: the leader websocket feed is down with no reply for " + str(int((now_ms - inum(ws.get("last_pong_ms"))) / 60000)) + " min (see Leader feed)"
+        level, text = "red", "Action needed: the leader websocket feed is down with no reply for " + str(int((now_ms - ws_last_alive) / 60000)) + " min (see Leader feed)"
     elif inum(counts.get("audit_proof_missing")) > 0:
         level, text = "red", "Action needed: the engine's audit files are missing — check the state folder"
     elif st.get("entry_sends_blocked_reason"):
@@ -1309,8 +1311,11 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
         # nothing is sent or cleared by that). A new unacknowledged active red always raises it again
         # the number counts rows the page lists; rows the engine counts but does not list stay red and are named as such
         listed_red, unlisted_red = clr["listed_active_unacked_count"], clr["unlisted_active_count"]
-        more = f", plus {unlisted_red} more the Reconciliation page does not list" if unlisted_red > 0 else ""
-        level, text = "red", f"Action needed: {listed_red} active red not yet acknowledged{more} (see integrity check on the Reconciliation tab)"
+        if listed_red == 0 and unlisted_red > 0:
+            level, text = "red", f"Action needed: {unlisted_red} active red the Reconciliation page does not list"
+        else:
+            more = f", plus {unlisted_red} more the Reconciliation page does not list" if unlisted_red > 0 else ""
+            level, text = "red", f"Action needed: {listed_red} active red not yet acknowledged{more} (see integrity check on the Reconciliation tab)"
     elif clr["historical_open"] > 0:
         # a red from before the last restart stays visible until the operator clears it, so a restart cannot make it vanish
         level, text = "red", f"Action needed: {clr['historical_open']} historical red from before the restart not yet cleared (see Reconciliation tab)"

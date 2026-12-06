@@ -9126,6 +9126,7 @@ class WSManager:
             "last_ping_ms": self._last_ping_ms,
             "last_pong_ms": self._last_pong_ms,
             "pong_stalled": pong_stalled,
+            "socket_opened_at_ms": self._socket_opened_at_ms,
         }
         payload = {"created_at": utc_now_iso(), "created_at_ms": now, "ws_summary": summary, "wallets": wallets}
         atomic_write_json(LIVE_WS_HEALTH_FILE, payload)

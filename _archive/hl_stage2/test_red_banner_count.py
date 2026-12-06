@@ -42,6 +42,10 @@ check("B3_BANNER_NAMES_UNLISTED_REDS", b["level"] == "red" and "25 active red no
 b = banner(2, rows[:2])
 check("B2_BANNER_PLAIN_COUNT_WHEN_ALL_SHOWN", b["level"] == "red" and b["text"].startswith("Action needed: 2 active red"), b["text"])
 
+# B4: none of the reds are listed on the page, 3 exist: no "0 ... plus 3" wording, name the unlisted rows only
+b = banner(3, [])
+check("B4_ONLY_UNLISTED_REDS_NAMED", b["level"] == "red" and b["text"] == "Action needed: 3 active red the Reconciliation page does not list", b["text"])
+
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
 if __name__ == "__main__":
     sys.exit(1 if False in R else 0)
