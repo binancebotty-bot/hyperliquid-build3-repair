@@ -2463,8 +2463,11 @@ def build_live_integrity_status() -> Dict[str, Any]:
             elif lifecycle in {"ENTRY", "ADD"} and _resting_join_filled(row_recon):
                 classification = "VALID_BLOCKED_ALREADY_RESTING_FILLED"
                 reason = "entry blocked: the resting order it cites filled and matched a live fill"
-            elif lifecycle in {"CLOSE", "REDUCE"} and any(str(r.get("terminal_state") or "") == "PENDING_CLOSE_DEFERRED" for r in row_recon):
-                # held in the persisted pending-close balance and sent later: the designed no-send proof
+            elif lifecycle in {"CLOSE", "REDUCE"} and any(
+                    str(r.get("terminal_state") or "") == "PENDING_CLOSE_DEFERRED"
+                    and PendingCloseLedger().balance(r.get("leader_wallet"), r.get("coin")) > POSITION_EPSILON
+                    for r in row_recon):
+                # held in the persisted pending-close balance and sent later: the designed no-send proof (only while the balance is live)
                 classification = "VALID_PENDING_CLOSE_HELD"
                 reason = "close below minimum held in the pending-close balance; not dropped, sent when the balance is large enough"
             elif lifecycle in {"CLOSE", "REDUCE"} and _has_pending_exit_guard_proof(row_recon):
