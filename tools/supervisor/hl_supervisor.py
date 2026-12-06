@@ -1,11 +1,10 @@
 """Supervisor for the Hyperliquid copy engine and its UI.
 
 Restarts the engine and the UI by their exact launch command lines when they are not running.
-Rules it follows (Boss): fully detached, hidden, auto-restart after a crash or reboot, never a second engine,
-never touches keys, every restart is logged to an audit file.
+Boss's rules: fully detached and hidden, auto-restart after a crash or reboot, never a second engine,
+never touches keys, every action audited.
 
-Launch: run this file once per logon/boot via Task Scheduler (see install notes in the PR). It is a
-singleton: a second copy exits at once if the first still holds the supervisor lock.
+Run once per logon/boot from Task Scheduler. It is a singleton (named mutex): a second copy exits at once.
 """
 from __future__ import annotations
 
@@ -17,51 +16,127 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 CREATE_NO_WINDOW = 0x08000000  # alone: never combined with DETACHED_PROCESS or CREATE_NEW_CONSOLE
 STILL_ACTIVE = 259
-
-RESTART_BACKOFF_S = 15          # minimum gap between restarts of one service
-MAX_RESTARTS_PER_HOUR = 12      # beyond this the supervisor stops restarting that service and logs an alarm
+ERROR_ALREADY_EXISTS = 183
+LOG_ROTATE_BYTES = 20 * 1024 * 1024
+RESTART_BACKOFF_S = 15
 CHECK_INTERVAL_S = 15
+ENGINE_SCRIPT = "HL_Live_Copy_Service_Core.py"
+
+# Exact live engine command line (Win32_Process CommandLine, pid 24908, 2026-12-06):
+#   pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange
+ENGINE_ARGV = ["pythonw.exe", ENGINE_SCRIPT, "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
+UI_ARGV = ["python.exe", "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"]
+
+# Environment the children may inherit. Keys are never passed (the engine reads its env file itself).
+ENV_ALLOWLIST = {"PATH", "SystemRoot", "SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+                 "ProgramData", "COMPUTERNAME", "PYTHONUNBUFFERED", "PYTHONIOENCODING",
+                 "HL_LIVE_ENV_FILE", "HL_LEADER_NETWORK", "HL_FOLLOWER_NETWORK", "HL_APP_PORT", "HL_GLOBAL_LOCK_FILE"}
 
 
 @dataclass
 class Service:
     name: str
-    argv: List[str]              # exact launch command line, first element is the interpreter
+    argv: List[str]
     cwd: str
-    pid_file: str                # where the running pid is recorded
-    expect_in_cmdline: str       # substring that must be in the live process command line (guards pid reuse)
-    restarts: List[float] = field(default_factory=list)   # unix times of restarts
+    pid_file: str
+    max_per_hour: int
+    restarts: List[float] = field(default_factory=list)
     last_start: float = 0.0
+    proc: Optional[subprocess.Popen] = None
+    started_at: float = 0.0
 
 
 @dataclass
 class Action:
     service: str
-    kind: str                    # "START" | "SKIP_BACKOFF" | "SKIP_RATE_LIMIT" | "SKIP_LOCK_HELD" | "ALARM"
+    kind: str  # NONE | START | SKIP_BACKOFF | SKIP_LOCK_HELD | ALARM
     reason: str
 
 
-def decide(svc: Service, alive: bool, now: float, lock_held_by_other: bool) -> Action:
-    """Pure decision for one service. No I/O, so it can be tested without starting anything."""
+# ---------------------------------------------------------------- pure logic (tested, no I/O except the alarm file)
+
+def cmdline_matches(cmdline: str, argv: Sequence[str]) -> bool:
+    """True only if the live command line carries every flag of argv, not just the script name."""
+    text = cmdline.replace('"', " ")
+    for tok in argv[1:]:
+        if tok.startswith("--"):
+            if tok not in text.split():
+                return False
+        elif tok not in text:
+            return False
+    return True
+
+
+def set_alarm(alarm_file: Path, service: str, reason: str) -> None:
+    alarm_file.write_text(json.dumps({"service": service, "reason": reason,
+                                      "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}), encoding="utf-8")
+
+
+def clear_alarm(alarm_file: Path) -> None:
+    """Only a human runs this (or deletes the file). The supervisor never clears its own alarm."""
+    try:
+        alarm_file.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def decide(svc: Service, alive: bool, now: float, lock_held_by_other: bool,
+           alarm_file: Optional[Path] = None) -> Action:
     if alive:
         return Action(svc.name, "NONE", "running")
+    if alarm_file is not None and alarm_file.exists():
+        return Action(svc.name, "ALARM", "sticky alarm set: a human must clear it before any restart")
     if svc.name == "engine" and lock_held_by_other:
-        # The engine's own single-engine lock would refuse us anyway. Never race it.
         return Action(svc.name, "SKIP_LOCK_HELD", "another engine holds the single-engine lock")
     recent = [t for t in svc.restarts if now - t < 3600]
-    if len(recent) >= MAX_RESTARTS_PER_HOUR:
-        return Action(svc.name, "ALARM", f"{len(recent)} restarts in the last hour: not restarting, needs a human")
+    if len(recent) >= svc.max_per_hour:
+        return Action(svc.name, "ALARM", f"{len(recent)} restarts in the last hour (cap {svc.max_per_hour}): stopped, needs a human")
     if svc.last_start and now - svc.last_start < RESTART_BACKOFF_S:
         return Action(svc.name, "SKIP_BACKOFF", f"restarted {now - svc.last_start:.0f}s ago")
     return Action(svc.name, "START", "not running")
 
 
+def start_record(name: str, pid: int, reason: str) -> dict:
+    # Not proof the process is alive: the next check reports EXITED_AFTER_START if it died straight away.
+    return {"service": name, "action": "START", "pid": pid, "reason": reason, "alive_checked": False}
+
+
+def exit_record(name: str, returncode: Optional[int], started_at: float, now: float) -> dict:
+    return {"service": name, "action": "EXITED_AFTER_START", "returncode": returncode,
+            "lived_s": int(now - started_at)}
+
+
+def engine_pids_from_process_rows(rows: Sequence[Tuple[int, str]], own_pid: int) -> List[int]:
+    """Engine processes found by command line: the fallback when the holder sidecar is missing."""
+    out = []
+    for pid, cmd in rows:
+        if pid == own_pid or "hl_supervisor" in cmd:
+            continue
+        if ENGINE_SCRIPT in cmd:
+            out.append(pid)
+    return sorted(out)
+
+
+def child_env(base: dict) -> dict:
+    return {k: v for k, v in base.items() if k in ENV_ALLOWLIST}
+
+
+def rotate_if_big(path: Path, max_bytes: int = LOG_ROTATE_BYTES) -> None:
+    try:
+        if path.stat().st_size > max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except FileNotFoundError:
+        pass
+
+
+# ---------------------------------------------------------------- Windows I/O
+
 def _is_alive(pid: int) -> bool:
-    if pid <= 0:
+    if pid <= 0 or os.name != "nt":
         return False
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -76,12 +151,25 @@ def _is_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-def _cmdline(pid: int) -> str:
+def _process_rows() -> List[Tuple[int, str]]:
     out = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-         f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"],
-        capture_output=True, text=True, timeout=20, creationflags=CREATE_NO_WINDOW)
-    return out.stdout.strip()
+         "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
+        capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW).stdout
+    try:
+        data = json.loads(out) if out.strip() else []
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    return [(int(r["ProcessId"]), r.get("CommandLine") or "") for r in data if r.get("ProcessId") is not None]
+
+
+def _cmdline_of(pid: int) -> str:
+    for p, cmd in _process_rows():
+        if p == pid:
+            return cmd
+    return ""
 
 
 def service_alive(svc: Service) -> bool:
@@ -89,30 +177,51 @@ def service_alive(svc: Service) -> bool:
         pid = int(Path(svc.pid_file).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return False
-    if not _is_alive(pid):
-        return False
-    return svc.expect_in_cmdline in _cmdline(pid)
+    return _is_alive(pid) and cmdline_matches(_cmdline_of(pid), svc.argv)
 
 
 def lock_holder_alive(lock_file: Path) -> bool:
-    """The engine publishes its holder as JSON next to the byte-locked lock file: <lock>.holder.json {"pid": N, ...}."""
+    """Holder sidecar first (<lock>.holder.json, written after the lock is taken). If it is missing or dead,
+    fall back to any live engine process found by command line, so a sidecar gap never starts a second engine."""
     holder = lock_file.with_name(lock_file.name + ".holder.json")
     try:
         pid = int(json.loads(holder.read_text(encoding="utf-8")).get("pid", 0))
+        if _is_alive(pid):
+            return True
     except (OSError, ValueError, TypeError, AttributeError):
-        return False
-    return _is_alive(pid)
+        pass
+    return bool(engine_pids_from_process_rows(_process_rows(), own_pid=os.getpid()))
 
 
-def start(svc: Service, log_dir: Path) -> int:
+def acquire_singleton(name: str):
+    if os.name != "nt":
+        return object()  # no-op off Windows: the supervisor is only deployed on Windows
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None
+    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def release_singleton(handle) -> None:
+    if os.name == "nt" and handle:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def start(svc: Service, log_dir: Path) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
-    out = open(log_dir / f"{svc.name}.stdout.log", "ab")
-    err = open(log_dir / f"{svc.name}.stderr.log", "ab")
-    proc = subprocess.Popen(
-        svc.argv, cwd=svc.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-        creationflags=CREATE_NO_WINDOW, close_fds=True)
+    outp, errp = log_dir / f"{svc.name}.stdout.log", log_dir / f"{svc.name}.stderr.log"
+    rotate_if_big(outp)
+    rotate_if_big(errp)
+    with open(outp, "ab") as out, open(errp, "ab") as err:  # parent's copies close here; the child keeps its own
+        proc = subprocess.Popen(svc.argv, cwd=svc.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                env=child_env(dict(os.environ)), creationflags=CREATE_NO_WINDOW, close_fds=True)
     Path(svc.pid_file).write_text(str(proc.pid), encoding="utf-8")
-    return proc.pid
+    svc.proc = proc
+    svc.started_at = time.time()
 
 
 def audit(audit_file: Path, record: dict) -> None:
@@ -123,43 +232,47 @@ def audit(audit_file: Path, record: dict) -> None:
 
 def run_forever(services: List[Service], lock_file: Path, state_dir: Path) -> None:
     audit_file = state_dir / "supervisor_audit.jsonl"
+    alarm_file = state_dir / "alarm.json"
     while True:
         lock_other = lock_holder_alive(lock_file)
         for svc in services:
+            if svc.proc is not None and svc.proc.poll() is not None:
+                audit(audit_file, exit_record(svc.name, svc.proc.returncode, svc.started_at, time.time()))
+                svc.proc = None
             alive = service_alive(svc)
-            act = decide(svc, alive, time.time(), lock_other and svc.name == "engine")
+            act = decide(svc, alive, time.time(), lock_other and svc.name == "engine", alarm_file)
             if act.kind in ("NONE", "SKIP_BACKOFF"):
                 continue
             if act.kind == "START":
-                pid = start(svc, state_dir / "logs")
+                start(svc, state_dir / "logs")
                 now = time.time()
                 svc.restarts.append(now)
                 svc.last_start = now
-                audit(audit_file, {"service": svc.name, "action": "START", "pid": pid, "reason": act.reason})
+                audit(audit_file, start_record(svc.name, svc.proc.pid, act.reason))
+            elif act.kind == "ALARM":
+                set_alarm(alarm_file, svc.name, act.reason)
+                audit(audit_file, {"service": svc.name, "action": "ALARM", "reason": act.reason})
             else:
                 audit(audit_file, {"service": svc.name, "action": act.kind, "reason": act.reason})
         time.sleep(CHECK_INTERVAL_S)
 
 
 def main() -> int:
-    # Paths are supplied by the scheduled task's arguments, never hard-coded keys or secrets.
-    state_dir = Path(sys.argv[1])
-    code_dir = Path(sys.argv[2])
+    state_dir, code_dir = Path(sys.argv[1]), Path(sys.argv[2])
     state_dir.mkdir(parents=True, exist_ok=True)
+    mutex = acquire_singleton("Local\\hl_supervisor_singleton")
+    if mutex is None:
+        print("another supervisor is running; exiting")
+        return 0
     services = [
-        Service("engine",
-                argv=["pythonw.exe", "HL_Live_Copy_Service_Core.py", "--loop", "--ws", "--poll-live",
-                      "--poll-copy", "--reconcile-exchange"],
-                cwd=str(code_dir), pid_file=str(state_dir / "engine.pid"),
-                expect_in_cmdline="HL_Live_Copy_Service_Core.py"),
-        Service("ui",
-                argv=["python.exe", "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"],
-                cwd=str(code_dir), pid_file=str(state_dir / "ui.pid"),
-                expect_in_cmdline="HL_Copy_App_SSOT"),
+        Service("engine", ENGINE_ARGV, str(code_dir), str(state_dir / "engine.pid"), max_per_hour=3),
+        Service("ui", UI_ARGV, str(code_dir), str(state_dir / "ui.pid"), max_per_hour=12),
     ]
-    lock_file = Path(os.environ.get("HL_GLOBAL_LOCK_FILE",
-                                    r"C:\ProgramData\HL_Live_Copy_Service_Core\engine-global.lock"))
-    run_forever(services, lock_file, state_dir)
+    lock_file = Path(os.environ.get("HL_GLOBAL_LOCK_FILE", r"C:\ProgramData\HL_Live_Copy_Service_Core\engine-global.lock"))
+    try:
+        run_forever(services, lock_file, state_dir)
+    finally:
+        release_singleton(mutex)
     return 0
 
 

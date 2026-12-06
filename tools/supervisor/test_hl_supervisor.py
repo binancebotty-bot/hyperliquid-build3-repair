@@ -1,5 +1,7 @@
-"""Tests for the supervisor's pure decision logic and holder parsing. No processes are started."""
+"""Tests for the supervisor. Written red-first: they were run and failed before the supervisor code was changed to satisfy them.
+Nothing here starts an engine or touches the exchange. Windows-only tests skip cleanly elsewhere."""
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -8,10 +10,31 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hl_supervisor as hs  # noqa: E402
 
+LIVE_ENGINE_ARGV = ["pythonw.exe", "HL_Live_Copy_Service_Core.py", "--loop", "--ws", "--poll-live",
+                    "--poll-copy", "--reconcile-exchange"]
+WINDOWS = os.name == "nt"
+
 
 def svc(name="engine", last_start=0.0, restarts=None):
-    return hs.Service(name, argv=["x"], cwd=".", pid_file="p", expect_in_cmdline="x",
+    return hs.Service(name, argv=LIVE_ENGINE_ARGV if name == "engine" else hs.UI_ARGV,
+                      cwd=".", pid_file="p", max_per_hour=3 if name == "engine" else 12,
                       restarts=list(restarts or []), last_start=last_start)
+
+
+class ArgvIsTheLiveCommandLine(unittest.TestCase):
+    def test_engine_argv_matches_live_engine_exactly(self):
+        # Live CommandLine read from Win32_Process on 2026-12-06 (pid 24908):
+        # pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange
+        self.assertEqual(hs.ENGINE_ARGV, LIVE_ENGINE_ARGV)
+
+    def test_cmdline_must_contain_every_flag_not_just_the_filename(self):
+        self.assertTrue(hs.cmdline_matches(
+            'pythonw.exe "C:\\x\\HL_Live_Copy_Service_Core.py" --loop --ws --poll-live --poll-copy --reconcile-exchange',
+            LIVE_ENGINE_ARGV))
+        self.assertFalse(hs.cmdline_matches(
+            'pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy',  # missing --reconcile-exchange
+            LIVE_ENGINE_ARGV))
+        self.assertFalse(hs.cmdline_matches("python.exe HL_Live_Copy_Service_Core.py --once", LIVE_ENGINE_ARGV))
 
 
 class Decide(unittest.TestCase):
@@ -22,8 +45,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(hs.decide(svc(), False, 1000.0, False).kind, "START")
 
     def test_engine_never_starts_while_another_engine_holds_the_lock(self):
-        act = hs.decide(svc(), False, 1000.0, True)
-        self.assertEqual(act.kind, "SKIP_LOCK_HELD")
+        self.assertEqual(hs.decide(svc(), False, 1000.0, True).kind, "SKIP_LOCK_HELD")
 
     def test_lock_holder_does_not_block_the_ui(self):
         self.assertEqual(hs.decide(svc("ui"), False, 1000.0, True).kind, "START")
@@ -32,31 +54,87 @@ class Decide(unittest.TestCase):
         self.assertEqual(hs.decide(svc(last_start=1000.0), False, 1005.0, False).kind, "SKIP_BACKOFF")
         self.assertEqual(hs.decide(svc(last_start=1000.0), False, 1000.0 + hs.RESTART_BACKOFF_S, False).kind, "START")
 
-    def test_rate_limit_alarms_instead_of_restarting(self):
+    def test_engine_capped_at_three_restarts_per_hour_then_alarm(self):
         now = 10000.0
-        restarts = [now - 60 * i for i in range(1, hs.MAX_RESTARTS_PER_HOUR + 1)]
-        act = hs.decide(svc(restarts=restarts), False, now, False)
-        self.assertEqual(act.kind, "ALARM")
+        three = [now - 600 * i for i in range(1, 4)]
+        self.assertEqual(hs.decide(svc(restarts=three[:2]), False, now, False).kind, "START")
+        self.assertEqual(hs.decide(svc(restarts=three), False, now, False).kind, "ALARM")
 
-    def test_old_restarts_do_not_count_toward_the_limit(self):
+    def test_ui_capped_at_twelve_per_hour(self):
         now = 10000.0
-        restarts = [now - 7200 - i for i in range(hs.MAX_RESTARTS_PER_HOUR + 5)]
-        self.assertEqual(hs.decide(svc(restarts=restarts), False, now, False).kind, "START")
+        twelve = [now - 60 * i for i in range(1, 13)]
+        self.assertEqual(hs.decide(svc("ui", restarts=twelve), False, now, False).kind, "ALARM")
 
+    def test_old_restarts_do_not_count(self):
+        now = 10000.0
+        old = [now - 7200 - i for i in range(10)]
+        self.assertEqual(hs.decide(svc(restarts=old), False, now, False).kind, "START")
 
-class HolderParsing(unittest.TestCase):
-    def test_live_holder_detected(self):
+    def test_alarm_is_sticky_until_a_human_clears_it(self):
         with tempfile.TemporaryDirectory() as d:
-            lock = Path(d) / "engine-global.lock"
-            (Path(d) / "engine-global.lock.holder.json").write_text(json.dumps({"pid": __import__("os").getpid()}))
-            self.assertTrue(hs.lock_holder_alive(lock))
+            alarm = Path(d) / "alarm.json"
+            hs.set_alarm(alarm, "engine", "3 restarts in the last hour")
+            self.assertEqual(hs.decide(svc(), False, 1e9, False, alarm_file=alarm).kind, "ALARM")
+            self.assertEqual(hs.decide(svc(), True, 1e9, False, alarm_file=alarm).kind, "NONE")  # running is fine
+            hs.clear_alarm(alarm)
+            self.assertEqual(hs.decide(svc(), False, 1e9, False, alarm_file=alarm).kind, "START")
 
-    def test_missing_or_garbage_holder_is_not_alive(self):
+
+class AuditRecords(unittest.TestCase):
+    def test_exit_after_start_is_audited_with_return_code(self):
+        rec = hs.exit_record("engine", returncode=1, started_at=1000.0, now=1005.0)
+        self.assertEqual(rec["action"], "EXITED_AFTER_START")
+        self.assertEqual(rec["returncode"], 1)
+        self.assertEqual(rec["lived_s"], 5)
+
+    def test_start_record_says_started_not_yet_proven_alive(self):
+        rec = hs.start_record("engine", pid=123, reason="not running")
+        self.assertEqual(rec["action"], "START")
+        self.assertEqual(rec["alive_checked"], False)
+
+
+class HolderIdentification(unittest.TestCase):
+    def test_fallback_finds_engine_by_command_line_when_sidecar_missing(self):
+        rows = [(10, "pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange"),
+                (11, "python.exe -m uvicorn HL_Copy_App_SSOT:app")]
+        self.assertEqual(hs.engine_pids_from_process_rows(rows, own_pid=99), [10])
+
+    def test_own_pid_and_supervisor_are_not_counted_as_engines(self):
+        rows = [(99, "pythonw.exe hl_supervisor.py HL_Live_Copy_Service_Core.py"), (10, "pythonw.exe HL_Live_Copy_Service_Core.py --loop")]
+        self.assertEqual(hs.engine_pids_from_process_rows(rows, own_pid=99), [10])
+
+
+class ChildEnvironment(unittest.TestCase):
+    def test_child_env_is_an_explicit_allowlist(self):
+        base = {"PATH": "p", "SystemRoot": "C:\\Windows", "HL_LIVE_HL_PRIVATE_KEY": "SECRET", "RANDOM_VAR": "x",
+                "HL_LIVE_ENV_FILE": "C:\\env\\live.env"}
+        env = hs.child_env(base)
+        self.assertNotIn("HL_LIVE_HL_PRIVATE_KEY", env)  # keys never handed to the supervisor's children
+        self.assertNotIn("RANDOM_VAR", env)
+        self.assertEqual(env["HL_LIVE_ENV_FILE"], "C:\\env\\live.env")
+        self.assertEqual(env["PATH"], "p")
+
+
+class LogRotation(unittest.TestCase):
+    def test_big_log_is_rotated_before_start(self):
         with tempfile.TemporaryDirectory() as d:
-            lock = Path(d) / "engine-global.lock"
-            self.assertFalse(hs.lock_holder_alive(lock))
-            (Path(d) / "engine-global.lock.holder.json").write_text("not json")
-            self.assertFalse(hs.lock_holder_alive(lock))
+            log = Path(d) / "engine.stdout.log"
+            log.write_bytes(b"x" * 100)
+            hs.rotate_if_big(log, max_bytes=50)
+            self.assertFalse(log.exists())
+            self.assertTrue((Path(d) / "engine.stdout.log.1").exists())
+
+
+@unittest.skipUnless(WINDOWS, "named mutex is Windows-only")
+class SingleSupervisor(unittest.TestCase):
+    def test_second_supervisor_lock_is_refused(self):
+        name = "Local\\hl_supervisor_test_%d" % os.getpid()
+        first = hs.acquire_singleton(name)
+        try:
+            self.assertIsNotNone(first)
+            self.assertIsNone(hs.acquire_singleton(name))
+        finally:
+            hs.release_singleton(first)
 
 
 if __name__ == "__main__":
