@@ -109,5 +109,28 @@ class BannerAfterClearTests(unittest.TestCase):
         self.assertEqual(ic.banner(rows, self.audit)["unacknowledged_active"], ["A9"])
 
 
+class ReturningRedTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.audit = Path(self.tmp.name) / "integrity_clear_audit.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_row_cleared_as_historical_can_be_acked_when_it_returns_active(self):
+        ic.clear_rows(ic.normalise_rows({"historical_unresolved_active_red_rows_all": [_core_row("X1")]}),
+                      "ALL_HISTORICAL", who="boss", reason=None, audit_path=self.audit)
+        rows = ic.normalise_rows({"active_red_rows_all": [_core_row("X1")]})
+        out = ic.clear_rows(rows, ["X1"], who="boss", reason="checked flat", audit_path=self.audit)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["cleared"], ["X1"])
+        self.assertEqual(ic.banner(rows, self.audit)["unacknowledged_active"], [])
+
+    def test_historical_clear_still_skips_already_cleared_row(self):
+        rows = ic.normalise_rows({"historical_unresolved_active_red_rows_all": [_core_row("X2")]})
+        ic.clear_rows(rows, ["X2"], who="boss", reason=None, audit_path=self.audit)
+        self.assertEqual(ic.clear_rows(rows, ["X2"], who="boss", reason=None, audit_path=self.audit)["cleared"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

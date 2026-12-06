@@ -67,10 +67,13 @@ def normalise_rows(hard):
 
 def clear_rows(rows, row_ids, who, reason, audit_path):
     by_id = {r["row_id"]: r for r in rows}
-    already = _acked_ids(audit_path) | _cleared_ids(audit_path)
+    acked, cleared = _acked_ids(audit_path), _cleared_ids(audit_path)
     if row_ids == "ALL_HISTORICAL":
         row_ids = [r["row_id"] for r in rows if r["state"] == "HISTORICAL_RED"]
-    targets = [by_id[i] for i in row_ids if i in by_id and i not in already]
+    # a row already recorded for its current state is not recorded twice; a row cleared as historical that
+    # returns as active still needs its own acknowledgement
+    targets = [by_id[i] for i in row_ids if i in by_id and not (
+        i in acked if by_id[i]["state"] == "ACTIVE_RED" else i in cleared)]
     active = [r["row_id"] for r in targets if r["state"] == "ACTIVE_RED"]
     if active and not (reason or "").strip():
         return {"ok": False, "error": "ACTIVE_RED_NEEDS_REASON", "cleared": []}

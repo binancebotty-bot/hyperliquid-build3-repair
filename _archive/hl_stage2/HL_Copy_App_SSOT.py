@@ -7546,7 +7546,7 @@ async function ackHealth(){
   const j=await r.json().catch(()=>({ok:false,error:'no reply'}));
   if(j.ok){location.reload();}else{alert('Not acknowledged: '+(j.error||'unknown error'));}
 }
-async function integPost(body){try{msg('Saving...');const j=await jpost('/api/integrity/clear',body);if(!j.ok){msg(j.error||'Not cleared',true);return;}msg('Recorded in audit: '+(j.cleared||[]).length+' row(s)');await refresh(true);}catch(err){msg(err.message,true);}}
+async function integPost(body){try{msg('Saving...');const j=await jpost('/api/integrity/clear',body);if(!j.ok){msg(j.error||'Not cleared',true);return;}if(!(j.cleared||[]).length){msg('Not recorded: those rows already have this clear, or the row is no longer listed',true);return;}msg('Recorded in audit: '+j.cleared.length+' row(s)');await refresh(true);}catch(err){msg(err.message,true);}}
 async function loadInteg(){
  const d=await jget('/api/integrity/rows');const box=root.querySelector('#lcIntegRows');if(!box)return;
  const rows=d.rows||[];
