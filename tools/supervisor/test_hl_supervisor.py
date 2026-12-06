@@ -10,8 +10,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hl_supervisor as hs  # noqa: E402
 
-LIVE_ENGINE_ARGV = ["pythonw.exe", "HL_Live_Copy_Service_Core.py", "--loop", "--ws", "--poll-live",
-                    "--poll-copy", "--reconcile-exchange"]
+# The live CommandLine names the interpreter by its full path (Win32_Process, pid 24908).
+LIVE_ENGINE_ARGV = [r"C:\Users\wigmore\AppData\Local\Python\pythoncore-3.14-64\pythonw.exe", "HL_Live_Copy_Service_Core.py",
+                    "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
 WINDOWS = os.name == "nt"
 
 
@@ -105,14 +106,35 @@ class HolderIdentification(unittest.TestCase):
 
 
 class ChildEnvironment(unittest.TestCase):
+    # Live engine (pid 24908) HL_* environment, read with tools/supervisor/dump_env.py: exactly HL_ENABLE_LIVE_SEND=0.
+    LIVE_HL = {"HL_ENABLE_LIVE_SEND": "0"}
+
     def test_child_env_is_an_explicit_allowlist(self):
         base = {"PATH": "p", "SystemRoot": "C:\\Windows", "HL_LIVE_HL_PRIVATE_KEY": "SECRET", "RANDOM_VAR": "x",
-                "HL_LIVE_ENV_FILE": "C:\\env\\live.env"}
+                "HL_LEADER_NETWORK": "mainnet"}
         env = hs.child_env(base)
         self.assertNotIn("HL_LIVE_HL_PRIVATE_KEY", env)  # keys never handed to the supervisor's children
         self.assertNotIn("RANDOM_VAR", env)
-        self.assertEqual(env["HL_LIVE_ENV_FILE"], "C:\\env\\live.env")
         self.assertEqual(env["PATH"], "p")
+
+    def test_child_hl_env_equals_the_live_engine_hl_env(self):
+        base = {"PATH": "p", "HL_LEADER_NETWORK": "mainnet", "HL_LIVE_HOT_SEND_WORKERS": "12", "HL_ENABLE_LIVE_SEND": "1"}
+        hl = {k: v for k, v in hs.child_env(base).items() if k.upper().startswith("HL_")}
+        self.assertEqual(hl, self.LIVE_HL)  # pinned to what is running now, not what the shell happened to have
+
+    def test_live_comparison_reports_mismatch(self):
+        self.assertTrue(hs.hl_env_matches_live(self.LIVE_HL, dict(self.LIVE_HL)))
+        self.assertFalse(hs.hl_env_matches_live({"HL_ENABLE_LIVE_SEND": "1"}, self.LIVE_HL))
+        self.assertFalse(hs.hl_env_matches_live({}, self.LIVE_HL))
+
+
+class InterpreterPaths(unittest.TestCase):
+    def test_engine_and_ui_use_absolute_interpreter_paths(self):
+        # Scheduled tasks do not inherit a user PATH reliably, so the launch command names the interpreter in full.
+        self.assertTrue(os.path.isabs(hs.ENGINE_ARGV[0]))
+        self.assertTrue(os.path.isabs(hs.UI_ARGV[0]))
+        self.assertTrue(hs.ENGINE_ARGV[0].lower().endswith("pythonw.exe"))
+        self.assertEqual(hs.ENGINE_ARGV[0], hs.PYTHONW)  # same interpreter as the live engine command line
 
 
 class LogRotation(unittest.TestCase):
@@ -127,8 +149,12 @@ class LogRotation(unittest.TestCase):
 
 @unittest.skipUnless(WINDOWS, "named mutex is Windows-only")
 class SingleSupervisor(unittest.TestCase):
+    def test_singleton_is_machine_wide_global_namespace(self):
+        # Local\ is per logon session; a scheduled task and a manual run would not see each other.
+        self.assertTrue(hs.SINGLETON_NAME.startswith("Global\\"))
+
     def test_second_supervisor_lock_is_refused(self):
-        name = "Local\\hl_supervisor_test_%d" % os.getpid()
+        name = "Global\\hl_supervisor_test_%d" % os.getpid()
         first = hs.acquire_singleton(name)
         try:
             self.assertIsNotNone(first)

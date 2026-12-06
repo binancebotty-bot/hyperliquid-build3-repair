@@ -26,15 +26,25 @@ RESTART_BACKOFF_S = 15
 CHECK_INTERVAL_S = 15
 ENGINE_SCRIPT = "HL_Live_Copy_Service_Core.py"
 
+# Interpreters named in full: scheduled tasks do not reliably inherit a user PATH.
+PYTHONW = r"C:\Users\wigmore\AppData\Local\Python\pythoncore-3.14-64\pythonw.exe"
+PYTHON = r"C:\Users\wigmore\AppData\Local\Python\pythoncore-3.14-64\python.exe"
+
 # Exact live engine command line (Win32_Process CommandLine, pid 24908, 2026-12-06):
 #   pythonw.exe HL_Live_Copy_Service_Core.py --loop --ws --poll-live --poll-copy --reconcile-exchange
-ENGINE_ARGV = ["pythonw.exe", ENGINE_SCRIPT, "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
-UI_ARGV = ["python.exe", "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"]
+ENGINE_ARGV = [PYTHONW, ENGINE_SCRIPT, "--loop", "--ws", "--poll-live", "--poll-copy", "--reconcile-exchange"]
+UI_ARGV = [PYTHON, "-m", "uvicorn", "HL_Copy_App_SSOT:app", "--host", "127.0.0.1", "--port", "8000"]
 
-# Environment the children may inherit. Keys are never passed (the engine reads its env file itself).
+# HL_* environment of the RUNNING engine, read with dump_env.py on pid 24908 (2026-12-06): only HL_ENABLE_LIVE_SEND=0.
+# The engine's other settings come from defaults and its state folder. The runbook's HL_LIVE_HOT_SEND_WORKERS=12 is
+# not in effect: the live engine reports hot_send_workers=24 (its default). Children get exactly these HL_ values.
+LIVE_HL_ENV = {"HL_ENABLE_LIVE_SEND": "0"}
+
+# Non-HL system variables a child may inherit. No keys, no HL_ variables from the scheduler's environment.
 ENV_ALLOWLIST = {"PATH", "SystemRoot", "SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
-                 "ProgramData", "COMPUTERNAME", "PYTHONUNBUFFERED", "PYTHONIOENCODING",
-                 "HL_LIVE_ENV_FILE", "HL_LEADER_NETWORK", "HL_FOLLOWER_NETWORK", "HL_APP_PORT", "HL_GLOBAL_LOCK_FILE"}
+                 "ProgramData", "COMPUTERNAME", "PYTHONUNBUFFERED", "PYTHONIOENCODING"}
+
+SINGLETON_NAME = "Global\\hl_supervisor_singleton"
 
 
 @dataclass
@@ -122,7 +132,13 @@ def engine_pids_from_process_rows(rows: Sequence[Tuple[int, str]], own_pid: int)
 
 
 def child_env(base: dict) -> dict:
-    return {k: v for k, v in base.items() if k in ENV_ALLOWLIST}
+    env = {k: v for k, v in base.items() if k in ENV_ALLOWLIST}
+    env.update(LIVE_HL_ENV)  # HL_* is exactly the live engine's set, never inherited from the scheduler
+    return env
+
+
+def hl_env_matches_live(child_hl: dict, live_hl: dict) -> bool:
+    return dict(child_hl) == dict(live_hl)
 
 
 def rotate_if_big(path: Path, max_bytes: int = LOG_ROTATE_BYTES) -> None:
@@ -249,6 +265,14 @@ def run_forever(services: List[Service], lock_file: Path, state_dir: Path) -> No
                 svc.restarts.append(now)
                 svc.last_start = now
                 audit(audit_file, start_record(svc.name, svc.proc.pid, act.reason))
+                try:  # prove the child's HL_* environment is the live set, not just assume it
+                    from dump_env import read_env
+                    child_hl = {k: v for k, v in read_env(svc.proc.pid).items() if k.upper().startswith("HL_")}
+                    audit(audit_file, {"service": svc.name, "action": "ENV_CHECK", "pid": svc.proc.pid,
+                                       "matches_live": hl_env_matches_live(child_hl, LIVE_HL_ENV),
+                                       "hl_names": sorted(child_hl)})
+                except OSError as exc:
+                    audit(audit_file, {"service": svc.name, "action": "ENV_CHECK_FAILED", "error": str(exc)})
             elif act.kind == "ALARM":
                 set_alarm(alarm_file, svc.name, act.reason)
                 audit(audit_file, {"service": svc.name, "action": "ALARM", "reason": act.reason})
@@ -260,7 +284,7 @@ def run_forever(services: List[Service], lock_file: Path, state_dir: Path) -> No
 def main() -> int:
     state_dir, code_dir = Path(sys.argv[1]), Path(sys.argv[2])
     state_dir.mkdir(parents=True, exist_ok=True)
-    mutex = acquire_singleton("Local\\hl_supervisor_singleton")
+    mutex = acquire_singleton(SINGLETON_NAME)
     if mutex is None:
         print("another supervisor is running; exiting")
         return 0
