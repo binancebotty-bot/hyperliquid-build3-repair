@@ -28,6 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 RESULTS = []
+ENV_BLOCKED = []   # checks that could not run (e.g. machine-wide engine lock held): not PASS, not FAIL, counted and reported
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "d" * 40
 SIGNER = "0x" + "f" * 40
@@ -219,6 +220,7 @@ def main() -> None:
         k5_ok = refused.startswith("SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK") and FAKE_KEY[2:] not in refused
         if not k5_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in refused:
             # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
+            ENV_BLOCKED.append("K5_ENGINE_REFUSES_TO_START")
             print("RESULT::K5_ENGINE_REFUSES_TO_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
         else:
             check("K5_ENGINE_REFUSES_TO_START", k5_ok, refused)
@@ -228,8 +230,8 @@ def main() -> None:
             os.environ.pop(k, None)
 
     failed = [n for n, ok in RESULTS if not ok]
-    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")
-    raise SystemExit(1 if failed else 0)
+    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)} ENV_BLOCKED={len(ENV_BLOCKED)}")
+    raise SystemExit(1 if failed else (2 if ENV_BLOCKED else 0))
 
 
 if __name__ == "__main__":
