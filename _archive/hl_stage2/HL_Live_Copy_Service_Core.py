@@ -6132,10 +6132,15 @@ class SenderGateway:
             return
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
-        close_size = min(abs(wallet_pos), abs(wire_size), abs(intent.copy_size))
-        if remainder is not None:  # the close part-filled: only what is left (the ledger has not seen the fill yet)
-            close_size = min(close_size, abs(remainder))
-        if close_size <= POSITION_EPSILON or wallet_pos * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
+        ledger_may_lag = remainder is not None
+        if ledger_may_lag:  # fill-proven ownership caps the candidate in _close_wire_plan
+            close_size = min(abs(wire_size), abs(intent.copy_size), abs(remainder))
+        else:
+            close_size = min(abs(wallet_pos), abs(wire_size), abs(intent.copy_size))
+        close_direction = ManualLedger.signed_delta(intent.copy_side, 1.0)
+        if close_size <= POSITION_EPSILON:
+            return
+        if wallet_pos * close_direction >= 0 and not (ledger_may_lag and abs(wallet_pos) <= POSITION_EPSILON):
             return
         notes = (
             f"intent_id={intent.intent_id}; sleeve_id={intent.sleeve_id}; position_id={intent.position_id}; "

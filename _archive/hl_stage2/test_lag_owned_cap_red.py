@@ -87,6 +87,49 @@ class LagOwnedCapTests(unittest.TestCase):
     def test_current_ledger_control_keeps_sleeve_path(self):
         self.assertEqual(plan(0.5, ledger_may_lag=False, sleeve=1.0)[1], 0.5)
 
+    def test_recovery_caller_reaches_fill_proven_planner_with_zero_sleeve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fills_path = Path(tmp) / "live_fills.csv"
+            with fills_path.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=core.LIVE_FILL_FIELDS)
+                writer.writeheader()
+                writer.writerow({
+                    "leader_wallet": "leader", "coin": "PNUT", "side": "BUY", "fill_size": "1.0"
+                })
+            old_path = core.LIVE_FILLS_CSV
+            placements = []
+            core.LIVE_FILLS_CSV = fills_path
+            try:
+                g = SimpleNamespace(
+                    ledger=SimpleNamespace(
+                        sleeve=lambda wallet, coin: {"signed_size": 0.0},
+                        coin_net=lambda coin: 5.0,
+                    ),
+                    owed=core.OwedCloseQueue(),
+                    _fresh_exchange_net=lambda coin: 5.0,
+                    _sleeve_now=lambda intent: 0.0,
+                    _reduce_only_for_intent=core.SenderGateway._reduce_only_for_intent,
+                    _floor_wire_size=core.SenderGateway._floor_wire_size,
+                    _exit_recovery_exists=lambda intent: False,
+                    cfg=SimpleNamespace(master_switch_now=lambda: True),
+                    _resolve_coin=lambda coin: {"ok": False},
+                    _effective_symbol_min_notional=lambda resolved: 0.0,
+                    _place_order=lambda *args: placements.append(args),
+                    _parse_hl_response=lambda response: (False, "REJECTED", None, "test boundary"),
+                    _recovery_intent_ids=set(),
+                    _record_placed_order=lambda *args, **kwargs: None,
+                    audit=SimpleNamespace(append_reconciliation=lambda *args, **kwargs: None),
+                )
+                g._close_wire_plan = core.SenderGateway._close_wire_plan.__get__(g, core.SenderGateway)
+                core.SenderGateway._queue_exit_recovery_if_needed(
+                    g, object(), "PNUT", make_exit_intent(1.0), 1.0, 1.0, {}, "IOC_NO_MATCH",
+                    remainder=1.0, sz_dec=4,
+                )
+            finally:
+                core.LIVE_FILLS_CSV = old_path
+        self.assertEqual(len(placements), 1)
+        self.assertEqual(placements[0][3], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
