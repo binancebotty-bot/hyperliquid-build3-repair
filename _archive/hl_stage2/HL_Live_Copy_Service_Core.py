@@ -196,24 +196,26 @@ _FOLLOWER_DEX_DROPPED: set = set()
 
 def _follower_dex_names() -> Optional[set]:
     """Names of the perp DEXes that exist on the FOLLOWER network (perpDexs), cached 5 min (30 s while unknown); None when
-    unknown or when a test fetcher is injected. A leader on another network trades markets ("io:...") whose DEX the
+    unknown. A leader on another network trades markets ("io:...") whose DEX the
     follower network does not have: reading its state fails every time, which failed every entry closed as
     "follower positions unavailable" (outage tests Q8-Q16: zero copies). The refresh never blocks a reader."""
-    if EXPOSURE_FETCHER is not None or MIDS_FETCHER is not None:
-        return None
+
     cache, now = _FOLLOWER_DEX_NAMES, utc_now_ms()
     if now - cache["ms"] <= (300000 if cache["names"] is not None else 30000):
         return cache["names"]
     if not _FOLLOWER_DEX_LOCK.acquire(blocking=False):
         return cache["names"]
     try:
-        res = _XNET.list_perp_dexes(None, HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        res = _XNET.list_perp_dexes(fetcher=EXPOSURE_FETCHER or MIDS_FETCHER, info_url=HL_INFO_URL, timeout=HTTP_TIMEOUT_SEC)
         cache["ms"] = utc_now_ms()
         got = {str(d).strip().lower() for d in res.get("dexes", []) if str(d).strip()} if res.get("ok") else set()
-        if got:  # an empty answer (error body, throttled) is "unknown", never "no DEX exists": dropping every learned DEX would under-count exposure
+        if res.get("ok"):
             cache["names"] = got
+        else:
+            cache["names"] = None
     except Exception as exc:
         cache["ms"] = utc_now_ms()
+        cache["names"] = None
         log_error("follower_dex_names", exc)
     finally:
         _FOLLOWER_DEX_LOCK.release()
@@ -225,9 +227,11 @@ def follower_dex_scope() -> List[str]:
     HIP-3 DEX a leader has traded or the follower holds (learned), plus any named in HL_FOLLOWER_DEXES.
     Testnet lists hundreds of DEXes; reading all of them every few seconds cannot keep prices fresh,
     so the rest are covered by the slow full sweep, which adds any DEX the follower holds."""
+    known = _follower_dex_names()
+    if known is None:
+        return []
     names = {n.strip().lower() for n in str(os.getenv("HL_FOLLOWER_DEXES") or "").split(",") if n.strip()}
     learned = set(_LEARNED_DEXES)
-    known = _follower_dex_names()
     if known is not None:  # a learned DEX the follower network does not have cannot hold a position there: leave it out
         gone = {d for d in learned if d not in known and d not in names}
         for d in sorted(gone - _FOLLOWER_DEX_DROPPED):
@@ -10522,6 +10526,10 @@ class LiveCopyCore:
             self._hot_stop_event.wait(max(30.0, fnum(os.getenv("HL_LIVE_SCOPE_SWEEP_SEC"), 300.0)) if clean
                                       else max(15.0, fnum(os.getenv("HL_LIVE_SCOPE_RETRY_SEC"), 30.0)))
 
+    def _builder_dex_list_block(self) -> str:
+        """Entries require a loaded follower perpDexs list; no inferred scope is safe."""
+        return "" if _follower_dex_names() is not None else "BUILDER_DEX_LIST_UNAVAILABLE"
+
     def _scope_sweep_block(self) -> str:
         """Entries stop until a full sweep has succeeded within HL_LIVE_SCOPE_SWEEP_MAX_AGE_SEC (unknown
         fails closed): only then is every follower holding known to sit inside the DEX scope (the sweep
@@ -10892,10 +10900,14 @@ class LiveCopyCore:
             # Gate 6: the full-DEX sweep must have covered the whole follower account recently (fails closed)
             if not _block:
                 _block = self._scope_sweep_block()
+            # Builder list is a hard stop: alert-only cycle gates cannot override an unknown trade scope.
+            _builder_block = self._builder_dex_list_block()
+            if _builder_block:
+                _block = _builder_block
             # Boss rule 16 Oct (decision card, testnet): nothing that was not in the two-month engine blocks an entry. A cycle
             # gate (feed stale, poll stale, unreconciled sends, wallet slots, sweep, unreadable P&L, rejected key) is an ALERT:
             # one GATE_WOULD_BLOCK row, the entry proceeds. The daily loss LIMIT the operator sets stays a hard stop (old build).
-            if _block and _block != "DAILY_LOSS_LIMIT_REACHED" and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True):
+            if _block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE"} and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True):
                 self._gate_would_block(_block)
                 _block = ""
             self._entry_sends_blocked_reason = _block
