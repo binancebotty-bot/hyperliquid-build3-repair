@@ -21,6 +21,7 @@ def gw(exchange_net):
     led = c.ManualLedger(path=tmp / "led.json")
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     led.coin_net = lambda k: exchange_net
+    led.sleeve = lambda w, k: {"signed_size": exchange_net}  # our sleeve holds the same net (one leader on the coin)
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": exchange_net}}})
     return g
 def intent(lifecycle, side, size):
@@ -38,9 +39,9 @@ check("A_SUBMIN_ENTRY_BLOCKED_AS_DUST", ok is False and ts == "DUST_BELOW_MIN_NO
 # (b) sub-min ADD blocked
 ok, ts = gate(gw(1.0), intent("ADD", "BUY", tiny), tiny)
 check("B_SUBMIN_ADD_BLOCKED_AS_DUST", ok is False and ts == "DUST_BELOW_MIN_NOTIONAL", (ok, ts))
-# (c) sub-min EXIT that is NOT the whole account position: blocked
+# (c) sub-min EXIT that is NOT the whole account position: HELD as a pending close, never dropped (Boss, 5 Dec; supersedes the old dust block)
 ok, ts = gate(gw(1.0), intent("EXIT", "SELL", tiny), tiny)
-check("C_SUBMIN_PARTIAL_EXIT_BLOCKED_AS_DUST", ok is False and ts == "DUST_BELOW_MIN_NOTIONAL", (ok, ts))
+check("C_SUBMIN_PARTIAL_EXIT_HELD_AS_PENDING_CLOSE", ok is False and ts == "PENDING_CLOSE_DEFERRED", (ok, ts))
 # (d) sub-min EXIT that closes the WHOLE account position: sent
 ok, ts = gate(gw(tiny), intent("EXIT", "SELL", tiny), tiny)
 check("D_SUBMIN_WHOLE_POSITION_CLOSE_SENT", ok is True, (ok, ts))
@@ -64,5 +65,5 @@ check("H_KILL_SWITCH_BLOCKS_WHOLE_POSITION_DUST", ok is False and ts == "DUST_BE
 # (i) several leaders on one coin: the ACCOUNT position decides (a leader's sleeve being small does not make a close "whole")
 g = gw(2 * tiny)                       # account holds 2x: closing tiny is partial even if one sleeve holds only tiny
 ok, ts = gate(g, intent("EXIT", "SELL", tiny), tiny)
-check("I_ACCOUNT_POSITION_NOT_SLEEVE_DECIDES", ok is False and ts == "DUST_BELOW_MIN_NOTIONAL", (ok, ts))
+check("I_ACCOUNT_POSITION_NOT_SLEEVE_DECIDES", ok is False and ts == "PENDING_CLOSE_DEFERRED", (ok, ts))  # partial exit: held, not dust (5 Dec ruling)
 print("TOTAL=%d FAILED=%d" % (len(R), R.count(False))); sys.exit(1 if False in R else 0)

@@ -29,6 +29,7 @@ import os
 import html
 import io
 import shutil
+import sys
 import time
 import threading
 import traceback
@@ -64,6 +65,12 @@ WALLET_GATE_FILE = BASE_DIR / "wallet_gate.json"
 MANUAL_WALLETS_FILE = BASE_DIR / "manual_wallets.txt"
 PURGED_WALLETS_FILE = BASE_DIR / "purged_wallets.txt"
 import exchange_truth as _XNET  # noqa: E402  same network selection and state folder as the engine
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "watchdog"))  # repo watchdog/ folder
+try:  # the watchdog must never take the UI down; a failure shows a red health cell
+    from banner_guard import apply_guarded_health  # noqa: E402
+except Exception as _wd_exc:  # noqa: BLE001
+    def apply_guarded_health(banner, status, now, _exc=_wd_exc):
+        banner["health"] = {"level": "red", "text": f"Watchdog unavailable: {type(_exc).__name__}"}
 _NET_ENV = _XNET.env_with_file(Path(os.environ.get("HL_LIVE_ENV_FILE") or BASE_DIR.parent / "hl_stage2.env"))  # as the engine
 try:
     NETWORKS = _XNET.resolve_networks(_NET_ENV)
@@ -875,34 +882,19 @@ _GLOBAL_CONTROLS_DEFAULTS: Dict[str, Any] = {
     "marketable_bps": 20.0,  # Boss's default slippage, 0.2 % (2026-10-09)
     "max_close_adverse_diff_pct": 0.0,
     "symbol_allowlist": [],
-    "symbol_blocklist": None,  # unset = no list; a saved list (even []) is what the engine blocks
-    "min_24h_notional_usd": None,  # NEW, for Boss to ratify. Unset = testnet 10000 floor, mainnet off; a set value wins; 0 = off
+    "symbol_blocklist": [],
 }
-
-
-def _effective_symbol_blocklist(raw: Any) -> List[str]:
-    """The symbols the engine will block: the saved list (upper-cased), or none when unset."""
-    return [str(s).strip().upper() for s in raw] if isinstance(raw, list) else []
 
 
 def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
     out = dict(_GLOBAL_CONTROLS_DEFAULTS)
-    # keys this normaliser does not own are kept as saved (5be97974fc): dropping them lost other controls on save
-    for k, v in raw.items():
-        if k not in _GLOBAL_CONTROLS_DEFAULTS:
-            out[k] = v
     for k, default in _GLOBAL_CONTROLS_DEFAULTS.items():
         if k in raw:
-            if k == "symbol_blocklist":
-                val = raw[k]
-                out[k] = None if val is None else ([str(s).strip().upper() for s in val] if isinstance(val, list) else [])
-            elif isinstance(default, list):
+            if isinstance(default, list):
                 val = raw[k]
                 out[k] = [str(s).strip().upper() for s in val] if isinstance(val, list) else []
-            elif default is None:
-                out[k] = None if raw[k] in (None, "") else max(0.0, fnum(raw[k]))
             else:
                 out[k] = max(0.0, fnum(raw[k]))
     if "marketable_slippage_pct" in raw:
@@ -912,7 +904,6 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
 
 def _global_controls_for_ui(raw: Any) -> Dict[str, Any]:
     out = _normalise_global_controls(raw)
-    out["symbol_blocklist"] = _effective_symbol_blocklist(out.get("symbol_blocklist"))
     out["marketable_slippage_pct"] = round(fnum(out.get("marketable_bps")) / 100.0, 6)
     out["marketable_slippage_off"] = fnum(out.get("marketable_bps")) <= 0
     out["close_adverse_diff_off"] = fnum(out.get("max_close_adverse_diff_pct")) <= 0
@@ -934,11 +925,7 @@ def _load_live_copy_config() -> Dict[str, Any]:
     cfg["wallets"] = wallets if isinstance(wallets, dict) else {}
     cfg["archived_wallets"] = archived if isinstance(archived, dict) else {}
     gc = cfg.get("global_controls")
-    normalised_controls = _normalise_global_controls(gc if isinstance(gc, dict) else {})
-    # send_mode is not a numeric default, so keep its raw value; _send_mode resolves it (missing or invalid = OFF).
-    if isinstance(gc, dict) and "send_mode" in gc:
-        normalised_controls["send_mode"] = gc.get("send_mode")
-    cfg["global_controls"] = normalised_controls
+    cfg["global_controls"] = _normalise_global_controls(gc if isinstance(gc, dict) else {})
     return cfg
 
 
@@ -1122,14 +1109,16 @@ def _latest_row(rows: List[Dict[str, Any]], predicate) -> Dict[str, Any]:
 
 
 def _send_mode(live_config: Dict[str, Any]) -> str:
-    """OFF / CLOSE / ON exactly as the engine reads global_controls.send_mode."""
+    """OFF / CLOSE / ON exactly as the engine reads it: global_controls.send_mode wins, else auto_send_enabled, else the env."""
     gc = live_config.get("global_controls") if isinstance(live_config, dict) else None
     raw = str((gc or {}).get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ") if isinstance(gc, dict) else ""
     if raw in {"OFF", "ON"}:
         return raw
     if raw in {"CLOSE", "CLOSE ONLY", "CLO"}:
         return "CLOSE"
-    return "OFF"
+    if isinstance(live_config, dict) and "auto_send_enabled" in live_config:
+        return "ON" if parse_bool(live_config.get("auto_send_enabled")) else "OFF"
+    return "ON" if parse_bool(_local_env_value("HL_LIVE_AUTO_SEND_ENABLED") or "0") else "OFF"
 
 
 def _master_switch_on(live_config: Dict[str, Any]) -> bool:
@@ -1177,30 +1166,6 @@ def _load_resting_withdraw_pending() -> List[Dict[str, Any]]:
     return [dict(r) for r in rows if isinstance(r, dict) and r.get("withdraw_pending")]
 
 
-HEALTH_ACK_LOG_FILE = LIVE_COPY_AUDIT_DIR / "health_acknowledgements.jsonl"
-
-
-def _amber_fingerprint(hard_counts: Dict[str, Any]) -> str:
-    """The rows an operator may acknowledge. A new unclassified or red row changes it, so the banner asks again."""
-    return json.dumps({k: inum(hard_counts.get(k)) for k in ("UNCLASSIFIED", "ACTIVE_RED")}, sort_keys=True)
-
-
-def _health_ack_active(fingerprint: str) -> bool:
-    """True only if the operator's last acknowledgement in the log covers exactly these rows."""
-    try:
-        lines = HEALTH_ACK_LOG_FILE.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
-    for line in reversed(lines):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("fingerprint"):
-            return row.get("fingerprint") == fingerprint
-    return False
-
-
 def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[str, Any], now_ms: Optional[int] = None,
                           resting_pending: Optional[List[Dict[str, Any]]] = None,
                           reconciliation_rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -1233,7 +1198,7 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     mm_rows = [r for r in (pa.get("exchange_manual_mismatches") or []) if isinstance(r, dict)]
     records_disagree = (any(abs(fnum(r.get("manual"))) > 1e-12 for r in mm_rows) if mm_rows
                         else inum(counts.get("exchange_manual_mismatch")) > 0)
-    level, text, ack_fp = "green", "Healthy", ""
+    level, text = "green", "Healthy"
     beat = inum(st.get("last_state_write_ms") or st.get("created_at_ms"))
     nets = st.get("networks") if isinstance(st.get("networks"), dict) else {}
     if not st:
@@ -1254,23 +1219,10 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
         level, text = "red", "Action needed: the engine's audit files are missing — check the state folder"
     elif st.get("entry_sends_blocked_reason"):
         level, text = "red", "Stopped: new entries paused because " + _plain_block_reason(str(st.get("entry_sends_blocked_reason"))) + " (exits still run)"
-    elif inum(hard_counts.get("ACTIVE_RED")) > 0:
-        # an active red row is a live fault: red, and never acknowledgeable
-        level, text = "red", f"Action needed: {inum(hard_counts.get('ACTIVE_RED'))} active red (see integrity check on the Reconciliation tab)"
     elif integ in {"RED", "AMBER"}:
-        # name the rows that drive the amber (the integrity check's own counts), not a generic pointer
-        causes = [f"{inum(hard_counts.get(k))} {k.lower().replace('_', ' ')}" for k in ("UNCLASSIFIED", "ACTIVE_RED")
-                  if inum(hard_counts.get(k)) > 0]
-        where = "integrity check on the Reconciliation tab" if causes else "Reconciliation tab"
-        # only reached when no red gate above fired, so an acknowledgement can never hide a red state
-        fp = _amber_fingerprint(hard_counts) if causes else ""
-        if fp and _health_ack_active(fp):
-            level, text = "green", "Healthy (acknowledged: " + ", ".join(causes) + ")"
-        else:
-            level, text = "amber", "Needs a look: " + (", ".join(causes) if causes else "integrity check " + integ.lower()) + f" (see {where})"
-            ack_fp = fp
+        level, text = "amber", "Needs a look: see the Reconciliation tab"
     return {"level": level, "text": text, "technical": technical, "integrity_status": integ,
-            "engine_heartbeat_ms": beat, "ack_fingerprint": ack_fp}
+            "engine_heartbeat_ms": beat}
 
 
 def _build_live_top_status(
@@ -1318,7 +1270,6 @@ def _build_live_top_status(
         "ws_enabled": ws_enabled,
         "ws_restart_needed": restart_needed,
         "copy_poll_status": copy_poll,
-        "send_mode": _send_mode(live_config),
         "sending": "ON" if master else "OFF",
         "live_wallets": live_wallets,
         "health": health,
@@ -1497,7 +1448,6 @@ def _live_audit_summary_full() -> Dict[str, Any]:
         "account_value": follower_account.get("value") if follower_account.get("ok") else None,
         "account_value_reason": "" if follower_account.get("ok") else str(follower_account.get("reason") or "unavailable"),
         "follower_network": FOLLOWER_NETWORK,
-        "send_mode": live_top_status.get("send_mode", "OFF"),
         "sending": live_top_status.get("sending"),
         "live_wallets": live_top_status.get("live_wallets"),
         "health": live_top_status.get("health"),
@@ -1508,6 +1458,7 @@ def _live_audit_summary_full() -> Dict[str, Any]:
         "open_positions": len(open_positions_now) if isinstance(open_positions_now, list) else None,
         "resting_orders": live_top_status.get("resting_entry_limits"),
     }
+    apply_guarded_health(status_banner, load_json(LIVE_COPY_AUDIT_DIR / "watchdog_status.json", None), datetime.now(timezone.utc))
     fills_recent = exchange_snapshot.get("realized_fill_points") or exchange_snapshot.get("actual_user_fills_recent", [])
     rpnl_points: List[Dict[str, Any]] = []
     for _fill in (fills_recent if isinstance(fills_recent, list) else []):
@@ -2202,17 +2153,6 @@ def _summarize_exchange_closed_pnl_rows(rows: List[Dict[str, Any]], start_ms: in
     }
 
 
-def _since_live_start(rows: List[Dict[str, Any]], live_start_ms: int) -> List[Dict[str, Any]]:
-    """Activity is shown only from the engine's live start: fills older than it are dropped before the P&L tally."""
-    if live_start_ms <= 0:
-        return rows
-    return [r for r in rows if _row_time_ms(r) >= live_start_ms]
-
-
-def _engine_live_start_ms() -> int:
-    return inum(load_json(LIVE_COPY_AUDIT_DIR / "clean_core_runtime_state.json", {}).get("live_start_ms"))
-
-
 def _fetch_user_realized_pnl_snapshot(account: Optional[str] = None, baseline_timestamp: str = "") -> Dict[str, Any]:
     account = (account or _public_account_address()).lower().strip()
     now_ms = int(time.time() * 1000)
@@ -2251,10 +2191,8 @@ def _fetch_user_realized_pnl_snapshot(account: Optional[str] = None, baseline_ti
     if tally_start_ms > 0:
         fetch_candidates.append(tally_start_ms)
     fetch_start_ms = min(x for x in fetch_candidates if x > 0)
-    fetch_start_ms = max(fetch_start_ms, _engine_live_start_ms())
     paged = _fetch_user_fills_cached(account, fetch_start_ms, now_ms)
     rows = paged["rows"] if paged.get("ok") else None
-    rows = _since_live_start(rows, _engine_live_start_ms()) if rows is not None else rows
     if rows is None:
         return {
             "ok": False,
@@ -2964,16 +2902,6 @@ def _build_manual_reconciliation_rows(manual_positions: Dict[str, Any], exchange
                     "count": 1,
                     "action_available": False,
                 })
-    # held by the copy account but not opened by the engine (listed in the live config): shown plainly, never adopted or closed
-    _known_ext = {str(c).upper() for c in (load_json(LIVE_COPY_CONFIG_FILE, {}).get("known_external_coins") or [])}
-    _engine_pos = load_json(LIVE_COPY_AUDIT_DIR / "exchange_account_snapshot.json", {}).get("positions_by_coin") or {}
-    _listed = {str(r.get("coin")) for r in rows}
-    for _coin in sorted(_known_ext):
-        _raw = _engine_pos.get(_coin)
-        _size = fnum(_raw.get("signed_size")) if isinstance(_raw, dict) else fnum(_raw)
-        if abs(_size) <= 1e-12 or _coin in _listed:
-            continue
-        rows.append({"severity": "INFO", "wallet": "not opened by engine", "coin": _coin, "side": "LONG" if _size > 0 else "SHORT", "issue": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE", "manual_signed_size": 0.0, "exchange_signed_size": _size, "last_intent_id": "—", "last_oid": "—", "last_updated_at": "—", "latest_error": "held by the copy account, not opened by the engine: left alone (no adopt, no close)", "count": 1, "action_available": False})
     return rows[:50]
 
 
@@ -6487,14 +6415,6 @@ def _account_card_lines() -> List[str]:
             f'<div class="metric-line"><span>{net}</span><b title="{html.escape(addr)}">{html.escape(addr[:6] + "…" + addr[-4:])}</b></div>']
 
 
-def num_or_none(v: Any) -> Optional[float]:
-    return fnum(v) if has_num(v) else None
-
-
-def known_dual(v: Optional[float], base: float) -> str:
-    return "UNKNOWN" if v is None else dual(v, base)
-
-
 def render_home(state: Dict[str, Any]) -> str:
     state = dict(state)
     ui = load_ui_state()
@@ -6508,19 +6428,15 @@ def render_home(state: Dict[str, Any]) -> str:
     rows = sorted_rows(state)
     metric_rows = [r for r in rows if not r.get("is_user_wallet")]
     included_rows = [r for r in metric_rows if r.get("include_in_portfolio", True)]
-    def pair_total(block: Dict[str, Any]) -> Optional[float]:
-        r, u = num_or_none(block.get("realized")), num_or_none(block.get("unrealized"))
-        return None if r is None or u is None else r + u
-    lead_total = pair_total(lead)
-    copy_total = pair_total(copy)
-    delta_total = num_or_none(delta.get("equity"))
+    lead_total = fnum(lead.get("realized")) + fnum(lead.get("unrealized"))
+    copy_total = fnum(copy.get("realized")) + fnum(copy.get("unrealized"))
+    delta_total = fnum(delta.get("equity"))
     hist = state.get("portfolio_history", []) if isinstance(state.get("portfolio_history", []), list) else []
     lead_dd = get_current_dd(lead, hist, "lead")
     copy_dd = get_current_dd(copy, hist, "copy")
     lead_maxdd = get_max_dd(lead, hist, "lead")
     copy_maxdd = get_max_dd(copy, hist, "copy")
     open_notional = fnum(port.get("open_notional_usd"), sum(fnum(r.get("current_position_usd")) for r in included_rows))
-    open_notional_known = num_or_none(port.get("open_notional_usd")) is not None or "open_notional_usd" not in port
     max_open_notional = fnum(port.get("max_open_notional_usd"), open_notional)
     notional_x = open_notional / user_base if user_base else 0.0
     max_notional_x = max_open_notional / user_base if user_base else 0.0
@@ -6528,12 +6444,9 @@ def render_home(state: Dict[str, Any]) -> str:
     # Read from portfolio dict (which is populated from selected_aggregate) so
     # header and USER row always derive from the same canonical source.
     max_req_lev = fnum(port.get("max_required_leverage"))
-    req_lev_known = num_or_none(port.get("max_required_leverage")) is not None or "max_required_leverage" not in port
     win_avg = fnum(port.get("win_rate", avg([fnum(r.get("win_rate")) for r in included_rows if r.get("exit_count")])))
-    win_known = num_or_none(port.get("win_rate")) is not None or "win_rate" not in port
     avg_trade = avg([fnum(r.get("pnl_per_trade")) for r in included_rows if r.get("exit_count")])
     avg_trade_pct = fnum(port.get("avg_trade_pct"))
-    avg_trade_pct_known = num_or_none(port.get("avg_trade_pct")) is not None
     fill_count = sum(int(r.get("fill_count") or 0) for r in included_rows)
     exit_count = sum(int(r.get("exit_count") or 0) for r in included_rows)
     open_positions = sum(int(r.get("open_position_count") or 0) for r in included_rows)
@@ -6544,14 +6457,14 @@ def render_home(state: Dict[str, Any]) -> str:
         return f'<div class="card group-card {extra_cls}"><div class="label">{title}</div>' + "".join(lines) + '</div>'
     cards = "".join([
         group_card("ACCOUNT (EXCHANGE)", _account_card_lines()),
-        group_card("PNL", [small_metric("LEAD", known_dual(lead_total, user_base), lead_total), small_metric("COPY", known_dual(copy_total, user_base), copy_total), small_metric("Δ", known_dual(delta_total, user_base), delta_total)]),
-        group_card("REALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("realized")), user_base), num_or_none(lead.get("realized"))), small_metric("COPY", known_dual(num_or_none(copy.get("realized")), user_base), num_or_none(copy.get("realized")))]),
-        group_card("UNREALISED", [small_metric("LEAD", known_dual(num_or_none(lead.get("unrealized")), user_base), num_or_none(lead.get("unrealized"))), small_metric("COPY", known_dual(num_or_none(copy.get("unrealized")), user_base), num_or_none(copy.get("unrealized")))]),
+        group_card("PNL", [small_metric("LEAD", dual(lead_total, user_base), lead_total), small_metric("COPY", dual(copy_total, user_base), copy_total), small_metric("Δ", dual(delta_total, user_base), delta_total)]),
+        group_card("REALISED", [small_metric("LEAD", dual(fnum(lead.get("realized")), user_base), fnum(lead.get("realized"))), small_metric("COPY", dual(fnum(copy.get("realized")), user_base), fnum(copy.get("realized")))]),
+        group_card("UNREALISED", [small_metric("LEAD", dual(fnum(lead.get("unrealized")), user_base), fnum(lead.get("unrealized"))), small_metric("COPY", dual(fnum(copy.get("unrealized")), user_base), fnum(copy.get("unrealized")))]),
         group_card("DRAWDOWN", [small_metric("LEAD DD", format_dd(lead_dd, user_base), -lead_dd), small_metric("COPY DD", format_dd(copy_dd, user_base), -copy_dd), small_metric("COPY MAX", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
         group_card("MAX DD", [small_metric("LEAD", format_dd(lead_maxdd, user_base), -lead_maxdd), small_metric("COPY", format_dd(copy_maxdd, user_base), -copy_maxdd)]),
-        group_card("EXPOSURE", [small_metric("OPEN", money(open_notional) if open_notional_known else "UNKNOWN", open_notional if open_notional_known else None), small_metric("MAX", money(max_open_notional), max_open_notional), small_metric("BASE", f"{notional_x:.2f}x / {max_notional_x:.2f}x", notional_x)]),
-        group_card("COPYABILITY", [small_metric("AVG TRADE %", pct(avg_trade_pct, 3) if avg_trade_pct_known else "UNKNOWN", avg_trade_pct if avg_trade_pct_known else None), small_metric("AVG TRADE $", money(avg_trade), avg_trade), small_metric("AVG POS", money(avg_pos_size), avg_pos_size), small_metric("REQ LEV", f"{max_req_lev:.2f}x" if req_lev_known else "UNKNOWN", max_req_lev if req_lev_known else None)]),
-        group_card("ACTIVITY", [small_metric("FILLS", str(fill_count), fill_count), small_metric("EXITS", str(exit_count), exit_count), small_metric("OPEN POS", str(open_positions), open_positions), small_metric("WIN", pct(win_avg) if win_known else "UNKNOWN", win_avg if win_known else None)]),
+        group_card("EXPOSURE", [small_metric("OPEN", money(open_notional), open_notional), small_metric("MAX", money(max_open_notional), max_open_notional), small_metric("BASE", f"{notional_x:.2f}x / {max_notional_x:.2f}x", notional_x)]),
+        group_card("COPYABILITY", [small_metric("AVG TRADE %", pct(avg_trade_pct, 3), avg_trade_pct), small_metric("AVG TRADE $", money(avg_trade), avg_trade), small_metric("AVG POS", money(avg_pos_size), avg_pos_size), small_metric("REQ LEV", f"{max_req_lev:.2f}x", max_req_lev)]),
+        group_card("ACTIVITY", [small_metric("FILLS", str(fill_count), fill_count), small_metric("EXITS", str(exit_count), exit_count), small_metric("OPEN POS", str(open_positions), open_positions), small_metric("WIN", pct(win_avg), win_avg)]),
         group_card("DB HEALTH", [small_metric(health_label, html.escape(health_detail), -1 if "ERROR" in health_label else 0), small_metric("CACHE", str(APP_HEALTH.get("cache_hits", 0)), 0), small_metric("BUILDS", str(APP_HEALTH.get("build_count", 0)), 0)], "health-card"),
     ])
     ranking = ui.get("ranking", {}) if isinstance(ui.get("ranking"), dict) else {}
@@ -7090,24 +7003,6 @@ async def admin_purge_wallet(request: Request):
         return HTMLResponse(f"<h1>400</h1><pre>{html.escape(str(exc))}</pre>", status_code=400)
 
 
-def _floor_note_text() -> str:
-    """Plain words for the stored 24h notional floor, shown in the header Global Controls."""
-    try:
-        raw = _load_live_copy_config().get("global_controls")
-        value = raw.get("min_24h_notional_usd") if isinstance(raw, dict) else None
-    except Exception:
-        value = None
-    if value is None:
-        return "Min 24h notional: not set (testnet default 10,000 USD, mainnet off)"
-    try:
-        amount = float(value)
-    except (TypeError, ValueError):
-        return "Min 24h notional: not set (testnet default 10,000 USD, mainnet off)"
-    if amount <= 0:
-        return "Min 24h notional: off (no floor)"
-    return "Min 24h notional: {:,.0f} USD (opens and adds on markets below this are blocked)".format(amount)
-
-
 def render_live_copy_control_panel() -> str:
     return """
 <div class="section live-copy-centre" id="liveCopyPanel">
@@ -7129,7 +7024,6 @@ def render_live_copy_control_panel() -> str:
         </div>
         <p>These override all wallet settings. 0/blank = OFF. Slippage is shown as %. Internally converted where needed.</p>
         <p id="gcNetworks" class="lc-muted"></p>
-        <p id="gcFloorNote" class="lc-muted">__FLOOR_NOTE__</p>
         <div class="lc-form-grid" id="lcGcForm">
           <label>Max total live exposure ($) <input id="gcMaxTotal" type="number" min="0" step="1" placeholder="0 = disabled"></label>
           <label>Max per-asset directional exposure ($) <input id="gcMaxDir" type="number" min="0" step="1" placeholder="0 = disabled"></label>
@@ -7150,8 +7044,8 @@ def render_live_copy_control_panel() -> str:
   </header>
   <section class="lc-banner" id="lcBanner" aria-label="Overall status">
     <div class="lc-banner-cell"><div class="label" id="lcBannerAcctLabel">Account value</div><div class="value" id="lcBannerAcct">—</div></div>
-    <div class="lc-banner-cell"><div class="label">Sending</div><div class="value" id="lcBannerSending">—</div><div class="lc-send-mode-controls" aria-label="Send mode"><button type="button" id="lcSendModeOff">OFF</button><button type="button" id="lcSendModeCloseOnly">CLOSE ONLY</button><button type="button" id="lcSendModeOn">ON</button><span id="lcSendModeStatus" class="lc-status" aria-live="polite"></span></div></div>
-    <div class="lc-banner-cell lc-banner-health"><div class="label">Health</div><div class="value" id="lcBannerHealth">—</div><button type="button" id="lcAckHealth" class="lc-muted" hidden onclick="ackHealth()">Acknowledge these rows</button></div>
+    <div class="lc-banner-cell"><div class="label">Sending</div><div class="value" id="lcBannerSending">—</div></div>
+    <div class="lc-banner-cell lc-banner-health"><div class="label">Health</div><div class="value" id="lcBannerHealth">—</div></div>
     <div class="lc-banner-cell"><div class="label" id="lcBannerPnlLabel">Account change since run start</div><div class="value" id="lcBannerPnl">—</div></div>
     <div class="lc-banner-cell"><div class="label">Open positions</div><div class="value" id="lcBannerOpen">—</div></div>
     <div class="lc-banner-cell" id="lcBannerRestingCell" hidden><div class="label">Resting orders</div><div class="value" id="lcBannerResting">—</div></div>
@@ -7487,22 +7381,15 @@ function renderBanner(){
  const set=(id,html,cls,title)=>{const el=root.querySelector('#'+id);if(!el)return;el.innerHTML=html;el.className='value '+(cls||'');if(title!=null)el.title=title;};
  const al=root.querySelector('#lcBannerAcctLabel');if(al)al.textContent='Account value'+(net?' ('+net+')':'');
  set('lcBannerAcct',b.account_value!=null?'$'+Number(b.account_value).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):dash(b.account_value_reason),'');
-  const mode=String(b.send_mode||st.send_mode||'OFF').toUpperCase();
-  const shownMode=mode==='CLOSE'?'CLOSE ONLY':(['OFF','ON'].includes(mode)?mode:'OFF');
-  set('lcBannerSending',shownMode,shownMode==='ON'?'lc-green':shownMode==='CLOSE ONLY'?'lc-amber':'lc-grey',shownMode==='ON'?'new entries and closes may be sent':shownMode==='CLOSE ONLY'?'only closes may be sent':'sending is switched off');
+ const armed=lcAudit.master_real_orders_enabled===true;  // the master switch only
+ set('lcBannerSending',armed?'ON':'OFF',armed?'lc-green':'lc-grey',armed?'real orders are being sent':'sending is switched off (a choice, not a fault)');
  set('lcBannerHealth',h(hl.text||'—'),levelCls(hl.level),'');
- const ab=root.querySelector('#lcAckHealth');if(ab)ab.hidden=!hl.ack_fingerprint;
  const pl=root.querySelector('#lcBannerPnlLabel');if(pl)pl.textContent='Account change since '+(b.net_pnl_start_time?fmtWhen(Date.parse(b.net_pnl_start_time)):'run start');
  set('lcBannerPnl',(b.net_pnl_since_start!=null?signedMoney(b.net_pnl_since_start):dash(b.net_pnl_reason||'start value unknown'))+(b.net_pnl_partial?' <span class="lc-tag lc-amber" title="part of the exchange history could not be read">partial</span>':''),signCls(b.net_pnl_since_start),'actual change in account value; breakdown in "Does the P&L add up?"');
  set('lcBannerOpen',b.open_positions!=null?String(b.open_positions):dash('exchange not readable'),'');
  const rc=root.querySelector('#lcBannerRestingCell');if(rc){rc.hidden=(b.resting_orders==null);if(b.resting_orders!=null)set('lcBannerResting',String(b.resting_orders),'');}
  const tech=root.querySelector('#lcHealthTechBody');if(tech)tech.innerHTML=(hl.technical||[]).map(t=>`<li>${h(t)}</li>`).join('')||'<li>nothing to report</li>';
  const rn=root.querySelector('#lcRestartNote');if(rn)rn.hidden=!st.ws_restart_needed;
-}
-async function ackHealth(){
-  const r=await fetch('/api/health/acknowledge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note:'acknowledged from the banner'})});
-  const j=await r.json().catch(()=>({ok:false,error:'no reply'}));
-  if(j.ok){location.reload();}else{alert('Not acknowledged: '+(j.error||'unknown error'));}
 }
 function renderTally(){
  const t=lcAudit.pnl_tally||{}, box=root.querySelector('#lcTally'); if(!box)return;
@@ -7796,9 +7683,7 @@ function render(){
  const wo=root.querySelector('#lcWsOverall');if(wo){wo.textContent=feed.text;wo.className=feed.cls;}
  renderBanner(); renderTally(); renderTopStatus(); renderCards(); renderWallets(); renderAudit(); renderHealth(); renderPositions(); renderExecQuality();
 }
-function gcFloorText(v){return (v===null||v===undefined)?'Min 24h notional: not set (testnet default 10,000 USD, mainnet off)':(Number(v)>0?'Min 24h notional: '+Number(v).toLocaleString('en-US',{maximumFractionDigits:0})+' USD (opens and adds on markets below this are blocked)':'Min 24h notional: off (no floor)');}
-function setGcFloor(gc){const fn=root.querySelector('#gcFloorNote');if(fn)fn.textContent=gcFloorText((gc||{}).min_24h_notional_usd);}
-async function refresh(quiet){try{if(!quiet)msg('Loading...');const [cfg,health,audit,gcr]=await Promise.all([jget('/api/live-config'),jget('/api/live-ws-health'),jget('/api/live-audit-summary'),jget('/api/global-controls')]);lcConfig=cfg.config||{wallets:{}};lcHealth=health.health||{};lcAudit=audit||{};render();loadGcForm(gcr.global_controls||{});setGcFloor(gcr.global_controls);const nw=root.querySelector('#gcNetworks');if(nw&&gcr.networks)nw.textContent='Leader feed: '+gcr.networks.leader+' | Follower account: '+gcr.networks.follower+' | Markets: every market the leaders trade'+((gcr.networks.follower_dexes||[]).length>1?' (always read: '+gcr.networks.follower_dexes.join(', ')+')':'')+' | State folder: '+(gcr.networks.state_dir||'');if(!quiet)msg('Loaded');}catch(e){msg(e.message||String(e),true);}}
+async function refresh(quiet){try{if(!quiet)msg('Loading...');const [cfg,health,audit,gcr]=await Promise.all([jget('/api/live-config'),jget('/api/live-ws-health'),jget('/api/live-audit-summary'),jget('/api/global-controls')]);lcConfig=cfg.config||{wallets:{}};lcHealth=health.health||{};lcAudit=audit||{};render();loadGcForm(gcr.global_controls||{});const nw=root.querySelector('#gcNetworks');if(nw&&gcr.networks)nw.textContent='Leader feed: '+gcr.networks.leader+' | Follower account: '+gcr.networks.follower+' | Markets: every market the leaders trade'+((gcr.networks.follower_dexes||[]).length>1?' (always read: '+gcr.networks.follower_dexes.join(', ')+')':'')+' | State folder: '+(gcr.networks.state_dir||'');if(!quiet)msg('Loaded');}catch(e){msg(e.message||String(e),true);}}
 function loadGcForm(gc){
   const f=(id,v)=>{const el=root.querySelector('#'+id);if(el&&v!=null)el.value=v;};
   const st=(id,v)=>{const el=root.querySelector('#'+id);if(el)el.textContent=Number(v||0)<=0?'OFF':'';};
@@ -7808,7 +7693,7 @@ function loadGcForm(gc){
   const closePct=gc.max_close_adverse_diff_pct!=null?gc.max_close_adverse_diff_pct:0;
   f('gcMktPct',mktPct);f('gcCloseAdv',closePct);st('gcCloseAdvState',closePct);
   {const el=root.querySelector('#gcMktPctState');if(el)el.textContent=Number(mktPct||0)<=0?'0 = NO slippage allowed: orders are priced exactly at the reference price and may not fill':'';}
-  f('gcAllowlist',(gc.symbol_allowlist||[]).join(','));f('gcBlocklist',(gc.symbol_blocklist||[]).join(','));window.__gcBlockCount=(gc.symbol_blocklist||[]).length;window.__gcBlockLoaded=(gc.symbol_blocklist||[]).map(s=>String(s).trim().toUpperCase()).join(',');
+  f('gcAllowlist',(gc.symbol_allowlist||[]).join(','));f('gcBlocklist',(gc.symbol_blocklist||[]).join(','));
 }
 root.querySelector('#lcRefresh').addEventListener('click',()=>refresh());
 const gcPanel=root.querySelector('#lcGlobalControlsPanel'), gcToggle=root.querySelector('#lcGcToggle'), gcClose=root.querySelector('#lcGcClose');
@@ -7820,24 +7705,10 @@ root.querySelector('#lcGcSave').addEventListener('click',async()=>{
   const gs=root.querySelector('#lcGcStatus');
   const g=id=>parseFloat(root.querySelector('#'+id).value)||0;
   const gl=id=>(root.querySelector('#'+id).value||'').split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
-  const gcBlockNow=gl('gcBlocklist');let gcConfirmClear=false;
-  if(gcBlockNow.length===0&&(window.__gcBlockCount||0)>0){if(!window.confirm('Clear the symbol blocklist? Opens and adds on those markets will be allowed again.')){gs.textContent='Not saved: blocklist unchanged';gs.className='lc-status lc-bad';return;}gcConfirmClear=true;}
-  const gcBlockChanged=gcBlockNow.join(',')!==(window.__gcBlockLoaded||'');
   try{gs.textContent='Saving...';gs.className='lc-status';
-    await jpost('/api/global-controls',{max_total_live_exposure_usd:g('gcMaxTotal'),max_asset_directional_exposure_usd:g('gcMaxDir'),max_daily_loss_usd:g('gcMaxDailyLoss'),max_wallet_exposure_usd:g('gcMaxWallet'),max_order_notional_usd:g('gcMaxOrder'),marketable_slippage_pct:g('gcMktPct'),max_close_adverse_diff_pct:g('gcCloseAdv'),symbol_allowlist:gl('gcAllowlist'),symbol_blocklist:gcBlockChanged?gcBlockNow:undefined,confirm_clear_blocklist:gcConfirmClear});
-    setGcFloor((await jget('/api/global-controls')).global_controls);
+    await jpost('/api/global-controls',{max_total_live_exposure_usd:g('gcMaxTotal'),max_asset_directional_exposure_usd:g('gcMaxDir'),max_daily_loss_usd:g('gcMaxDailyLoss'),max_wallet_exposure_usd:g('gcMaxWallet'),max_order_notional_usd:g('gcMaxOrder'),marketable_slippage_pct:g('gcMktPct'),max_close_adverse_diff_pct:g('gcCloseAdv'),symbol_allowlist:gl('gcAllowlist'),symbol_blocklist:gl('gcBlocklist')});
     gs.textContent='Saved';gs.className='lc-status lc-ok';}catch(e){gs.textContent=e.message||String(e);gs.className='lc-status lc-bad';}
 });
- async function changeSendMode(mode){
-   const label=mode==='CLOSE'?'CLOSE ONLY':mode;
-   if(!window.confirm('Change send mode to '+label+'? This setting change does not place or cancel orders.'))return;
-   const status=root.querySelector('#lcSendModeStatus');
-   try{status.textContent='Saving...';status.className='lc-status';await jpost('/api/global-controls',{send_mode:mode,confirmed:true});await refresh(true);status.textContent='Saved';status.className='lc-status lc-ok';}
-   catch(e){status.textContent=e.message||String(e);status.className='lc-status lc-bad';}
- }
- root.querySelector('#lcSendModeOff').addEventListener('click',()=>changeSendMode('OFF'));
- root.querySelector('#lcSendModeCloseOnly').addEventListener('click',()=>changeSendMode('CLOSE ONLY'));
- root.querySelector('#lcSendModeOn').addEventListener('click',()=>changeSendMode('ON'));
 root.querySelectorAll('[data-lc-modal]').forEach(btn=>btn.addEventListener('click',()=>{const m=root.querySelector('#'+btn.dataset.lcModal);if(m){m.classList.add('active');m.setAttribute('aria-hidden','false');}}));
 root.querySelectorAll('[data-lc-close]').forEach(btn=>btn.addEventListener('click',()=>{const m=btn.closest('.lc-modal-backdrop');if(m){m.classList.remove('active');m.setAttribute('aria-hidden','true');}}));
 root.querySelectorAll('[data-lc-tab]').forEach(btn=>btn.addEventListener('click',()=>{root.querySelectorAll('[data-lc-tab]').forEach(b=>b.classList.remove('active'));root.querySelectorAll('[data-lc-panel]').forEach(p=>p.classList.remove('active'));btn.classList.add('active');root.querySelector(`[data-lc-panel="${btn.dataset.lcTab}"]`).classList.add('active');}));
@@ -7868,7 +7739,7 @@ root.querySelector('#lcWalletRows').addEventListener('click',async e=>{
 refresh();
 })();
 </script>
-""".replace("__FLOOR_NOTE__", _floor_note_text())
+"""
 
 
 @app.get("/wallet/{wallet}", response_class=HTMLResponse)
@@ -8099,9 +7970,7 @@ def get_live_copy_summary():
 @app.get("/api/global-controls")
 def get_global_controls():
     cfg = _load_live_copy_config()
-    mode = _send_mode(cfg)
-    return JSONResponse({"ok": True, "send_mode": "CLOSE ONLY" if mode == "CLOSE" else mode,
-                         "global_controls": _global_controls_for_ui(cfg.get("global_controls", _GLOBAL_CONTROLS_DEFAULTS)),
+    return JSONResponse({"ok": True, "global_controls": _global_controls_for_ui(cfg.get("global_controls", _GLOBAL_CONTROLS_DEFAULTS)),
                          "networks": {"leader": NETWORKS["leader"]["network"], "follower": FOLLOWER_NETWORK,
                                       "state_dir": str(LIVE_COPY_AUDIT_DIR),
                                       # HIP-3 markets read even before any leader trades them; the engine also
@@ -8114,29 +7983,11 @@ async def set_global_controls(req: Request):
     try:
         body = await req.json()
         config = _load_live_copy_config()
-        # keep every key already on disk, including keys the loader's normaliser does not know (follower_leverage,
-        # liq_parity, runtime flags): read the raw file, not the normalised copy, so a save never erases them
-        _raw_config = json.loads(LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8-sig")) if LIVE_COPY_CONFIG_FILE.exists() else {}
-        _raw_controls = _raw_config.get("global_controls") if isinstance(_raw_config, dict) else None
-        kept = dict(_raw_controls) if isinstance(_raw_controls, dict) else {}
+        kept = {k: v for k, v in (config.get("global_controls") or {}).items() if k not in _GLOBAL_CONTROLS_DEFAULTS and k != "marketable_slippage_pct"}
         submitted = {k: v for k, v in body.items() if k in _GLOBAL_CONTROLS_DEFAULTS or k == "marketable_slippage_pct"} if isinstance(body, dict) else {}
-        if isinstance(body, dict) and body.get("confirmed") is True and "send_mode" in body:
-            raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
-            kept["send_mode"] = "CLOSE" if raw_mode in {"CLOSE", "CLOSE ONLY", "CLO"} else raw_mode if raw_mode in {"OFF", "ON"} else "OFF"
-        normalised = _normalise_global_controls(submitted)
-        if "symbol_blocklist" in submitted:
-            # a save that would empty a non-empty effective list needs an explicit confirmation (the form cannot silently clear it)
-            prev_block = _effective_symbol_blocklist(kept.get("symbol_blocklist") if "symbol_blocklist" in kept else None)
-            if prev_block and not normalised.get("symbol_blocklist") and not (isinstance(body, dict) and body.get("confirm_clear_blocklist") is True):
-                return JSONResponse({"ok": False, "error": "BLOCKLIST_CLEAR_NEEDS_CONFIRMATION",
-                                     "detail": "the symbol blocklist is not empty; send confirm_clear_blocklist:true to clear it"},
-                                    status_code=409)
-        updates = {"marketable_bps" if k == "marketable_slippage_pct" else k: normalised["marketable_bps" if k == "marketable_slippage_pct" else k] for k in submitted}
-        config["global_controls"] = {**kept, **updates, "send_mode": kept.get("send_mode", "OFF")}
+        config["global_controls"] = {**kept, **_normalise_global_controls(submitted)}
         _save_live_copy_config(config)
-        mode = _send_mode(config)
-        return JSONResponse({"ok": True, "send_mode": "CLOSE ONLY" if mode == "CLOSE" else mode,
-                             "global_controls": _global_controls_for_ui(config["global_controls"])})
+        return JSONResponse({"ok": True, "global_controls": _global_controls_for_ui(config["global_controls"])})
     except Exception as exc:
         return _live_config_error(type(exc).__name__)
 
@@ -8175,26 +8026,6 @@ def get_live_audit_summary():
         if stale is not None:
             return JSONResponse({**stale, "cache_hit": True, "stale": True, "error": str(exc)})
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-
-
-@app.post("/api/health/acknowledge")
-async def acknowledge_health(req: Request):
-    """Log the operator's acknowledgement of the amber rows (never a red one: the banner only offers it when amber).
-    Appends to health_acknowledgements.jsonl; a later change in the rows brings the amber back."""
-    try:
-        body = await req.json()
-        integ = load_json(LIVE_COPY_INTEGRITY_STATUS_FILE, {})
-        hard = integ.get("hard_copy_invariant") if isinstance(integ.get("hard_copy_invariant"), dict) else {}
-        fp = _amber_fingerprint(hard.get("counts") if isinstance(hard.get("counts"), dict) else {})
-        if fp == _amber_fingerprint({}):
-            return JSONResponse({"ok": False, "error": "nothing to acknowledge: no unclassified or red rows"}, status_code=400)
-        row = {"at": datetime.now(timezone.utc).isoformat(), "fingerprint": fp,
-               "note": str(body.get("note") or "")[:200]}
-        with open(HEALTH_ACK_LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
-        return JSONResponse({"ok": True, "acknowledged": row})
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": type(exc).__name__}, status_code=500)
 
 
 @app.post("/api/live-config/add-wallet")
