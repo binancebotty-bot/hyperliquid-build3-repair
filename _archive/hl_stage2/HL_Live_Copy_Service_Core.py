@@ -6475,6 +6475,7 @@ class SenderGateway:
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         if not self._reduce_only_for_intent(intent):
             return False, size, ""
+        size = min(abs(size), abs(self._sleeve_now(intent)))  # sleeve cap: a close never exceeds our own opened quantity
         timing = timing if timing is not None else {}
         if sz_dec is None:
             return True, size, ""
