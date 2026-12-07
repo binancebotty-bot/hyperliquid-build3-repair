@@ -65,6 +65,13 @@ MANUAL_WALLETS_FILE = BASE_DIR / "manual_wallets.txt"
 PURGED_WALLETS_FILE = BASE_DIR / "purged_wallets.txt"
 import exchange_truth as _XNET  # noqa: E402  same network selection and state folder as the engine
 import integrity_clear as _IC  # noqa: E402  operator clears of integrity red rows (audit-only)
+import HL_Live_Copy_Service_Core as _LIVE_CORE  # noqa: E402  shared enable-time transitions
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "watchdog"))  # repo watchdog/ folder
+try:  # the watchdog must never take the UI down; a failure shows a red health cell
+    from banner_guard import apply_guarded_health  # noqa: E402
+except Exception as _wd_exc:  # noqa: BLE001
+    def apply_guarded_health(banner, status, now, _exc=_wd_exc):
+        banner["health"] = {"level": "red", "text": f"Watchdog unavailable: {type(_exc).__name__}"}
 _NET_ENV = _XNET.env_with_file(Path(os.environ.get("HL_LIVE_ENV_FILE") or BASE_DIR.parent / "hl_stage2.env"))  # as the engine
 try:
     NETWORKS = _XNET.resolve_networks(_NET_ENV)
@@ -950,6 +957,12 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 
 
 def _save_live_copy_config(config: Dict[str, Any]) -> None:
+    previous = _load_live_copy_config()
+    old_wallets = {**previous["archived_wallets"], **previous["wallets"]}
+    now_ms = int(time.time() * 1000)
+    for wallet, wallet_cfg in (config.get("wallets") or {}).items():
+        if isinstance(wallet_cfg, dict):
+            config["wallets"][wallet] = _LIVE_CORE.apply_enable_flip(old_wallets.get(wallet, {}), wallet_cfg, now_ms)
     LIVE_COPY_AUDIT_DIR.mkdir(parents=True, exist_ok=True)
     _atomic_write_json(LIVE_COPY_CONFIG_FILE, config)
 
