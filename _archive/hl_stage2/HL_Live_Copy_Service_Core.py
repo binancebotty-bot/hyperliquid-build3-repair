@@ -6466,8 +6466,8 @@ class SenderGateway:
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
         """Boss (2026-10-11): a follower close is not reduce-only by default, because the follower may need to move its
         exposure the other way to follow the leader. Returns (reduce_only, size, skip_reason).
-        The close is sized from the follower's net target (the ledger's net in the coin after this close) against the
-        exchange's net position, and never exceeds this leader's own close. CLOSE ONLY (a wallet's mode and the header
+        The close is sized to this leader's own sleeve (Boss 2026-12-07: sleeve cap only): it never exceeds our own opened
+        quantity, whatever other leaders hold. CLOSE ONLY (a wallet's mode and the header
         control alike) applies to the LEADER side: only leader closes are followed, never entries or adds. It does not
         limit the follower account, so every sleeve can close out even when that raises the follower's exposure (Boss,
         12 Oct). Reduce-only only where the exchange requires it (a dust close of the whole account position, or a trimmed
@@ -6496,7 +6496,7 @@ class SenderGateway:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
         if ledger_may_lag:
             # Exit recovery remainder (the ledger may not hold the part already filled). Boss 30 Nov 12:50Z, line 9 (final):
-            # the owned size, not clamped to the exchange net, not reduce-only. The remainder is already net of the filled part,
+            # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. The remainder is already net of the filled part,
             # so the owned size is the remainder. A readable flat net sends nothing.
             if abs(ex_net) <= POSITION_EPSILON:
                 return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
@@ -6505,14 +6505,14 @@ class SenderGateway:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
             return False, lag_owned, ""
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
-        # owned size, NOT clamped to the exchange net. A readable flat net sends nothing.
+        # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. A readable flat net sends nothing.
         if abs(ex_net) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat: the owed part is moot
             return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
             return False, 0.0, f"owned close rounds to nothing (this close {delta})"
-        # Boss 30 Nov 12:38Z, ruling (2): a close MAY cross zero when other sleeves share the coin (no clamp here).
+        # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve.
         # Ruling (4): a ledger/exchange mismatch only alerts and logs; the owned size still goes out, NOT reduce-only.
         if abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
             log_error("close_ledger_exchange_mismatch", RuntimeError(

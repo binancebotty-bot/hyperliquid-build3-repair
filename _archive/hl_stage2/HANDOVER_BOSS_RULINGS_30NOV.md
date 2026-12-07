@@ -7,7 +7,7 @@ rule. Line numbers below count the bullets under "Closes and trading invariants"
 - 30 Nov 12:50Z, FINAL. Boss: "if we change the amount to suit our individual exchange account versus what the leader ratio
   is telling us to do, then we fuck another sleeve for another account. If the status of other accounts means that our account
   should be at -2, then that is exactly what the fuck should happen." Ruling: a close sends the OWNED sleeve size, not adjusted
-  to our exchange net, not reduce-only, unless the exchange itself requires reduce-only (line 9). Applies to every close path:
+  to our own sleeve (Boss 2026-12-07: sleeve cap only, supersedes the exchange-net wording), not reduce-only, unless the exchange itself requires reduce-only (line 9). Applies to every close path:
   main, sole sleeve, mismatch, held re-send, and exit-recovery remainder.
   Governance text this overrides (all in the project folder):
   * source-docs/local-trading/Hyperliquid scanner/LIVE WALLET TRADING/BUILD_CONTRACT.md
