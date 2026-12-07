@@ -66,7 +66,11 @@ MANUAL_WALLETS_FILE = BASE_DIR / "manual_wallets.txt"
 PURGED_WALLETS_FILE = BASE_DIR / "purged_wallets.txt"
 import exchange_truth as _XNET  # noqa: E402  same network selection and state folder as the engine
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "watchdog"))  # repo watchdog/ folder
-from engine_watchdog import apply_banner_health  # noqa: E402
+try:  # the watchdog must never take the UI down; a failure shows a red health cell
+    from banner_guard import apply_guarded_health  # noqa: E402
+except Exception as _wd_exc:  # noqa: BLE001
+    def apply_guarded_health(banner, status, now, _exc=_wd_exc):
+        banner["health"] = {"level": "red", "text": f"Watchdog unavailable: {type(_exc).__name__}"}
 _NET_ENV = _XNET.env_with_file(Path(os.environ.get("HL_LIVE_ENV_FILE") or BASE_DIR.parent / "hl_stage2.env"))  # as the engine
 try:
     NETWORKS = _XNET.resolve_networks(_NET_ENV)
@@ -1454,7 +1458,7 @@ def _live_audit_summary_full() -> Dict[str, Any]:
         "open_positions": len(open_positions_now) if isinstance(open_positions_now, list) else None,
         "resting_orders": live_top_status.get("resting_entry_limits"),
     }
-    apply_banner_health(status_banner, load_json(LIVE_COPY_AUDIT_DIR / "watchdog_status.json", None), datetime.now(timezone.utc))
+    apply_guarded_health(status_banner, load_json(LIVE_COPY_AUDIT_DIR / "watchdog_status.json", None), datetime.now(timezone.utc))
     fills_recent = exchange_snapshot.get("realized_fill_points") or exchange_snapshot.get("actual_user_fills_recent", [])
     rpnl_points: List[Dict[str, Any]] = []
     for _fill in (fills_recent if isinstance(fills_recent, list) else []):
