@@ -6776,6 +6776,20 @@ class SenderGateway:
             log_error("owed_settle", exc)
 
     def _owed_stuck_check(self) -> None:
+        if self.ledger is not None:
+            for key, entry in list(self.owed._data.items()):
+                if not entry.get("held"):
+                    continue
+                try:
+                    wallet, coin = key.split("|", 1)
+                    if abs(self.ledger.wallet_coin_position(wallet, coin)) <= POSITION_EPSILON:
+                        self.owed.clear(wallet, coin)
+                        self.audit.append_reconciliation(
+                            "OWED_HELD_CLEARED_SLEEVE_FLAT", "CLEARED", leader_wallet=wallet, coin=coin,
+                            owed=entry.get("owed"), action="CLEARED", engine_can_send="False",
+                            notes="held owed close cleared because sleeve is flat; no order sent")
+                except Exception as exc:
+                    log_error("owed_held_cleared_sleeve_flat", exc)
         for k, entry in self.owed.stuck(utc_now_ms()):
             log_error("owed_close_stuck", RuntimeError(
                 "OWED_CLOSE_STUCK %s side=%s owed=%s since_ms=%s intents=%s" % (
