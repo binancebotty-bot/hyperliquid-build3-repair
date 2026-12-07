@@ -6,6 +6,7 @@ import datetime as dt
 
 SNAPSHOT_MAX_AGE = dt.timedelta(minutes=2)
 CLOSE_RETRY_MAX_AGE = dt.timedelta(minutes=10)
+CLOSE_RETRY_FUTURE_SKEW = dt.timedelta(seconds=5)  # a stamp ahead of now by more than this is a clock fault
 BAD_SEND_STATES = {"SDK_UNAVAILABLE", "SENDER_NOT_CONFIGURED"}
 
 
@@ -50,13 +51,21 @@ def check_close_retry(rows, now):
     for row in rows:
         if not isinstance(row, dict) or row.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED":
             continue
+        timestamp = row.get("ts")
         try:
-            stamped = _parse_utc(row["ts"])
-        except (KeyError, TypeError, ValueError):
-            alerts.append("close retry row has missing or unparseable ts")
+            stamped = _parse_utc(timestamp)
+        except (TypeError, ValueError):
+            timestamp = row.get("created_at")
+            try:
+                stamped = _parse_utc(timestamp)
+            except (TypeError, ValueError):
+                alerts.append("close retry row has missing or unparseable ts")
+                continue
+        if stamped - now > CLOSE_RETRY_FUTURE_SKEW:
+            alerts.append(f"close retry row timestamp is in the future: {timestamp}")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {row['ts']}")
+            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {timestamp}")
     return alerts
 
 
