@@ -3180,10 +3180,10 @@ class ConfigManager:
     def _send_mode_of(cfg: Dict[str, Any]) -> str:
         """Resolve global_controls.send_mode to OFF, CLOSE, or ON; missing or invalid values fail closed."""
         gc = cfg.get("global_controls") if isinstance(cfg.get("global_controls"), dict) else {}
-        raw = str(gc.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
-        if raw in {"OFF", "ON"}:
+        raw = gc.get("send_mode")
+        if raw == "OFF" or raw == "ON":
             return raw
-        if raw in {"CLOSE", "CLOSE ONLY", "CLO"}:
+        if raw == "CLOSE" or raw == "CLOSE ONLY":
             return "CLOSE"
         return "OFF"
 

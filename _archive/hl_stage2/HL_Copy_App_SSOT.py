@@ -909,6 +909,7 @@ def _normalise_global_controls(raw: Any) -> Dict[str, Any]:
                 out[k] = max(0.0, fnum(raw[k]))
     if "marketable_slippage_pct" in raw:
         out["marketable_bps"] = max(0.0, fnum(raw.get("marketable_slippage_pct")) * 100.0)
+    out["send_mode"] = raw.get("send_mode", "UNKNOWN")
     return out
 
 
@@ -937,7 +938,7 @@ def _load_live_copy_config() -> Dict[str, Any]:
     cfg["archived_wallets"] = archived if isinstance(archived, dict) else {}
     gc = cfg.get("global_controls")
     normalised_controls = _normalise_global_controls(gc if isinstance(gc, dict) else {})
-    # send_mode is not a numeric default, so keep its raw value; _send_mode resolves it (missing or invalid = OFF).
+    # send_mode is not numeric; preserve the raw value so invalid or missing state remains UNKNOWN.
     if isinstance(gc, dict) and "send_mode" in gc:
         normalised_controls["send_mode"] = gc.get("send_mode")
     cfg["global_controls"] = normalised_controls
@@ -1124,19 +1125,19 @@ def _latest_row(rows: List[Dict[str, Any]], predicate) -> Dict[str, Any]:
 
 
 def _send_mode(live_config: Dict[str, Any]) -> str:
-    """OFF / CLOSE / ON exactly as the engine reads global_controls.send_mode."""
+    """OFF / CLOSE / ON, with invalid or missing stored values displayed as UNKNOWN."""
     gc = live_config.get("global_controls") if isinstance(live_config, dict) else None
-    raw = str((gc or {}).get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ") if isinstance(gc, dict) else ""
-    if raw in {"OFF", "ON"}:
+    raw = gc.get("send_mode") if isinstance(gc, dict) else None
+    if raw == "OFF" or raw == "ON":
         return raw
-    if raw in {"CLOSE", "CLOSE ONLY", "CLO"}:
+    if raw == "CLOSE" or raw == "CLOSE ONLY":
         return "CLOSE"
-    return "OFF"
+    return "UNKNOWN"
 
 
 def _master_switch_on(live_config: Dict[str, Any]) -> bool:
     """Sending armed (CLOSE ONLY counts: closes still go out), as the engine reads it each cycle."""
-    return _send_mode(live_config) != "OFF"
+    return _send_mode(live_config) in {"ON", "CLOSE"}
 
 
 def _engine_ws_enabled(ws_health: Dict[str, Any], service_state: Dict[str, Any]) -> bool:
@@ -1151,6 +1152,7 @@ def _engine_ws_enabled(ws_health: Dict[str, Any], service_state: Dict[str, Any])
 ENGINE_STALE_SEC = float(os.getenv("HL_SCREEN_ENGINE_STALE_SEC", "180"))
 _BLOCK_REASON_WORDS = {
     "SENDER_KEY_NOT_VALID": "the exchange rejected the engine's signing key",
+    "BUILDER_DEX_LIST_UNAVAILABLE": "the builder DEX list could not be loaded",
     "WS_FEED_STALE": "the leader feed went quiet",
     "COPY_POLL_STALE": "the follower account has not been read recently",
     "UNRECONCILED_FILLED_SENDS": "some filled orders are not yet matched to the ledger",
@@ -1356,8 +1358,9 @@ def _build_live_top_status(
     copy_poll = str(service_state.get("copy_account_status") or service_state.get("last_copy_account_status") or service_state.get("copy_status") or "DOWN").upper()
     if not copy_poll or copy_poll in {"", "NONE", "UNKNOWN"}:
         copy_poll = "DOWN"
-    master = _master_switch_on(live_config)  # the switch itself, not a lagging copy of it
-    effective = master and (bool(service_state.get("effective_real_orders_enabled")) if "effective_real_orders_enabled" in service_state else True)
+    send_mode = _send_mode(live_config)
+    master = send_mode in {"ON", "CLOSE"}  # the switch itself, not a lagging copy of it
+    effective = service_state.get("effective_real_orders_enabled") if isinstance(service_state.get("effective_real_orders_enabled"), bool) else None
     send_block_reason = "" if master else "MASTER_REAL_ORDERS_OFF"
     if master and not effective:
         send_block_reason = str(service_state.get("send_block_reason") or "")
@@ -1385,8 +1388,8 @@ def _build_live_top_status(
         "ws_enabled": ws_enabled,
         "ws_restart_needed": restart_needed,
         "copy_poll_status": copy_poll,
-        "send_mode": _send_mode(live_config),
-        "sending": "ON" if master else "OFF",
+        "send_mode": send_mode,
+        "sending": "CLOSE ONLY" if effective is True and send_mode == "CLOSE" else "ON" if effective is True and send_mode == "ON" else "OFF" if effective is False else "UNKNOWN",
         "live_wallets": live_wallets,
         "health": health,
         "resting_entry_limits": inum(service_state.get("resting_entry_limits")) if "resting_entry_limits" in service_state else None,
@@ -1574,7 +1577,17 @@ def _live_audit_summary_full() -> Dict[str, Any]:
         "net_pnl_partial": bool(pnl_tally.get("partial")),
         "open_positions": len(open_positions_now) if isinstance(open_positions_now, list) else None,
         "resting_orders": live_top_status.get("resting_entry_limits"),
+        "effective_real_orders_enabled": live_top_status.get("effective_real_orders_enabled"),
     }
+    import sys
+    watchdog_dir = BASE_DIR.parent.parent / "watchdog"
+    sys.path.insert(0, str(watchdog_dir))
+    try:
+        from banner_guard import apply_guarded_health
+        watchdog_status = load_json(LIVE_COPY_AUDIT_DIR / "watchdog_status.json", None)
+        apply_guarded_health(status_banner, watchdog_status, datetime.now(timezone.utc))
+    finally:
+        sys.path.remove(str(watchdog_dir))
     fills_recent = exchange_snapshot.get("realized_fill_points") or exchange_snapshot.get("actual_user_fills_recent", [])
     rpnl_points: List[Dict[str, Any]] = []
     for _fill in (fills_recent if isinstance(fills_recent, list) else []):
@@ -7558,9 +7571,10 @@ function renderBanner(){
  const set=(id,html,cls,title)=>{const el=root.querySelector('#'+id);if(!el)return;el.innerHTML=html;el.className='value '+(cls||'');if(title!=null)el.title=title;};
  const al=root.querySelector('#lcBannerAcctLabel');if(al)al.textContent='Account value'+(net?' ('+net+')':'');
  set('lcBannerAcct',b.account_value!=null?'$'+Number(b.account_value).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):dash(b.account_value_reason),'');
-  const mode=String(b.send_mode||st.send_mode||'OFF').toUpperCase();
-  const shownMode=mode==='CLOSE'?'CLOSE ONLY':(['OFF','ON'].includes(mode)?mode:'OFF');
-  set('lcBannerSending',shownMode,shownMode==='ON'?'lc-green':shownMode==='CLOSE ONLY'?'lc-amber':'lc-grey',shownMode==='ON'?'new entries and closes may be sent':shownMode==='CLOSE ONLY'?'only closes may be sent':'sending is switched off');
+  const effective=b.effective_real_orders_enabled!==undefined?b.effective_real_orders_enabled:st.effective_real_orders_enabled!==undefined?st.effective_real_orders_enabled:lcAudit.effective_real_orders_enabled;
+  const mode=String(b.send_mode||st.send_mode||'UNKNOWN');
+  const shownMode=effective===true?(mode==='ON'?'ON':mode==='CLOSE'?'CLOSE ONLY':'UNKNOWN'):effective===false?'OFF':'UNKNOWN';
+  set('lcBannerSending',shownMode,shownMode==='ON'?'lc-green':shownMode==='CLOSE ONLY'?'lc-amber':'lc-grey',shownMode==='ON'?'new entries and closes may be sent':shownMode==='CLOSE ONLY'?'only exits may be sent':shownMode==='OFF'?'sending is switched off':'effective sending state is unknown');
  set('lcBannerHealth',h(hl.text||'—'),levelCls(hl.level),'');
  const ab=root.querySelector('#lcAckHealth');if(ab)ab.hidden=!hl.ack_fingerprint;
  const pl=root.querySelector('#lcBannerPnlLabel');if(pl)pl.textContent='Account change since '+(b.net_pnl_start_time?fmtWhen(Date.parse(b.net_pnl_start_time)):'run start');
@@ -8195,6 +8209,10 @@ def get_global_controls():
 async def set_global_controls(req: Request):
     try:
         body = await req.json()
+        if isinstance(body, dict) and "send_mode" in body:
+            raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
+            if raw_mode not in {"ON", "OFF", "CLOSE", "CLOSE ONLY"}:
+                return JSONResponse({"ok": False, "error": "INVALID_SEND_MODE"}, status_code=422)
         config = _load_live_copy_config()
         # keep every key already on disk, including keys the loader's normaliser does not know (follower_leverage,
         # liq_parity, runtime flags): read the raw file, not the normalised copy, so a save never erases them
@@ -8204,7 +8222,7 @@ async def set_global_controls(req: Request):
         submitted = {k: v for k, v in body.items() if k in _GLOBAL_CONTROLS_DEFAULTS or k == "marketable_slippage_pct"} if isinstance(body, dict) else {}
         if isinstance(body, dict) and body.get("confirmed") is True and "send_mode" in body:
             raw_mode = str(body.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
-            kept["send_mode"] = "CLOSE" if raw_mode in {"CLOSE", "CLOSE ONLY", "CLO"} else raw_mode if raw_mode in {"OFF", "ON"} else "OFF"
+            kept["send_mode"] = "CLOSE" if raw_mode == "CLOSE ONLY" else raw_mode
         normalised = _normalise_global_controls(submitted)
         if "symbol_blocklist" in submitted:
             # a save that would empty a non-empty effective list needs an explicit confirmation (the form cannot silently clear it)
@@ -8214,7 +8232,7 @@ async def set_global_controls(req: Request):
                                      "detail": "the symbol blocklist is not empty; send confirm_clear_blocklist:true to clear it"},
                                     status_code=409)
         updates = {"marketable_bps" if k == "marketable_slippage_pct" else k: normalised["marketable_bps" if k == "marketable_slippage_pct" else k] for k in submitted}
-        config["global_controls"] = {**kept, **updates, "send_mode": kept.get("send_mode", "OFF")}
+        config["global_controls"] = {**kept, **updates}
         _save_live_copy_config(config)
         mode = _send_mode(config)
         return JSONResponse({"ok": True, "send_mode": "CLOSE ONLY" if mode == "CLOSE" else mode,
