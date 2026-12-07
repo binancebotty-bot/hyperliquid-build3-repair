@@ -1,4 +1,7 @@
-"""Testnet engine watchdog: pure checks that turn the status banner red. Stdlib only, no keys read or printed."""
+"""Testnet engine watchdog: pure checks that turn the status banner red. Stdlib only, no keys read or printed.
+
+Malformed input never raises: it returns a red alert, so the banner turns red instead of the watchdog dying.
+"""
 import datetime as dt
 
 SNAPSHOT_MAX_AGE = dt.timedelta(minutes=2)
@@ -6,9 +9,20 @@ CLOSE_RETRY_MAX_AGE = dt.timedelta(minutes=10)
 BAD_SEND_STATES = {"SDK_UNAVAILABLE", "SENDER_NOT_CONFIGURED"}
 
 
+def _parse_utc(value):
+    """Parse an ISO timestamp that must carry a timezone; raise ValueError otherwise."""
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("naive timestamp")
+    return parsed
+
+
 def check_snapshot(snapshot, now):
-    """Return an alert string if the exchange snapshot is stale or its spot read failed, else None."""
-    created = dt.datetime.fromisoformat(snapshot["created_at"])
+    """Return an alert string if the exchange snapshot is stale, unreadable or its spot read failed, else None."""
+    try:
+        created = _parse_utc(snapshot["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return "exchange snapshot created_at missing or unparseable"
     if now - created > SNAPSHOT_MAX_AGE:
         return "exchange snapshot older than 2 minutes"
     if snapshot.get("spot_usdc_read_ok") is not True:
@@ -17,22 +31,31 @@ def check_snapshot(snapshot, now):
 
 
 def check_send_rows(rows):
-    """Return one alert per send row that ended in SDK_UNAVAILABLE or a sender-not-configured class."""
-    return [
-        f"send returned {row['terminal_state']}"
-        for row in rows
-        if row["terminal_state"] in BAD_SEND_STATES
-    ]
+    """Return one alert per send row that ended in SDK_UNAVAILABLE, a sender-not-configured class, or has no state."""
+    alerts = []
+    for row in rows:
+        state = row.get("terminal_state") if isinstance(row, dict) else None
+        if state is None:
+            alerts.append("send row missing terminal_state")
+        elif state in BAD_SEND_STATES:
+            alerts.append(f"send returned {state}")
+    return alerts
 
 
 def check_close_retry(rows, now):
-    """Return one alert per ENGINE_CLOSE_RETRY_REQUIRED row older than 10 minutes."""
-    return [
-        f"close retry row older than 10 minutes since {row['ts']}"
-        for row in rows
-        if row["terminal_state"] == "ENGINE_CLOSE_RETRY_REQUIRED"
-        and now - dt.datetime.fromisoformat(row["ts"]) > CLOSE_RETRY_MAX_AGE
-    ]
+    """Return one alert per ENGINE_CLOSE_RETRY_REQUIRED row older than 10 minutes, or whose timestamp is unreadable."""
+    alerts = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED":
+            continue
+        try:
+            stamped = _parse_utc(row["ts"])
+        except (KeyError, TypeError, ValueError):
+            alerts.append("close retry row has missing or unparseable ts")
+            continue
+        if now - stamped > CLOSE_RETRY_MAX_AGE:
+            alerts.append(f"close retry row older than 10 minutes since {row['ts']}")
+    return alerts
 
 
 def check_env_names(present, required):
