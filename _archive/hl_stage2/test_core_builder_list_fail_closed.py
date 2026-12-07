@@ -95,6 +95,7 @@ c._XNET.master_exposure = lambda _addr, _dexes, **_k: {
 c._XNET.post_many = lambda _fetcher, payloads, *_a, **_k: [
     {"ok": True, "data": {"BTC": "100", "ETH": "100"}} for _ in payloads
 ]
+c.DAY_VOLUME_FETCHER = lambda: {"BTC": 1_000_000.0}
 c._XNET.rolling_day_pnl = lambda _addr, **_k: {
     "ok": True,
     "status": "TRUTH_OK",
@@ -111,7 +112,7 @@ c.atomic_write_json(
     c.LIVE_CONFIG_FILE,
     {
         "auto_send_enabled": True,
-        "global_controls": {"min_notional": 1, "max_order_notional_usd": 100000},
+        "global_controls": {"send_mode": "ON", "min_notional": 1, "max_order_notional_usd": 100000},
         "wallets": {
             LEADER: {
                 "enabled": True,
