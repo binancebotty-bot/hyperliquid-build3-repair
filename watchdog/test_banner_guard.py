@@ -28,12 +28,13 @@ class GuardedBannerHealth(unittest.TestCase):
 
     def test_watchdog_import_failure_is_red_and_does_not_raise(self):
         # Simulate the watchdog module being unavailable; the UI must not crash.
+        status = _fresh_status([])  # build before blocking: the fixture itself imports engine_watchdog
         saved = sys.modules.get("engine_watchdog")
         sys.modules["engine_watchdog"] = None
         try:
             from banner_guard import apply_guarded_health
             banner = {}
-            apply_guarded_health(banner, _fresh_status([]), NOW)
+            apply_guarded_health(banner, status, NOW)
             self.assertEqual(banner["health"]["level"], "red")
             self.assertIn("Watchdog unavailable", banner["health"]["text"])
         finally:
