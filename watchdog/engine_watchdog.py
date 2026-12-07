@@ -64,19 +64,31 @@ def check_env_names(present, required):
 
 
 def build_status(alerts, now):
-    """Status written to watchdog_status.json. Banner reads it; see banner_state."""
+    """Status written to watchdog_status.json. A non-list alerts value is itself a red alert, never green."""
+    if not isinstance(alerts, list):
+        alerts = [f"watchdog alerts malformed: {type(alerts).__name__}"]
     return {"state": "RED" if alerts else "GREEN", "alerts": alerts, "written_at": now.isoformat()}
 
 
 def banner_state(status, now):
-    """Banner input. A missing, malformed, stale or red status is RED; only a fresh GREEN passes."""
-    if not isinstance(status, dict) or status.get("state") != "GREEN":
+    """Banner input. A missing, malformed, stale, future-dated or red status is RED; only a fresh GREEN passes."""
+    if now.tzinfo is None or not isinstance(status, dict) or status.get("state") != "GREEN":
         return "RED"
     try:
         written = _parse_utc(status["written_at"])
     except (KeyError, TypeError, ValueError):
         return "RED"
-    return "GREEN" if now - written <= SNAPSHOT_MAX_AGE else "RED"
+    age = now - written
+    return "GREEN" if dt.timedelta(seconds=-30) <= age <= SNAPSHOT_MAX_AGE else "RED"
+
+
+def banner_health_override(status, now):
+    """Health cell override for the banner: None when GREEN, else a red health with the reason."""
+    if banner_state(status, now) == "GREEN":
+        return None
+    alerts = status.get("alerts") if isinstance(status, dict) else None
+    reason = alerts[0] if isinstance(alerts, list) and alerts else "watchdog status missing, malformed or stale"
+    return {"level": "red", "text": f"Watchdog RED: {reason}"}
 
 
 def check_all(snapshot, send_rows, close_retry_rows, env_names, required_env, now):
