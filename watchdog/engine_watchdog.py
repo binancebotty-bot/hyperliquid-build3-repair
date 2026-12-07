@@ -74,12 +74,14 @@ def banner_state(status, now):
     """Banner input. A missing, malformed, stale, future-dated or red status is RED; only a fresh GREEN passes."""
     if now.tzinfo is None or not isinstance(status, dict) or status.get("state") != "GREEN":
         return "RED"
+    if not isinstance(status.get("alerts"), list):
+        return "RED"
     try:
         written = _parse_utc(status["written_at"])
     except (KeyError, TypeError, ValueError):
         return "RED"
     age = now - written
-    return "GREEN" if dt.timedelta(seconds=-30) <= age <= SNAPSHOT_MAX_AGE else "RED"
+    return "GREEN" if dt.timedelta(0) <= age <= SNAPSHOT_MAX_AGE else "RED"
 
 
 def apply_banner_health(banner, status, now):
