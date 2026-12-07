@@ -94,14 +94,14 @@ def test_confirmed_on_uses_existing_send_mode_control(tmp_path, monkeypatch):
     assert written["global_controls"]["send_mode"] == "ON"
 
 
-def test_confirmed_invalid_send_mode_fails_closed_to_off(tmp_path, monkeypatch):
+def test_confirmed_invalid_send_mode_is_rejected_without_changing_off(tmp_path, monkeypatch):
     ui, TestClient = _setup(tmp_path, monkeypatch)
     with TestClient(ui.app) as client:
         response = client.post("/api/global-controls", json={"send_mode": "BANANA", "confirmed": True})
 
     written = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
-    assert response.status_code == 200
-    assert response.json()["send_mode"] == "OFF"
+    assert response.status_code == 422
+    assert response.json()["ok"] is False
     assert written["global_controls"]["send_mode"] == "OFF"
 
 
@@ -117,10 +117,10 @@ def test_off_and_close_only_buttons_confirm_before_posting(tmp_path, monkeypatch
     assert "send_mode:mode" in page
 
 
-def test_invalid_send_mode_fails_closed_and_missing_mode_is_off(tmp_path, monkeypatch):
+def test_invalid_and_missing_send_mode_remain_unknown_for_display(tmp_path, monkeypatch):
     ui, _ = _setup(tmp_path, monkeypatch)
-    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "OFF"
-    assert ui._send_mode({"auto_send_enabled": True}) == "OFF"
+    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "UNKNOWN"
+    assert ui._send_mode({"auto_send_enabled": True}) == "UNKNOWN"
 
 def test_on_requires_confirmed_post(tmp_path, monkeypatch):
     ui, TestClient = _setup(tmp_path, monkeypatch)
