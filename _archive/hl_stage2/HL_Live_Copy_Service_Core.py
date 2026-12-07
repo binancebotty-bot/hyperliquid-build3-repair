@@ -7686,11 +7686,23 @@ class SenderGateway:
             ok, status, oid, parsed_error = self._parse_hl_response(response)
             reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
             close_attempts = 1 if closing_now else 0
+            close_recovery_audited = False
             while (not ok and status == "ORDER_REJECTED" and closing_now
                    and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}
                    and close_attempts < close_max_attempts):
                 retry_mid = follower_mid(sdk_coin)
                 if retry_mid <= 0:
+                    retry_mid = follower_position_mark(sdk_coin)
+                if retry_mid <= 0:
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED",
+                        leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=intent.fill.coin, action="CRITICAL_CLOSE_FAILURE",
+                        severity="CRITICAL", reject_category=reject_category,
+                        terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                        notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
+                              f"follower mid and position mark unavailable; last_error={parsed_error}; last_limit={limit_px}")
+                    close_recovery_audited = True
                     break
                 close_attempts += 1
                 retry_offset = min(close_base_bps + (close_attempts - 1) * close_step_bps, close_cap_bps)
@@ -7791,7 +7803,7 @@ class SenderGateway:
                 repair_note = self._repair_ledger_if_exchange_flat(intent, parsed_error)
                 if repair_note:
                     netting_note = (netting_note + "; " if netting_note else "") + repair_note
-            if not ok and closing_now:
+            if not ok and closing_now and not close_recovery_audited:
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED",
                     leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
