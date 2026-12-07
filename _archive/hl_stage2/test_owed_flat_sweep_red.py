@@ -145,6 +145,28 @@ def wallet_coin_position_read_does_not_create_sleeve():
     assert ledger.data["by_wallet"] == before, "wallet_coin_position created a wallet or coin sleeve"
 
 
+def d46f4dd7_flat_sweep_records_evidence():
+    wallet = "0x8067cd23db56738d1c08fc6225846d2fd4b05261"
+    key = f"{wallet}|BTC"
+    core = make_core(held=True, position=0.0, exchange_net=0.00544, ledger_net=0.00544)
+    entry = dict(core.owed._data.pop(KEY))
+    entry["intent_ids"] = ["d46f4dd784296f4d3c760d1a2a09dc2c"]
+    core.owed._data[key] = entry
+    core._owed_stuck_check()
+    assert key not in core.owed._data, "held record remains despite matching exchange and ledger nets"
+    assert len(core.audit.rows) == 1, f"expected exactly one reconciliation row, got {len(core.audit.rows)}"
+    args, row = core.audit.rows[0]
+    assert row.get("action") == "CLEARED", f"unexpected clear action: {row}"
+    for field, expected in (("exchange_net", 0.00544), ("ledger_net", 0.00544),
+                            ("sleeve_signed", 0.0), ("owed", 0.00154),
+                            ("intent_ids", "d46f4dd784296f4d3c760d1a2a09dc2c")):
+        assert row.get(field) == expected, f"clear row {field} expected {expected!r}, got {row.get(field)!r}"
+    notes = row.get("notes", "")
+    for expected in ("signed 0.0", "0.00544", "d46f4dd784296f4d3c760d1a2a09dc2c", "no order sent"):
+        assert expected in notes, f"clear notes omit {expected!r}: {notes!r}"
+    assert core.audit.send_attempts == [], "a send attempt was recorded"
+
+
 failed = 0
 run_check("HELD_FLAT_CLEARED", held_flat_is_cleared)
 run_check("HELD_NONFLAT_KEPT", held_nonflat_is_kept)
@@ -154,5 +176,6 @@ run_check("HELD_FLAT_MISMATCH_KEPT_LOGGED_ONCE", held_flat_exchange_mismatch_is_
 run_check("HELD_FLAT_MATCHING_NET_CLEARED", held_flat_matching_exchange_net_is_cleared)
 run_check("HELD_FLAT_UNREADABLE_NET_KEPT", held_flat_unreadable_exchange_is_kept)
 run_check("WALLET_COIN_POSITION_READ_NO_CREATE", wallet_coin_position_read_does_not_create_sleeve)
-print(f"TOTAL=8 FAILED={failed}")
+run_check("D46F4DD7_CLEAR_RECORDS_EVIDENCE", d46f4dd7_flat_sweep_records_evidence)
+print(f"TOTAL=9 FAILED={failed}")
 sys.exit(1 if failed else 0)

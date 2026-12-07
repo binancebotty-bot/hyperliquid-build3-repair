@@ -6789,7 +6789,8 @@ class SenderGateway:
                     continue
                 try:
                     wallet, coin = key.split("|", 1)
-                    if abs(self.ledger.wallet_coin_position(wallet, coin)) <= POSITION_EPSILON:
+                    sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
+                    if abs(sleeve_signed) <= POSITION_EPSILON:
                         exchange_net = self._fresh_exchange_net(coin)
                         ledger_net = self.ledger.coin_net(coin)
                         if exchange_net is None or abs(exchange_net - ledger_net) > POSITION_EPSILON:
@@ -6804,11 +6805,17 @@ class SenderGateway:
                                     action="OWED_HELD_MISMATCH", engine_can_send="False", notes=str(mismatch))
                                 self._owed_held_mismatch_reported.add(key)
                             continue
+                        cleared_entry = dict(entry)
+                        intent_ids = ",".join(str(i) for i in cleared_entry.get("intent_ids", []))
+                        notes = ("sleeve flat (signed %s); exchange net %s == ledger coin net %s; "
+                                 "original intent(s) %s; held owed close cleared; no order sent") % (
+                                     sleeve_signed, exchange_net, ledger_net, intent_ids)
                         self.owed.clear(wallet, coin)
                         self.audit.append_reconciliation(
                             "OWED_HELD_CLEARED_SLEEVE_FLAT", "CLEARED", leader_wallet=wallet, coin=coin,
-                            owed=entry.get("owed"), action="CLEARED", engine_can_send="False",
-                            notes="held owed close cleared because sleeve is flat; no order sent")
+                            exchange_net=exchange_net, ledger_net=ledger_net, sleeve_signed=sleeve_signed,
+                            owed=cleared_entry.get("owed"), intent_ids=intent_ids,
+                            action="CLEARED", engine_can_send="False", notes=notes)
                         self._owed_held_mismatch_reported.discard(key)
                 except Exception as exc:
                     log_error("owed_held_cleared_sleeve_flat", exc)
