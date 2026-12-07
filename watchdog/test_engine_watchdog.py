@@ -79,5 +79,25 @@ class CheckAll(unittest.TestCase):
         self.assertTrue(out)
 
 
+class Robustness(unittest.TestCase):
+    def test_snapshot_missing_created_at_is_red_not_crash(self):
+        self.assertIsNotNone(check_snapshot({"spot_usdc_read_ok": True}, NOW))
+
+    def test_snapshot_naive_timestamp_is_red_not_crash(self):
+        naive = (NOW - dt.timedelta(seconds=5)).replace(tzinfo=None).isoformat()
+        self.assertIsNotNone(check_snapshot({"created_at": naive, "spot_usdc_read_ok": True}, NOW))
+
+    def test_send_row_missing_terminal_state_is_red_not_crash(self):
+        self.assertEqual(len(check_send_rows([{"intent_id": "x"}])), 1)
+
+    def test_close_retry_naive_timestamp_is_red_not_crash(self):
+        naive = (NOW - dt.timedelta(seconds=700)).replace(tzinfo=None).isoformat()
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": naive}]
+        self.assertEqual(len(check_close_retry(rows, NOW)), 1)
+
+    def test_snapshot_exactly_120_seconds_is_green(self):
+        self.assertIsNone(check_snapshot({"created_at": iso(120), "spot_usdc_read_ok": True}, NOW))
+
+
 if __name__ == "__main__":
     unittest.main()
