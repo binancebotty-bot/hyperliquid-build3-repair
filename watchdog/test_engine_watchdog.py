@@ -128,13 +128,25 @@ class WatchdogStatusFile(unittest.TestCase):
 
 
 class FailOpenRegressions(unittest.TestCase):
-    def test_future_written_at_is_red(self):
-        future = build_status([], NOW + dt.timedelta(seconds=60))
+    def test_future_written_at_plus_1s_is_red(self):
+        future = build_status([], NOW + dt.timedelta(seconds=1))
         self.assertEqual(banner_state(future, NOW), "RED")
+
+    def test_banner_exactly_120_seconds_is_green(self):
+        status = build_status([], NOW - dt.timedelta(seconds=120))
+        self.assertEqual(banner_state(status, NOW), "GREEN")
+
+    def test_banner_121_seconds_is_red(self):
+        status = build_status([], NOW - dt.timedelta(seconds=121))
+        self.assertEqual(banner_state(status, NOW), "RED")
 
     def test_build_status_non_list_alerts_is_red(self):
         self.assertEqual(build_status(None, NOW)["state"], "RED")
         self.assertEqual(build_status("oops", NOW)["state"], "RED")
+
+    def test_banner_malformed_alerts_string_is_red(self):
+        status = {"state": "GREEN", "written_at": NOW.isoformat(), "alerts": "oops"}
+        self.assertEqual(banner_state(status, NOW), "RED")
 
     def test_banner_state_naive_now_is_red_not_crash(self):
         naive_now = NOW.replace(tzinfo=None)
