@@ -9513,7 +9513,14 @@ class CopyFillMatcher:
         try:
             return str(int(stripped))
         except (ValueError, TypeError):
-            return stripped
+            pass
+        try:  # a float-typed oid (66710584062.0) is the same integer id; exact below 2**53
+            f = float(stripped)
+            if f.is_integer() and abs(f) < 2 ** 53:
+                return str(int(f))
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return stripped
 
     def _intent_from_send_attempt(self, sent_row: Dict[str, str]) -> Optional["Intent"]:
         intent_id = str(sent_row.get("intent_id") or "").strip()
