@@ -143,7 +143,7 @@ LIVE_WS_HEALTH_FILE = AUDIT_DIR / "live_ws_health.json"
 MANUAL_LIVE_POSITIONS_FILE = AUDIT_DIR / "manual_live_positions.json"
 EXCHANGE_ACCOUNT_SNAPSHOT_FILE = AUDIT_DIR / "exchange_account_snapshot.json"
 RESTING_ENTRY_ORDERS_FILE = AUDIT_DIR / "resting_entry_orders.json"  # missed-entry limits resting at the leader's price
-STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # reduce-only recovery closes resting, by sleeve
+STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # recovery closes resting, by sleeve
 PENDING_CLOSE_FILE = AUDIT_DIR / "pending_close_balance.json"  # follower closes held below the minimum or lot size
 EXCHANGE_ACCOUNT_SNAPSHOT_APP_FILE = AUDIT_DIR / "exchange_account_snapshot_app.json"
 LIVE_INTEGRITY_STATUS_FILE = AUDIT_DIR / "live_integrity_status.json"
@@ -397,6 +397,11 @@ def leader_mid(coin: str, use_cached: bool = False) -> float:
     if not m["ms"] or now - m["ms"] > int(fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000):
         return 0.0
     return fnum(m["px"].get(text.upper()), 0.0)
+
+
+def close_diff_alert_bps(pct: float) -> float:
+    """Alert-only close-vs-mid threshold in bps: the UI percent when set (0.2% = 20 bps), else HL_LIVE_CLOSE_DIFF_ALERT_BPS (100)."""
+    return pct * 100.0 if pct > 0 else fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0)
 
 
 def missed_entry_decision(side: str, leader_px: float, market_px: float, follower_px: float,
@@ -5490,21 +5495,21 @@ class SenderGateway:
         return still_open
 
     def guard_standing_closes(self) -> int:
-        """A standing close that is not reduce-only must never fill into a position nobody wants (Boss, 12 Oct). Every
-        HL_LIVE_STANDING_GUARD_SEC (10) each such order is checked against a fresh read of the follower account and cancelled
+        """A standing close must not outlive its bounded age or fill into a position nobody wants (Boss, 12 Oct). Every
+        HL_LIVE_STANDING_GUARD_SEC (10) each order is checked against a fresh read of the follower account and cancelled
         when it is older than HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC (300), when the leader's sleeve changed since it was placed,
         when the follower's net target is already reached or no longer asks for the order's full size, or when the account
-        cannot be read. A cancelled close is offered again by the next leader event or the convergence thread. Returns how many
+        cannot be read. An aged close is immediately re-sent through the bounded fresh-mid IOC close path. Returns how many
         were cancelled."""
         now = utc_now_ms()
         if now - getattr(self, "_standing_guard_ms", 0) < int(fnum(os.getenv("HL_LIVE_STANDING_GUARD_SEC"), 10.0) * 1000):
             return 0
         self._standing_guard_ms = now
         with self._resting_lock:
-            rows = {k: dict(v) for k, v in self._standing_closes.items() if not v.get("reduce_only", True)}
+            rows = {k: dict(v) for k, v in self._standing_closes.items()}
         cancelled = 0
         reads: Dict[str, Optional[float]] = {}  # one account read per coin per round
-        max_age = int(fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0) * 1000)
+        max_age = int(max(0.0, fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0)) * 1000)
         for sleeve_id, row in rows.items():
             try:
                 why = ""
@@ -5551,6 +5556,51 @@ class SenderGateway:
                     intent_id=str(row.get("intent_id") or ""), exchange_order_id=str(row.get("oid")),
                     action="STANDING_CLOSE_CANCELLED", terminal_state="STANDING_CLOSE_CANCELLED_BY_GUARD", engine_can_send="False",
                     notes=f"standing close {row.get('side')} {size} cancelled: {why}")
+                if why == "older than the maximum age" and self.cfg.master_switch_now():
+                    side, wallet = str(row.get("side") or "").upper(), str(row.get("wallet") or "")
+                    try:
+                        if self.truth_refresh is not None:
+                            try:
+                                self.truth_refresh(force=True)
+                            except TypeError:
+                                self.truth_refresh()
+                        sleeve_pos = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0) if self.ledger else 0.0
+                        filled = self._standing_filled_size(str(row.get("oid") or ""), size)
+                        unowned_fill = max(0.0, filled - self._owned_fill_size(str(row.get("oid") or "")))
+                        still_owned = (sleeve_pos > POSITION_EPSILON if side == "SELL" else
+                                       sleeve_pos < -POSITION_EPSILON if side == "BUY" else False)
+                        size = self._floor_wire_size(max(0.0, min(size, abs(sleeve_pos) - unowned_fill)),
+                                                     int(fnum(row.get("sz_dec"), 8))) if still_owned else 0.0
+                    except Exception as exc:
+                        log_error("standing_close_age_retry_size", exc)
+                        size = 0.0
+                    price = fnum(row.get("limit_px"), 0.0)
+                    mid = follower_mid(str(row.get("sdk_coin") or coin))
+                    if mid > 0:
+                        price = mid
+                    elif price <= 0:
+                        price = follower_position_mark(str(row.get("sdk_coin") or coin))
+                    if side in {"BUY", "SELL"} and price > 0 and size > POSITION_EPSILON:
+                        retry_id = f"{row.get('intent_id') or row.get('oid')}:age-retry:{now}"
+                        fill = LeaderFill(
+                            str(row.get("leader_fill_id") or row.get("intent_id") or row.get("oid") or retry_id),
+                            wallet, coin, side, price, size, now, "STANDING_CLOSE_AGE_RETRY")
+                        retry_intent = Intent(
+                            retry_id, fill, side, size, abs(size * price), "LIVE", "fixed", "EXIT_ALLOWED", "EXIT",
+                            sleeve_id, str(row.get("position_id") or ""),
+                            "LONG" if side == "SELL" else "SHORT",
+                            fnum(row.get("sleeve_signed"), size if side == "BUY" else -size),
+                            fnum(row.get("led_net"), 0.0), True, False, now,
+                            "lifecycle=EXIT; aged standing close repriced from the fresh follower mid")
+                        ok, status, result = self._send_real(retry_intent)
+                        if not ok and (not result.get("exchange_called") or status == "EXCHANGE_ERROR"):
+                            self.audit.append_reconciliation(
+                                "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED", leader_wallet=wallet,
+                                leader_fill_id=fill.leader_fill_id, intent_id=retry_id, coin=coin,
+                                action="CRITICAL_CLOSE_FAILURE", severity="CRITICAL",
+                                terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                                notes=f"severity=CRITICAL; aged standing close retry was not sent: {status}; "
+                                      f"{result.get('error') or result.get('notes') or status}")
             except Exception as exc:
                 log_error("guard_standing_closes", exc)
         return cancelled
@@ -6255,7 +6305,9 @@ class SenderGateway:
                 with self._resting_lock:
                     self._standing_closes[intent.sleeve_id] = {
                         "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": close_size,
-                        "side": intent.copy_side, "intent_id": intent.intent_id, "placed_ms": utc_now_ms(),
+                        "side": intent.copy_side, "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+                        "position_id": intent.position_id, "limit_px": limit_px, "sz_dec": sz_dec,
+                        "placed_ms": utc_now_ms(),
                         "reduce_only": bool(_ro), "sleeve_signed": wallet_pos, "wallet": intent.fill.leader_wallet,
                         "led_net": _led_net,
                         "sleeve_tol": max(0.0, abs(wire_size) - abs(remainder)) if remainder is not None else 0.0}
@@ -7309,15 +7361,15 @@ class SenderGateway:
         base_px = intent.fill.price
         close_adv_limit = self.cfg.max_close_adverse_diff_pct() if lifecycle == "EXIT" else 0.0
         follower_px = 0.0
+        closing_now = lifecycle in {"EXIT", "REDUCE"}
         # OD-01 (Boss ruling 2026-10-09): an entry/add is priced from a FRESH follower-market mid, never the
         # leader's fill price; a stale or missing mid means no order. Cross-network, every order is.
         fresh_required = LEADER_NETWORK != FOLLOWER_NETWORK or lifecycle in {"ENTRY", "ADD"}
-        if fresh_required or close_adv_limit > 0:
+        if fresh_required or close_adv_limit > 0 or closing_now:
             # fresh follower mid (age-bounded, every DEX); a close falls back to its own position's mark
             follower_px = follower_mid(sdk_coin)
             if follower_px <= 0 and lifecycle in {"EXIT", "REDUCE"}:
                 follower_px = follower_position_mark(sdk_coin)
-        closing_now = lifecycle in {"EXIT", "REDUCE"}
         if fresh_required:
             # a leader fill price is not our market's price: units stay as sized, the limit is
             # based on the follower's own fresh price; no follower price -> no order (a close goes RED)
@@ -7364,29 +7416,29 @@ class SenderGateway:
             already = self._already_resting_block(intent, timing)
             if already is not None:
                 return already
-        raw_px = base_px * mult
+        # Close offsets default to 50 bps, step by 50 bps, cap at 300 bps, and try at most 5 IOC sends.
+        # Environment overrides are bounded together so every retry can move strictly further through the book.
+        close_base_bps = max(bps + 1.0, fnum(os.getenv("HL_LIVE_CLOSE_OFFSET_BPS"), 50.0))
+        close_step_bps = max(1.0, fnum(os.getenv("HL_LIVE_CLOSE_ESCALATION_STEP_BPS"), 50.0))
+        close_cap_bps = max(close_base_bps, fnum(os.getenv("HL_LIVE_CLOSE_MAX_OFFSET_BPS"), 300.0))
+        close_max_attempts = max(1, min(10, int(fnum(os.getenv("HL_LIVE_CLOSE_MAX_ATTEMPTS"), 5.0))))
+        close_max_attempts = min(close_max_attempts, int((close_cap_bps - close_base_bps) // close_step_bps) + 1)
+        raw_px = (base_px * ((1.0 + close_base_bps / 10000.0) if intent.copy_side == "BUY"
+                             else (1.0 - close_base_bps / 10000.0))
+                  if closing_now and follower_px > 0 else base_px * mult)
         limit_px = self._format_limit_px(raw_px, price_max_dec)
         if rest_now:  # never worse than the leader's price
             limit_px = self._px_passive(missed["desired_px"], price_max_dec, intent.copy_side == "BUY")
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
-        if close_retry:
-            limit_px = self._close_ioc_retry_limit_px(intent, limit_px, price_max_dec)
-        if close_adv_limit > 0 and follower_px > 0 and not close_retry:
-            # UI "Adverse close diff %": a close limit may not sit further than this through the follower mid. With no usable
-            # follower mid the control cannot be measured; the close is not blocked for it (C-01), it rests at the leader price.
-            adverse = (((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px))
-                       / follower_px * 100.0) if follower_px > 0 else float("inf")
-            if adverse > close_adv_limit + 1e-12:
-                detail = (f"close limit {limit_px} vs follower price {follower_px} is {adverse:.4f}% adverse > "
-                          f"{close_adv_limit}%; intent_id={intent.intent_id}")
-                return False, "SEND_NOT_ATTEMPTED_CLOSE_ADVERSE_DIFF", {
-                    "status": "CLOSE_ADVERSE_DIFF_TOO_LARGE", "error": detail, "exchange_response": {}, "oid": "",
-                    "exchange_called": False, "write_send_attempt": True, "notes": detail,
-                    "reject_category": "PRICE_OR_TICK_REJECTED", "terminal_state": "CLOSE_ADVERSE_DIFF_TOO_LARGE",
-                    "operator_action": "REVIEW_CLOSE_ADVERSE_DIFF_CONTROL", "timing": timing,
-                }
+        if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
+            diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
+            if diff_bps > close_diff_alert_bps(self.cfg.max_close_adverse_diff_pct()):
+                self.audit.append_reconciliation(
+                    "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"diff_vs_mid_bps={diff_bps:.2f}; limit={limit_px}; mid={follower_px}; alert only, not blocking")
         wire_size = self._floor_wire_size(intent.copy_size, sz_dec)
         wire_notional = abs(wire_size * limit_px)
         cfg_min_for_uplift = DEFAULT_MIN_NOTIONAL
@@ -7532,8 +7584,7 @@ class SenderGateway:
             return False, _gate_block["status"], _gate_block
         # â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
         # Exchange call â€" exchange_called=True from this point.
-        # EXIT/REDUCE closes (and any reduce_only_intended intent) MUST be reduce-only
-        # so the exchange can never flip the position through flat. ENTRY/ADD = False.
+        # The sleeve cap in _close_wire_plan protects other leaders on the shared account; closes are not reduce-only.
         if lifecycle in {"EXIT", "REDUCE"}:
             wire_size, standing_block = self._withdraw_standing_close(exchange, intent, wire_size, sz_dec, timing)
             if standing_block is not None:
@@ -7591,6 +7642,32 @@ class SenderGateway:
                     "price moved beyond tolerance before the copy")
             ok, status, oid, parsed_error = self._parse_hl_response(response)
             reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
+            close_attempts = 1 if closing_now else 0
+            while (not ok and status == "ORDER_REJECTED" and closing_now
+                   and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}
+                   and close_attempts < close_max_attempts):
+                retry_mid = follower_mid(sdk_coin)
+                if retry_mid <= 0:
+                    break
+                close_attempts += 1
+                retry_offset = min(close_base_bps + (close_attempts - 1) * close_step_bps, close_cap_bps)
+                retry_mult = (1.0 + retry_offset / 10000.0) if intent.copy_side == "BUY" else (1.0 - retry_offset / 10000.0)
+                retry_px = self._format_limit_px(retry_mid * retry_mult, price_max_dec)
+                retry_mag = int(math.floor(math.log10(abs(limit_px)))) if limit_px else 0
+                retry_dec = min(max(0, int(price_max_dec)), max(0, 4 - retry_mag))
+                tick = 10 ** (-retry_dec)
+                retry_px = max(retry_px, limit_px + tick) if intent.copy_side == "BUY" else min(retry_px, limit_px - tick)
+                timing["close_ioc_retry_started_ms"] = utc_now_ms()
+                retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
+                                                   retry_px, "Ioc", use_reduce_only, timing,
+                                                   "close_ioc_retry_exchange_started_ms")
+                timing["close_ioc_retry_finished_ms"] = utc_now_ms()
+                response = retry_response
+                limit_px = retry_px
+                wire_notional = abs(wire_size * retry_px)
+                self._pending_close_settle_sent(intent, timing, retry_response)
+                ok, status, oid, parsed_error = self._parse_hl_response(retry_response)
+                reject_category = classify_reject_category(parsed_error, retry_response) if status == "ORDER_REJECTED" else ""
             if (
                 not ok
                 and status == "ORDER_REJECTED"
@@ -7671,6 +7748,15 @@ class SenderGateway:
                 repair_note = self._repair_ledger_if_exchange_flat(intent, parsed_error)
                 if repair_note:
                     netting_note = (netting_note + "; " if netting_note else "") + repair_note
+            if not ok and closing_now:
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin, action="CRITICAL_CLOSE_FAILURE",
+                    severity="CRITICAL", reject_category=reject_category,
+                    terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                    notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
+                          f"last_error={parsed_error}; last_limit={limit_px}")
             if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
                 self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
