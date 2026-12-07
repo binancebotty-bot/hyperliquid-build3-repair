@@ -1,0 +1,83 @@
+import datetime as dt
+import unittest
+
+from engine_watchdog import check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
+
+NOW = dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=dt.timezone.utc)
+REQUIRED = {"HL_USER_WALLET", "HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
+
+
+def iso(seconds_ago):
+    return (NOW - dt.timedelta(seconds=seconds_ago)).isoformat()
+
+
+class SnapshotCheck(unittest.TestCase):
+    def test_fresh_snapshot_is_green(self):
+        self.assertIsNone(check_snapshot({"created_at": iso(30), "spot_usdc_read_ok": True}, NOW))
+
+    def test_snapshot_older_than_two_minutes_is_red(self):
+        msg = check_snapshot({"created_at": iso(121), "spot_usdc_read_ok": True}, NOW)
+        self.assertIsNotNone(msg)
+        self.assertIn("snapshot", msg.lower())
+
+    def test_spot_read_not_ok_is_red(self):
+        self.assertIsNotNone(check_snapshot({"created_at": iso(5), "spot_usdc_read_ok": False}, NOW))
+
+
+class SendRowCheck(unittest.TestCase):
+    def test_real_terminal_state_is_green(self):
+        self.assertEqual(check_send_rows([{"terminal_state": "FILLED"}]), [])
+
+    def test_sdk_unavailable_is_red(self):
+        self.assertEqual(len(check_send_rows([{"terminal_state": "SDK_UNAVAILABLE"}])), 1)
+
+    def test_sender_not_configured_is_red(self):
+        self.assertEqual(len(check_send_rows([{"terminal_state": "SENDER_NOT_CONFIGURED"}])), 1)
+
+
+class CloseRetryCheck(unittest.TestCase):
+    def test_recent_retry_row_is_green(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(300)}]
+        self.assertEqual(check_close_retry(rows, NOW), [])
+
+    def test_retry_row_older_than_ten_minutes_is_red(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(601)}]
+        self.assertEqual(len(check_close_retry(rows, NOW)), 1)
+
+
+class EnvCheck(unittest.TestCase):
+    def test_all_names_present_is_green(self):
+        self.assertEqual(check_env_names(REQUIRED, REQUIRED), [])
+
+    def test_missing_name_is_red_and_reports_name_only(self):
+        msgs = check_env_names(REQUIRED - {"HL_USER_WALLET"}, REQUIRED)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("HL_USER_WALLET", msgs[0])
+
+
+class CheckAll(unittest.TestCase):
+    def test_healthy_inputs_produce_no_alerts(self):
+        out = check_all(
+            snapshot={"created_at": iso(10), "spot_usdc_read_ok": True},
+            send_rows=[{"terminal_state": "FILLED"}],
+            close_retry_rows=[],
+            env_names=REQUIRED,
+            required_env=REQUIRED,
+            now=NOW,
+        )
+        self.assertEqual(out, [])
+
+    def test_any_failing_condition_turns_banner_red(self):
+        out = check_all(
+            snapshot={"created_at": iso(10), "spot_usdc_read_ok": True},
+            send_rows=[{"terminal_state": "SDK_UNAVAILABLE"}],
+            close_retry_rows=[],
+            env_names=REQUIRED,
+            required_env=REQUIRED,
+            now=NOW,
+        )
+        self.assertTrue(out)
+
+
+if __name__ == "__main__":
+    unittest.main()
