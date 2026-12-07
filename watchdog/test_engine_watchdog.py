@@ -1,7 +1,7 @@
 import datetime as dt
 import unittest
 
-from engine_watchdog import banner_health_override, banner_state, build_status, check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
+from engine_watchdog import apply_banner_health, banner_health_override, banner_state, build_status, check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
 
 NOW = dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=dt.timezone.utc)
 REQUIRED = {"HL_USER_WALLET", "HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -139,6 +139,41 @@ class FailOpenRegressions(unittest.TestCase):
     def test_banner_state_naive_now_is_red_not_crash(self):
         naive_now = NOW.replace(tzinfo=None)
         self.assertEqual(banner_state(build_status([], NOW), naive_now), "RED")
+
+
+class ApplyBannerHealth(unittest.TestCase):
+    def test_red_status_sets_red_health_on_banner(self):
+        banner = {"account_value": 1.0}
+        apply_banner_health(banner, build_status(["snapshot stale"], NOW), NOW)
+        self.assertEqual(banner["health"]["level"], "red")
+
+    def test_green_status_leaves_banner_health_alone(self):
+        banner = {"account_value": 1.0}
+        apply_banner_health(banner, build_status([], NOW), NOW)
+        self.assertNotIn("health", banner)
+
+    def test_missing_status_sets_red_health(self):
+        banner = {}
+        apply_banner_health(banner, None, NOW)
+        self.assertEqual(banner["health"]["level"], "red")
+
+
+class RunnerWritesStatus(unittest.TestCase):
+    def test_write_once_writes_red_status_for_stale_snapshot(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from run_watchdog import write_once
+
+        with tempfile.TemporaryDirectory() as d:
+            audit = Path(d)
+            (audit / "exchange_account_snapshot.json").write_text(
+                json.dumps({"created_at": iso(600), "spot_usdc_read_ok": True}), encoding="utf-8")
+            (audit / "reconciliation.csv").write_text("terminal_state\n", encoding="utf-8")
+            write_once(audit, NOW)
+            status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], "RED")
 
 
 class BannerHealthOverride(unittest.TestCase):
