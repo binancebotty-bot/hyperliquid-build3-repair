@@ -180,6 +180,8 @@ def run_checks():
         gw._cancel_order = lambda exchange, coin, oid: (cancelled.append(oid) or
             {"response": {"data": {"statuses": ["success"]}}})
         gw._standing_guard_ms = 0
+        gw.cfg.send_mode_now = lambda: "CLOSE"  # switch ON for this check: the re-price is gated on it
+        gw.cfg.master_switch_now = lambda: True
         gw._standing_closes["s1"] = {
             "oid": "old-close", "coin": "BTC", "sdk_coin": "BTC", "size": 1.0, "side": "SELL",
             "intent_id": "old-close-intent", "placed_ms": 1000, "reduce_only": True,
