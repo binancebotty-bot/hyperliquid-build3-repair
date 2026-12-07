@@ -7365,6 +7365,13 @@ class SenderGateway:
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
+        if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
+            diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
+            if diff_bps > fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0):
+                self.audit.append_reconciliation(
+                    "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"diff_vs_mid_bps={diff_bps:.2f}; limit={limit_px}; mid={follower_px}; alert only, not blocking")
         wire_size = self._floor_wire_size(intent.copy_size, sz_dec)
         wire_notional = abs(wire_size * limit_px)
         cfg_min_for_uplift = DEFAULT_MIN_NOTIONAL

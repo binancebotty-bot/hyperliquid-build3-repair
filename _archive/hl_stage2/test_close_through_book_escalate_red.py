@@ -192,6 +192,20 @@ def run_checks():
               bool(calls.prices) and calls.prices[0] < 100.0,
               "cancelled=%s prices=%s" % (cancelled, calls.prices))
 
+        # Close limit vs follower mid is ALERTED (audit row) but never blocks the close.
+        os.environ["HL_LIVE_CLOSE_DIFF_ALERT_BPS"] = "10"
+        c.follower_mid = lambda coin: 100.0
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw._place_order = calls
+        diff_rows = []
+        gw.audit.append_reconciliation = lambda event, status, **kw: diff_rows.append((event, status, kw))
+        gw._send_real(intent())
+        os.environ.pop("HL_LIVE_CLOSE_DIFF_ALERT_BPS", None)
+        check("CLOSE_DIFF_VS_MID_LOGGED_NOT_BLOCKED", bool(calls.prices) and any(
+            "diff_vs_mid" in str(kw.get("notes", "")) for _e, _s, kw in diff_rows),
+              "prices=%s rows=%s" % (calls.prices, [kw.get("notes") for _e, _s, kw in diff_rows]))
+
         # Entry retains the configured 20 bps price and fresh-mid source.
         c.follower_mid = lambda coin: 100.0
         calls = RejectingExchange(fill_after=1)
