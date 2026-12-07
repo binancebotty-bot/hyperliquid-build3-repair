@@ -1,7 +1,7 @@
 import datetime as dt
 import unittest
 
-from engine_watchdog import banner_state, build_status, check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
+from engine_watchdog import banner_health_override, banner_state, build_status, check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
 
 NOW = dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=dt.timezone.utc)
 REQUIRED = {"HL_USER_WALLET", "HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -125,6 +125,37 @@ class WatchdogStatusFile(unittest.TestCase):
     def test_banner_red_when_status_malformed(self):
         self.assertEqual(banner_state({"state": "GREEN"}, NOW), "RED")
         self.assertEqual(banner_state({"state": "GREEN", "written_at": "not-a-time"}, NOW), "RED")
+
+
+class FailOpenRegressions(unittest.TestCase):
+    def test_future_written_at_is_red(self):
+        future = build_status([], NOW + dt.timedelta(seconds=60))
+        self.assertEqual(banner_state(future, NOW), "RED")
+
+    def test_build_status_non_list_alerts_is_red(self):
+        self.assertEqual(build_status(None, NOW)["state"], "RED")
+        self.assertEqual(build_status("oops", NOW)["state"], "RED")
+
+    def test_banner_state_naive_now_is_red_not_crash(self):
+        naive_now = NOW.replace(tzinfo=None)
+        self.assertEqual(banner_state(build_status([], NOW), naive_now), "RED")
+
+
+class BannerHealthOverride(unittest.TestCase):
+    def test_green_status_gives_no_override(self):
+        self.assertIsNone(banner_health_override(build_status([], NOW), NOW))
+
+    def test_red_status_gives_red_health_with_first_alert(self):
+        out = banner_health_override(build_status(["exchange snapshot older than 2 minutes"], NOW), NOW)
+        self.assertEqual(out["level"], "red")
+        self.assertIn("exchange snapshot older than 2 minutes", out["text"])
+
+    def test_missing_status_gives_red_health(self):
+        self.assertEqual(banner_health_override(None, NOW)["level"], "red")
+
+    def test_stale_status_gives_red_health(self):
+        stale = build_status([], NOW - dt.timedelta(seconds=121))
+        self.assertEqual(banner_health_override(stale, NOW)["level"], "red")
 
 
 if __name__ == "__main__":
