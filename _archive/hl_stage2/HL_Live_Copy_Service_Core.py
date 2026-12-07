@@ -12489,6 +12489,10 @@ class LiveCopyCore:
         _block = ""  # evaluated in full, then published once: the hot path never sees a half-run gate set
         started = time.monotonic()
         try:
+            try:
+                self.sender._owed_stuck_check()
+            except Exception as exc:
+                log_error("owed_sweep_cycle", exc)
             self.sender.refresh_asset_universe()
             ws_health = self.ws.write_health()
             # --- Cycle-level entry safety gates ---
