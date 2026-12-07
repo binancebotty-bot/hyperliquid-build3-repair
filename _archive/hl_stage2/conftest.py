@@ -22,6 +22,7 @@ collect_ignore = [
     "test_core_local_first.py",
     "test_core_memory_bounds.py",
     "test_core_no_headroom_dependency.py",
+    "test_core_stuck_guard_alarm.py",
     "test_core_send_lock_isolation.py",
     "test_core_send_stage_stamps2.py",
     "test_core_stage_stamps.py",

@@ -78,7 +78,7 @@ def main():
         c.LIVE_CONFIG_FILE,
         dict(
             auto_send_enabled=True,
-            global_controls=dict(min_notional=1, max_order_notional_usd=100000),
+            global_controls=dict(min_notional=1, max_order_notional_usd=100000, send_mode="ON"),
             wallets=wallets,
         ),
     )
@@ -241,9 +241,11 @@ def main():
     per_d, sa_d, _ = journal()
     drows = per_d.get(ids["pre41d_b"], [])
     d_sent = any(k == "sent" for k, _s, _t in drows)
-    d_pre = any(t == "PRE_CUTOVER_NOT_SENT" for _k, _s, t in drows)
+    # Pre-start history is silent by design (engine: PRE_START_HISTORY_SILENT, "cursor only, no rows"):
+    # no send, no sent row, and no reconciliation row for the history fill.
+    d_status = core._process_leader_fill(pre_fill, None, "")[1]
     check("D_PRE_CUTOVER_NOT_SENT", not d_sent and sa_d == before_sa, f"rows={drows}")
-    check("D_PRE_CUTOVER_ROW", d_pre, f"rows={drows}")
+    check("D_PRE_START_HISTORY_SILENT", d_status == "PRE_START_HISTORY_SILENT" and not drows, f"status={d_status} rows={drows}")
 
     core.stop()
     failed = [n for n, ok in RESULTS if not ok]

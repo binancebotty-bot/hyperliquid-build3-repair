@@ -1,4 +1,4 @@
-﻿"""
+"""
 HL_Copy_App_SSOT.py
 
 Pure app/model/presentation layer for the Hyperliquid copy-truth stack.
@@ -1304,6 +1304,10 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
     nets = st.get("networks") if isinstance(st.get("networks"), dict) else {}
     if not st:
         level, text = "red", "Stopped: the engine is not running (no engine status found)"
+    elif inum(st.get("oldest_active_exit_guard_age_ms")) > 300_000:
+        label = str(st.get("oldest_active_exit_guard_label") or "active exit guard")
+        age_min = int(inum(st.get("oldest_active_exit_guard_age_ms")) / 60_000)
+        level, text = "red", f"Action needed: {label} has been active in an exit guard for {age_min} min"
     elif beat and now_ms - beat > ENGINE_STALE_SEC * 1000:
         level, text = "red", f"Stopped: the engine has not reported for {int((now_ms - beat) / 60000)} min"
     elif st.get("sender_key_invalid"):

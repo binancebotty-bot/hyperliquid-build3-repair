@@ -21,10 +21,10 @@ WALLET = "0x" + "a" * 40
 OTHER = "0x" + "b" * 40
 
 
-def make_intent(wallet=WALLET, side="SELL", lifecycle="ADD", before=-10.0):
-    fill = c.LeaderFill("fill-1", wallet, "BTC", side, 100.0, 1.0, c.utc_now_ms(), "TEST")
-    return c.Intent("intent-1", fill, side, 1.0, 100.0, "ON", "fixed", "ENTRY_ALLOWED", "",
-                    f"sleeve:{wallet}:BTC", "position-1", "SHORT", before, before, False, False,
+def make_intent(wallet=WALLET, side="SELL", lifecycle="ADD", before=-10.0, coin="BTC", intent_id="intent-1"):
+    fill = c.LeaderFill("fill-1", wallet, coin, side, 100.0, 1.0, c.utc_now_ms(), "TEST")
+    return c.Intent(intent_id, fill, side, 1.0, 100.0, "ON", "fixed", "ENTRY_ALLOWED", "",
+                    f"sleeve:{wallet}:{coin}", "position-1", "SHORT", before, before, False, False,
                     c.utc_now_ms(), f"lifecycle={lifecycle}")
 
 
@@ -43,6 +43,7 @@ class AddHoldPendingCloseTest(unittest.TestCase):
         }}
         sender._pending_exit_guard = {}
         sender._pending_exit_lock = __import__("threading").Lock()
+        sender._pending_exit_process_id = "current-process"
         sender.leader_reduced_since = lambda _fill: 0
         sender._pre_send_ownership_gate = lambda _intent: (True, {})
         sender.liq_parity_block = lambda _intent: None
@@ -69,6 +70,7 @@ class AddHoldPendingCloseTest(unittest.TestCase):
         sender._standing_closes.clear()
         sender._pending_exit_guard[f"sleeve:{WALLET}:BTC"] = {
             "ts_ms": c.utc_now_ms(), "position_abs_before": 10.0, "intent_id": "exit-in-flight", "in_flight": True,
+            "process_id": sender._pending_exit_process_id,
         }
         with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "1"}):
             self.assertEqual(sender.send_if_allowed(make_intent()), (False, "ADD_HELD_PENDING_CLOSE"))
@@ -142,5 +144,97 @@ class AddHoldPendingCloseTest(unittest.TestCase):
         self.assertFalse(any(len(row) == 2 and row[1] == "MOCK_ORDER_SENT" for row in rows))
         self.assertEqual(net, -30.15)
 
+    def test_pending_exit_guard_is_scoped_to_exact_intent_and_sleeve(self):
+        sender, _ = self.sender()
+        original = make_intent(side="BUY", lifecycle="EXIT", intent_id="prior-close")
+        sender._pending_exit_guard[original.sleeve_id] = {
+            "ts_ms": c.utc_now_ms(), "position_abs_before": 10.0,
+            "intent_id": original.intent_id, "in_flight": True,
+            "process_id": "current-process",
+        }
+        different_intent = make_intent(side="BUY", lifecycle="EXIT", intent_id="next-close")
+        other_leader = make_intent(wallet=OTHER, side="BUY", lifecycle="EXIT", intent_id=original.intent_id)
+        other_coin = make_intent(side="BUY", lifecycle="EXIT", coin="ETH", intent_id=original.intent_id)
+
+        self.assertEqual(sender._pending_exit_blocked(different_intent), (False, ""))
+        self.assertEqual(sender._pending_exit_blocked(other_leader), (False, ""))
+        self.assertEqual(sender._pending_exit_blocked(other_coin), (False, ""))
+        self.assertTrue(sender._pending_exit_blocked(original)[0])
+
+    def test_terminal_exchange_order_clears_pending_exit_guard(self):
+        for status, ok in (("ORDER_FILLED", True), ("ORDER_REJECTED", False)):
+            with self.subTest(status=status):
+                sender, _ = self.sender()
+                intent = make_intent(side="BUY", lifecycle="EXIT", intent_id=f"close-{status}")
+                sender._pending_exit_process_id = "current-process"
+                sender._append_real_attempt = lambda *_args: None
+                sender._send_real = lambda *_args, _status=status, _ok=ok: (
+                    _ok, _status, {"exchange_called": True, "oid": "order-1"})
+                with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "0"}):
+                    result = sender.send_if_allowed(intent)
+                self.assertEqual(result[0], ok)
+                self.assertFalse(any(key == intent.sleeve_id or key == (intent.sleeve_id, intent.intent_id)
+                                     for key in sender._pending_exit_guard))
+
+    def test_previous_process_guard_without_live_order_is_cleared_on_restart(self):
+        sender, _ = self.sender()
+        intent = make_intent(side="BUY", lifecycle="EXIT")
+        sender._pending_exit_process_id = "new-process"
+        sender._standing_closes.clear()
+        sender._pending_exit_guard[intent.sleeve_id] = {
+            "ts_ms": c.utc_now_ms(), "position_abs_before": 10.0,
+            "intent_id": intent.intent_id, "in_flight": True,
+            "process_id": "previous-process", "oid": "gone-order",
+        }
+        self.assertIsNone(sender._pending_close_for_add(make_intent()))
+        self.assertEqual(sender._pending_exit_blocked(intent), (False, ""))
+        self.assertNotIn(intent.sleeve_id, sender._pending_exit_guard)
+
+    def test_absent_exchange_order_clears_stale_standing_row_and_expires_guard(self):
+        sender, _ = self.sender(age_ms=5000)
+        intent = make_intent(side="BUY", lifecycle="EXIT", intent_id="exit-1")
+        sender._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
+            "ts_ms": c.utc_now_ms() - 2000, "position_abs_before": 10.0, "intent_id": intent.intent_id,
+            "in_flight": True, "process_id": sender._pending_exit_process_id,
+        }
+        with patch.dict(os.environ, {"HL_LIVE_PENDING_EXIT_GUARD_TTL_MS": "1000"}):
+            with patch.object(c._XNET, "post_many", return_value=[{"ok": True, "data": []}]):
+                with patch.object(c, "atomic_write_json"):
+                    sender.prune_standing_closes()
+            self.assertNotIn(intent.sleeve_id, sender._standing_closes)
+            self.assertEqual(sender._pending_exit_blocked(intent), (False, ""))
+
+    def test_exchange_read_failure_does_not_keep_stale_standing_guard_alive(self):
+        sender, _ = self.sender(age_ms=5000)
+        intent = make_intent(side="BUY", lifecycle="EXIT", intent_id="exit-1")
+        sender._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
+            "ts_ms": c.utc_now_ms() - 2000, "position_abs_before": 10.0, "intent_id": intent.intent_id,
+            "in_flight": True, "process_id": sender._pending_exit_process_id,
+        }
+        with patch.dict(os.environ, {"HL_LIVE_PENDING_EXIT_GUARD_TTL_MS": "1000"}):
+            with patch.object(c._XNET, "post_many", return_value=[{"ok": False, "data": None}]):
+                with patch.object(c, "atomic_write_json"):
+                    sender.prune_standing_closes()
+            self.assertEqual(sender._pending_exit_blocked(intent), (False, ""))
+
+    def test_order_unknown_clears_pending_exit_guard(self):
+        sender, _ = self.sender()
+        intent = make_intent(side="BUY", lifecycle="EXIT", intent_id="unknown-close")
+        sender._append_real_attempt = lambda *_args: None
+        sender._send_real = lambda *_args: (False, "ORDER_UNKNOWN", {"exchange_called": True})
+        with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "0"}):
+            self.assertEqual(sender.send_if_allowed(intent), (False, "ORDER_UNKNOWN"))
+        self.assertFalse(any(key == intent.sleeve_id or key == (intent.sleeve_id, intent.intent_id)
+                             for key in sender._pending_exit_guard))
+
+    def test_send_exception_clears_pending_exit_guard(self):
+        sender, _ = self.sender()
+        intent = make_intent(side="BUY", lifecycle="EXIT", intent_id="exception-close")
+        sender._send_real = lambda *_args: (_ for _ in ()).throw(RuntimeError("send failed"))
+        with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "0"}):
+            with self.assertRaisesRegex(RuntimeError, "send failed"):
+                sender.send_if_allowed(intent)
+        self.assertFalse(any(key == intent.sleeve_id or key == (intent.sleeve_id, intent.intent_id)
+                             for key in sender._pending_exit_guard))
 if __name__ == "__main__":
     unittest.main()

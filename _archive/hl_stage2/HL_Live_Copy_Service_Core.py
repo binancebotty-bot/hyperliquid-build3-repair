@@ -3158,6 +3158,8 @@ class CycleSummary:
     ws_status: str = "WS_DISABLED"
     exchange_recon_status: str = "SNAPSHOT_UNAVAILABLE"
     budget_exceeded: bool = False
+    oldest_active_exit_guard_age_ms: int = 0
+    oldest_active_exit_guard_label: str = ""
     network_errors: int = 0
     fatal_errors: int = 0
 
@@ -4966,11 +4968,12 @@ class SenderGateway:
         self._last_exchange_order_ms: int = 0
         self._exchange_rate_limit_cooldown_until_ms: int = 0
         # Pending-exit guard: prevents a burst of leader close fills from each
-        # firing a full-sleeve close before the first close is reflected by
-        # copy-poll/reconciliation. Keyed by sleeve_id -> {ts_ms, intended_size,
-        # position_abs_before, intent_id}. Protected by _pending_exit_lock.
-        self._pending_exit_guard: Dict[str, Dict[str, Any]] = {}
+        # firing the same close twice before the first close is reflected by
+        # copy-poll/reconciliation. Keyed by (sleeve_id, intent_id). Protected
+        # by _pending_exit_lock.
+        self._pending_exit_guard: Dict[Any, Dict[str, Any]] = {}
         self._pending_exit_lock = threading.Lock()
+        self._pending_exit_process_id = f"{os.getpid()}:{id(self)}"
         self._load_asset_universe_snapshot()
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
@@ -5562,11 +5565,15 @@ class SenderGateway:
         dexes = sorted({str(r.get("coin") or "").split(":", 1)[0].strip().lower() if ":" in str(r.get("coin") or "") else ""
                         for r in rows.values()})
         started = utc_now_ms()
-        res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": d} if d else {})}
-                                                    for d in dexes], HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        try:
+            res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": d} if d else {})}
+                                                        for d in dexes], HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        except Exception as exc:
+            log_error("prune_standing_closes", exc)
+            res = []
         read_ok, open_oids = set(), set()
-        for dex, r in zip(dexes, res):
-            if r.get("ok") and isinstance(r.get("data"), list):
+        for dex, r in zip(dexes, res or []):
+            if isinstance(r, dict) and r.get("ok") and isinstance(r.get("data"), list):
                 read_ok.add(dex)
                 open_oids |= {str(o.get("oid", "")) for o in r["data"] if isinstance(o, dict)}
         with self._resting_lock:
@@ -5574,9 +5581,16 @@ class SenderGateway:
                 text = str(row.get("coin") or "")
                 dex = text.split(":", 1)[0].strip().lower() if ":" in text else ""
                 live = self._standing_closes.get(sleeve_id)
-                if (dex in read_ok and live is not None and str(live.get("oid")) == str(row.get("oid"))
-                        and str(row.get("oid")) not in open_oids and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
-                    self._standing_closes.pop(sleeve_id, None)
+                if live is None or str(live.get("oid")) != str(row.get("oid")):
+                    continue
+                oid = str(row.get("oid") or "")
+                if dex in read_ok:
+                    live["exchange_open_confirmed"] = bool(oid and oid in open_oids)
+                    if (not live["exchange_open_confirmed"]
+                            and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
+                        self._standing_closes.pop(sleeve_id, None)
+                else:
+                    live["exchange_open_confirmed"] = False
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
             return len(self._standing_closes)
 
@@ -6752,18 +6766,42 @@ class SenderGateway:
     def _pending_exit_blocked(self, intent: Intent) -> Tuple[bool, str]:
         """Return (blocked, reason). Caller must hold _pending_exit_lock.
 
-        A full-sleeve close is blocked while a previous close for the same sleeve is
-        still in flight — i.e. recorded as pending and not yet reflected by the ledger
+        A duplicate close is blocked only for the same intent and leader sleeve while
+        it is in flight or has a matching standing order on the exchange. — i.e. recorded as pending and not yet reflected by the ledger
         (copy-poll/reconciliation) and not past its TTL.
         """
-        rec = self._pending_exit_guard.get(intent.sleeve_id)
+        key = (intent.sleeve_id, intent.intent_id)
+        rec = self._pending_exit_guard.get(key)
+        rec_key: Any = key
         if not rec:
+            # Drop or reconcile guards written by the prior sleeve-keyed implementation.
+            rec = self._pending_exit_guard.get(intent.sleeve_id)
+            rec_key = intent.sleeve_id
+        if not rec:
+            return False, ""
+        if str(rec.get("intent_id") or "") != intent.intent_id:
+            return False, ""
+        with self._resting_lock:
+            standing = self._standing_closes.get(intent.sleeve_id) or {}
+        live_order = (
+            str(standing.get("intent_id") or "") == intent.intent_id
+            and standing.get("exchange_open_confirmed") is True
+        )
+        process_id = str(getattr(self, "_pending_exit_process_id", "") or "")
+        if str(rec.get("process_id") or "") != process_id and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
+            return False, ""
+        if str(rec.get("last_status") or "").upper() in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
+            self._pending_exit_guard.pop(rec_key, None)
+            return False, ""
+        if not rec.get("in_flight") and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         now_ms = utc_now_ms()
         ttl_ms = max(0, int(fnum(os.getenv("HL_LIVE_PENDING_EXIT_GUARD_TTL_MS"), 30000)))
         age_ms = now_ms - int(fnum(rec.get("ts_ms"), 0))
-        if ttl_ms and age_ms > ttl_ms and not rec.get("in_flight"):
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+        if ttl_ms and age_ms > ttl_ms and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         # Ledger caught up? If this wallet/coin sleeve has moved toward flat since the
         # pending mark, the prior close was reflected — release and allow new closes.
@@ -6775,7 +6813,7 @@ class SenderGateway:
                 cur_abs = None
         prev_abs = fnum(rec.get("position_abs_before"), 0.0)
         if cur_abs is not None and cur_abs + POSITION_EPSILON < prev_abs:
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         return True, (
             f"pending full-sleeve close in flight for sleeve_id={intent.sleeve_id}; "
@@ -6811,17 +6849,27 @@ class SenderGateway:
         if before * delta <= POSITION_EPSILON:
             return None
         with self._pending_exit_lock:
-            rec = self._pending_exit_guard.get(intent.sleeve_id)
+            rec_key, rec = next(((k, v) for k, v in self._pending_exit_guard.items()
+                                 if (k == intent.sleeve_id or (isinstance(k, tuple) and k[0] == intent.sleeve_id))
+                                 and v.get("in_flight")), (None, None))
             if not rec or not rec.get("in_flight"):
                 return None
             age_ms = utc_now_ms() - int(fnum(rec.get("ts_ms"), 0))
+            process_id = str(getattr(self, "_pending_exit_process_id", "") or "")
+            ttl_ms = max(0, int(fnum(os.getenv("HL_LIVE_PENDING_EXIT_GUARD_TTL_MS"), 30000)))
+            if (str(rec.get("process_id") or "") != process_id
+                    or (ttl_ms and age_ms > ttl_ms)):
+                self._pending_exit_guard.pop(rec_key, None)
+                return None
             try:
                 cur = abs(self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)) if self.ledger else before
             except Exception:
                 cur = before
             prev = fnum(rec.get("position_abs_before"), 0.0)
             if cur <= POSITION_EPSILON or cur + POSITION_EPSILON < prev:
-                self._pending_exit_guard.pop(intent.sleeve_id, None)
+                for key, value in list(self._pending_exit_guard.items()):
+                    if value is rec:
+                        self._pending_exit_guard.pop(key, None)
                 return None
             return {**rec, "oid": str(rec.get("oid") or f"intent:{rec.get('intent_id', '')}"), "age_ms": age_ms}
 
@@ -6980,18 +7028,25 @@ class SenderGateway:
         return f"coin={intent.fill.coin} has a close resting too long (oid={rows[0].get('oid')})"
 
     def _mark_pending_exit(self, intent: Intent) -> None:
-        """Reserve the pending-exit slot for this sleeve. Caller must hold _pending_exit_lock."""
-        self._pending_exit_guard[intent.sleeve_id] = {
+        """Reserve the pending-exit slot for this intent and sleeve. Caller holds the lock."""
+        if not getattr(self, "_pending_exit_process_id", ""):
+            self._pending_exit_process_id = f"{os.getpid()}:{id(self)}"
+        self._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
             "ts_ms": utc_now_ms(),
             "intended_size": intent.copy_size,
             "position_abs_before": abs(fnum(intent.wallet_position_before, 0.0)),
             "intent_id": intent.intent_id,
             "in_flight": True,
+            "process_id": self._pending_exit_process_id,
         }
 
     def _clear_pending_exit(self, intent: Intent) -> None:
         with self._pending_exit_lock:
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+            key = (intent.sleeve_id, intent.intent_id)
+            self._pending_exit_guard.pop(key, None)
+            legacy = self._pending_exit_guard.get(intent.sleeve_id)
+            if legacy and legacy.get("intent_id") == intent.intent_id:
+                self._pending_exit_guard.pop(intent.sleeve_id, None)
 
     def send_if_allowed(self, intent: Intent, entry_block_reason: str = "") -> Tuple[bool, str]:
         if not intent.send_allowed:
@@ -7097,10 +7152,14 @@ class SenderGateway:
         finally:
             if reserved_exit:
                 with self._pending_exit_lock:
-                    rec = self._pending_exit_guard.get(intent.sleeve_id)
+                    rec = self._pending_exit_guard.get((intent.sleeve_id, intent.intent_id))
                     if rec and rec.get("intent_id") == intent.intent_id:
                         rec["in_flight"] = False
                         rec["last_status"] = locals().get("send_status", "SEND_EXCEPTION")
+                        result_row = locals().get("result")
+                        rec["oid"] = str(result_row.get("oid") or "") if isinstance(result_row, dict) else ""
+                        if rec["last_status"] in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
+                            self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
         if result.get("exchange_called"):
             self._append_real_attempt(intent, send_status, result)
             reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
@@ -7243,6 +7302,9 @@ class SenderGateway:
                 "timing": timing,
             }
         bps = self.cfg.marketable_bps()
+        close_retry = lifecycle in {"EXIT", "REDUCE"} and "timed_close_retry" in str(intent.notes or "").lower()
+        if close_retry:
+            bps = max(bps * 4.0, 100.0)
         mult = (1.0 + bps / 10000.0) if intent.copy_side == "BUY" else (1.0 - bps / 10000.0)
         base_px = intent.fill.price
         close_adv_limit = self.cfg.max_close_adverse_diff_pct() if lifecycle == "EXIT" else 0.0
@@ -7309,7 +7371,9 @@ class SenderGateway:
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
-        if close_adv_limit > 0 and follower_px > 0:
+        if close_retry:
+            limit_px = self._close_ioc_retry_limit_px(intent, limit_px, price_max_dec)
+        if close_adv_limit > 0 and follower_px > 0 and not close_retry:
             # UI "Adverse close diff %": a close limit may not sit further than this through the follower mid. With no usable
             # follower mid the control cannot be measured; the close is not blocked for it (C-01), it rests at the leader price.
             adverse = (((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px))
@@ -8662,6 +8726,19 @@ class SenderGateway:
             "reject_circuit_breaker": breaker,
             "reject_circuit_reason": breaker.get("reason", "") if isinstance(breaker, dict) else "",
         }
+
+    @staticmethod
+    def _close_ioc_retry_limit_px(intent: Intent, candidate_px: float, price_max_dec: int) -> float:
+        """Widen timed close retries and keep them strictly more aggressive than the rejected IOC."""
+        is_timed_close_retry = classify_send_lifecycle(intent) in {"EXIT", "REDUCE"} and "timed_close_retry" in str(intent.notes or "").lower()
+        previous_px = fnum(intent.fill.price, 0.0)
+        if not is_timed_close_retry or previous_px <= 0 or candidate_px <= 0:
+            return candidate_px
+        mag = int(math.floor(math.log10(previous_px)))
+        factor = 10 ** min(price_max_dec, max(0, 5 - 1 - mag))
+        tick = 1.0 / factor
+        raw_px = max(candidate_px, previous_px + tick) if intent.copy_side == "BUY" else min(candidate_px, previous_px - tick)
+        return SenderGateway._px_passive(raw_px, price_max_dec, intent.copy_side == "BUY")
 
     @staticmethod
     def _format_limit_px(raw_px: float, price_max_dec: int) -> float:
@@ -10315,6 +10392,24 @@ class ExchangeReconciler:
 
 
 class ServiceStateWriter:
+    @staticmethod
+    def active_exit_guard_state(sender: "SenderGateway", now_ms: int) -> Dict[str, Any]:
+        active: List[Tuple[int, str]] = []
+        with sender._pending_exit_lock:
+            for (key, rec) in sender._pending_exit_guard.items():
+                if isinstance(rec, dict) and rec.get("in_flight"):
+                    age_ms = max(0, now_ms - int(fnum(rec.get("ts_ms"), now_ms)))
+                    intent_id = str(rec.get("intent_id") or "")
+                    label = f"intent {intent_id}" if intent_id else f"sleeve {key[0] if isinstance(key, tuple) else key}"
+                    active.append((age_ms, label))
+        with sender._resting_lock:
+            for sleeve, rec in sender._standing_closes.items():
+                if isinstance(rec, dict):
+                    age_ms = max(0, now_ms - int(fnum(rec.get("placed_ms"), now_ms)))
+                    active.append((age_ms, f"sleeve {sleeve}"))
+        age_ms, label = max(active, default=(0, ""))
+        return {"oldest_active_exit_guard_age_ms": age_ms, "oldest_active_exit_guard_label": label}
+
     def __init__(self) -> None:
         self._worker = _LatestStatusWriteWorker("live-service-state")
 
@@ -12509,6 +12604,7 @@ class LiveCopyCore:
             except Exception as exc:
                 _LIVE_INTEGRITY_WRITER.report_failure(exc)
             try:
+                summary.__dict__.update(self.state_writer.active_exit_guard_state(self.sender, utc_now_ms()))
                 self.state_writer.write(summary, self.dedupe, self.cfg)
             except Exception as exc:  # a state json write must never end the cycle (or the process)
                 self.state_writer.report_failure(exc)
