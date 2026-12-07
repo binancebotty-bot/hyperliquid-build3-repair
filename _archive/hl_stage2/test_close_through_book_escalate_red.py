@@ -145,16 +145,20 @@ def run_checks():
         check("CLOSE_ALLOWED_IN_CLOSE_ONLY_MODE", ok and bool(calls.prices),
               "status=%s prices=%s" % (status, calls.prices))
 
-        # A below-minimum close is still submitted to the exchange.
+        # A non-dust below-minimum close is held in the pending-close balance (Boss ruling 12-05), never dropped or sent sub-min.
         calls = RejectingExchange(fill_after=1)
         gw = gateway()
         gw._place_order = calls
+        held = []
+        gw._pending_close_defer = lambda *a, **k: (held.append(a[-1]) or (False, {"status": "PENDING_CLOSE_HELD"}))
+        gw._resolve_coin = lambda coin: dict(RESOLVED_BTC, min_order_value_usd=1000.0)  # notional is below this minimum
+        gw._validate_final_wire_order = type(gw)._validate_final_wire_order.__get__(gw, type(gw))  # real min-notional gate
         small_close = intent()
         small_close.copy_size = 0.01
         small_close.copy_notional = 1.0
         _ok, status, _result = gw._send_real(small_close)
-        check("CLOSE_NOT_BLOCKED_BY_MIN_NOTIONAL", bool(calls.prices),
-              "status=%s prices=%s" % (status, calls.prices))
+        check("CLOSE_BELOW_MIN_HELD_IN_PENDING_BALANCE", held == ["below min notional"] and not calls.prices,
+              "status=%s prices=%s held=%s" % (status, calls.prices, held))
 
         # Closes are not reduce-only, while the size remains capped at this leader's sleeve.
         calls = RejectingExchange(fill_after=1)
@@ -165,6 +169,63 @@ def run_checks():
         check("CLOSE_NOT_REDUCE_ONLY_SLEEVE_CAPPED", bool(calls.prices) and
               all(not ro for ro in calls.reduce_only) and all(size <= 0.4 for size in calls.sizes),
               "reduce_only=%s sizes=%s" % (calls.reduce_only, calls.sizes))
+
+        # Standing-close max age defaults to 300 s (MASTER section 10): a 100 s old close is not cancelled.
+        os.environ.pop("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC", None)
+        c.utc_now_ms = lambda: 101000
+        default_cancelled = []
+        gw = gateway()
+        gw._exchange_client_for_coin = lambda coin: (object(), "BTC")
+        gw._standing_filled_size = lambda oid, size: 0.0
+        gw._owned_fill_size = lambda oid: 0.0
+        gw._cancel_order = lambda exchange, coin, oid: (default_cancelled.append(oid) or
+            {"response": {"data": {"statuses": ["success"]}}})
+        gw._standing_guard_ms = 0
+        gw._standing_closes["s1"] = {
+            "oid": "young-close", "coin": "BTC", "sdk_coin": "BTC", "size": 1.0, "side": "SELL",
+            "intent_id": "young-close-intent", "placed_ms": 1000, "reduce_only": True,
+            "sleeve_signed": 1.0, "wallet": LEADER, "led_net": 1.0, "limit_px": 100.0, "sz_dec": 3,
+        }
+        gw.guard_standing_closes()
+        check("STANDING_CLOSE_DEFAULT_AGE_300S", default_cancelled == [], "cancelled=%s" % default_cancelled)
+
+        # Switch OFF: an aged standing close may be cancelled, but nothing is re-sent.
+        os.environ["HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"] = "1"
+        c.utc_now_ms = lambda: 200000
+        c.follower_mid = lambda coin: 100.0
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw._place_order = calls
+        gw._exchange_client_for_coin = lambda coin: (object(), "BTC")
+        off_cancelled = []
+        gw._standing_filled_size = lambda oid, size: 0.0
+        gw._owned_fill_size = lambda oid: 0.0
+        gw._cancel_order = lambda exchange, coin, oid: (off_cancelled.append(oid) or
+            {"response": {"data": {"statuses": ["success"]}}})
+        gw._standing_guard_ms = 0
+        gw.cfg.send_mode_now = lambda: "OFF"
+        gw.cfg.master_switch_now = lambda: False
+        gw._standing_closes["s1"] = {
+            "oid": "old-close", "coin": "BTC", "sdk_coin": "BTC", "size": 1.0, "side": "SELL",
+            "intent_id": "old-close-intent", "placed_ms": 1000, "reduce_only": True,
+            "sleeve_signed": 1.0, "wallet": LEADER, "led_net": 1.0, "limit_px": 100.0, "sz_dec": 3,
+        }
+        gw.guard_standing_closes()
+        check("AGED_STANDING_CLOSE_SENDS_NOTHING_SWITCH_OFF", off_cancelled == ["old-close"] and not calls.prices,
+              "cancelled=%s prices=%s" % (off_cancelled, calls.prices))
+
+        # Over-close: escalated retries never send more than the first attempt, which is capped at the leader's sleeve.
+        big = intent()
+        big.copy_size = 5.0
+        big.copy_notional = 500.0
+        calls = RejectingExchange()
+        gw = gateway()
+        gw._place_order = calls
+        gw.audit.append_reconciliation = lambda event, status, **kw: None
+        gw._send_real(big)
+        check("CLOSE_RETRIES_NEVER_OVER_CLOSE_SLEEVE", len(calls.sizes) >= 2 and calls.sizes[0] <= 1.0 + 1e-9 and
+              all(s <= calls.sizes[0] + 1e-9 for s in calls.sizes),
+              "sizes=%s" % calls.sizes)
 
         # An aged reduce-only standing close is cancelled and retried from a fresh follower mid.
         os.environ["HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"] = "1"

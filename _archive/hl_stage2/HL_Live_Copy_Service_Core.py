@@ -5489,7 +5489,7 @@ class SenderGateway:
     def guard_standing_closes(self) -> int:
         """A standing close must not outlive its bounded age or fill into a position nobody wants (Boss, 12 Oct). Every
         HL_LIVE_STANDING_GUARD_SEC (10) each order is checked against a fresh read of the follower account and cancelled
-        when it is older than HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC (60), when the leader's sleeve changed since it was placed,
+        when it is older than HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC (300), when the leader's sleeve changed since it was placed,
         when the follower's net target is already reached or no longer asks for the order's full size, or when the account
         cannot be read. An aged close is immediately re-sent through the bounded fresh-mid IOC close path. Returns how many
         were cancelled."""
@@ -5501,7 +5501,7 @@ class SenderGateway:
             rows = {k: dict(v) for k, v in self._standing_closes.items()}
         cancelled = 0
         reads: Dict[str, Optional[float]] = {}  # one account read per coin per round
-        max_age = int(max(0.0, fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 60.0)) * 1000)
+        max_age = int(max(0.0, fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0)) * 1000)
         for sleeve_id, row in rows.items():
             try:
                 why = ""
@@ -8552,9 +8552,6 @@ class SenderGateway:
                       and self._closes_whole_account_position(intent, wire_size))
         if wire_notional < cfg_min and dust_close:
             timing["dust_close_below_min_notional"] = f"{wire_notional:.4f}<{cfg_min:.2f}"
-        if wire_notional < cfg_min and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
-            timing["close_below_min_notional"] = f"{wire_notional:.4f}<{cfg_min:.2f}"
-            return True, {}
         if wire_notional < cfg_min and not dust_close:
             _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "below min notional")
             if _held is not None:
