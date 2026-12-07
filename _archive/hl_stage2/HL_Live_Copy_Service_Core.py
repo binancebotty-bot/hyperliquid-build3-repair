@@ -1,4 +1,4 @@
-﻿"""
+"""
 HL_Live_Copy_Service_Core.py
 
 Clean Hyperliquid live copy core for a small leader-wallet set.
@@ -1722,7 +1722,9 @@ def _send_cache_add(cache: Dict[str, Any], row: Dict[str, Any]) -> None:
             by_oid.move_to_end(norm)
             while len(by_oid) > _SEND_OID_INDEX_MAX:
                 by_oid.popitem(last=False)
-    if slim["terminal_state"] == "EXIT_RECOVERY_REQUIRED":
+    if slim["terminal_state"] in {
+        "EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+    }:
         cache["recovery"].append(slim)
 
 
@@ -1785,7 +1787,6 @@ def send_attempt_by_oid(norm_oid: str) -> Optional[Dict[str, str]]:
 def send_attempt_recovery_rows() -> List[Dict[str, str]]:
     cache = _send_cache_refresh()
     return list(cache["recovery"] or [])
-
 
 _CANONICAL_SYMBOL_OVERRIDES = {
     "KBONK": "KBONK",
@@ -9556,7 +9557,14 @@ class CopyFillMatcher:
             intent_id = str(row.get("intent_id") or "").strip()
             if not intent_id or intent_id in self.matched_intent_ids:
                 continue
-            if str(row.get("terminal_state") or "") != "EXIT_RECOVERY_REQUIRED":
+            if str(row.get("terminal_state") or "") not in {
+                "EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+            }:
+                continue
+            row_fill_id = str(row.get("leader_fill_id") or "").strip()
+            fill_id = str(copy_fill.get("leader_fill_id") or "").strip()
+            if (str(row.get("terminal_state") or "") == "EXIT_RECOVERY_REQUIRED"
+                    and fill_id and row_fill_id != fill_id):
                 continue
             if str(row.get("coin") or "").upper() != coin or normalise_copy_fill_side(row.get("side") or "") != side:
                 continue
@@ -10913,6 +10921,19 @@ class LiveCopyCore:
                 terminal_state=terminal_state,
                 notes=f"lifecycle={lifecycle}; exchange_error=real sender unavailable; order_type=REAL_IOC; side={intent.copy_side}; limit_price={fill.price}; copy_size={intent.copy_size}; leader_to_send_attempt_ms=",
             )
+            self.audit.append_send_attempt({
+                "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
+                "attempt_id": generate_attempt_id(intent.intent_id), "intent_id": intent.intent_id,
+                "leader_fill_id": fill.leader_fill_id, "leader_wallet": fill.leader_wallet,
+                "leader_fill_timestamp_ms": fill.timestamp_ms, "coin": fill.coin, "side": intent.copy_side,
+                "order_type": "REAL_IOC", "limit_price": fill.price, "copy_size": intent.copy_size,
+                "copy_notional": intent.copy_notional, "reduce_only_sent": str(intent.reduce_only_intended),
+                "sleeve_id": intent.sleeve_id, "position_id": intent.position_id,
+                "wallet_position_before": intent.wallet_position_before, "coin_net_before": intent.coin_net_before,
+                "status": send_status, "terminal_state": terminal_state, "exchange_order_id": "",
+                "error": "real sender unavailable; no exchange call",
+                "notes": f"lifecycle={lifecycle}; timed retry required; no exchange call",
+            })
         elif send_status in {"AUTO_SEND_DISABLED", "MASTER_REAL_ORDERS_OFF"} and intent.send_allowed:
             lifecycle = classify_send_lifecycle(intent)
             terminal_state = classify_terminal_state(send_status, "MASTER_REAL_ORDERS_OFF", lifecycle, False)
@@ -11060,6 +11081,48 @@ class LiveCopyCore:
                     f"copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
+
+    def _retry_close_recovery_rows(self) -> int:
+        """Retry durable close rows after a short delay; another IOC miss uses the normal rest-or-diff path."""
+        delay_ms = max(1, int(fnum(os.getenv("HL_LIVE_CLOSE_RETRY_INTERVAL_MS"), 5000)))
+        now_ms = utc_now_ms()
+        latest: Dict[str, Dict[str, str]] = {}
+        for row in send_attempt_recovery_rows():
+            intent_id = str(row.get("intent_id") or "").strip()
+            if intent_id:
+                latest[intent_id] = row
+        latest_attempt: Dict[str, Dict[str, str]] = {}
+        for row in send_attempt_rows():
+            intent_id = str(row.get("intent_id") or "").strip()
+            if intent_id:
+                latest_attempt[intent_id] = row
+        retried = 0
+        for row in latest.values():
+            state = str(row.get("terminal_state") or "").upper()
+            if state not in {"EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
+                continue
+            current = latest_attempt.get(str(row.get("intent_id") or ""), row)
+            if str(current.get("terminal_state") or "").upper() != state:
+                continue
+            created_ms = int(fnum(row.get("created_at_ms"), 0))
+            if created_ms <= 0 or now_ms - created_ms < delay_ms:
+                continue
+            intent = self.matcher._intent_from_send_attempt(row)
+            if intent is None:
+                continue
+            intent.notes = (intent.notes + "; timed_close_retry").strip("; ")
+            sent, status = self.sender.send_if_allowed(intent, "")
+            retried += 1
+            if sent:
+                self.audit.append_reconciliation(
+                    "SEND_TERMINAL", "CLOSE_RETRY_SENT", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="CLOSE_RETRY_SENT", terminal_state="CLOSE_RETRY_SENT", engine_can_send="True",
+                    notes="timed close retry reached the sender",
+                )
+            else:
+                self._append_send_terminal(intent.fill, intent, status)
+        return retried
 
     @staticmethod
     def _guard_key(fill: LeaderFill) -> str:
@@ -12144,6 +12207,10 @@ class LiveCopyCore:
             summary.entry_sends_blocked_reason = _block
             summary.sender_key_invalid = self.sender.sender_key_invalid
             # --- end entry safety gates ---
+            try:
+                self._retry_close_recovery_rows()
+            except Exception as exc:
+                log_error("retry_close_recovery_rows", exc)
             try:
                 self.sender.prune_standing_closes()
                 self.sender.escalate_stale_closes()
