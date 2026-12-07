@@ -3899,7 +3899,12 @@ class ManualLedger:
         })
 
     def wallet_coin_position(self, wallet: str, coin: str) -> float:
-        return fnum(self.sleeve(wallet, coin).get("signed_size"), 0.0)
+        w = normalise_wallet(wallet)
+        c = canonical_coin_key(coin)
+        by_wallet = self.data.get("by_wallet") or {}
+        wallet_map = by_wallet.get(w) or {}
+        sleeve = wallet_map.get(c) or {}
+        return fnum(sleeve.get("signed_size"), 0.0)
 
     def coin_net(self, coin: str) -> float:
         return fnum((self.data.get("by_coin_net") or {}).get(canonical_coin_key(coin), {}).get("signed_size"), 0.0)
@@ -6777,17 +6782,34 @@ class SenderGateway:
 
     def _owed_stuck_check(self) -> None:
         if self.ledger is not None:
+            if not hasattr(self, "_owed_held_mismatch_reported"):
+                self._owed_held_mismatch_reported = set()
             for key, entry in list(self.owed._data.items()):
                 if not entry.get("held"):
                     continue
                 try:
                     wallet, coin = key.split("|", 1)
                     if abs(self.ledger.wallet_coin_position(wallet, coin)) <= POSITION_EPSILON:
+                        exchange_net = self._fresh_exchange_net(coin)
+                        ledger_net = self.ledger.coin_net(coin)
+                        if exchange_net is None or abs(exchange_net - ledger_net) > POSITION_EPSILON:
+                            if key not in self._owed_held_mismatch_reported:
+                                mismatch = RuntimeError(
+                                    "OWED_HELD_MISMATCH wallet=%s coin=%s owed=%s exchange_net=%s ledger_net=%s" % (
+                                        wallet, coin, entry.get("owed"), exchange_net, ledger_net))
+                                log_error("owed_held_mismatch", mismatch)
+                                self.audit.append_reconciliation(
+                                    "OWED_HELD_MISMATCH", "KEPT", leader_wallet=wallet, coin=coin,
+                                    owed=entry.get("owed"), exchange_net=exchange_net, ledger_net=ledger_net,
+                                    action="OWED_HELD_MISMATCH", engine_can_send="False", notes=str(mismatch))
+                                self._owed_held_mismatch_reported.add(key)
+                            continue
                         self.owed.clear(wallet, coin)
                         self.audit.append_reconciliation(
                             "OWED_HELD_CLEARED_SLEEVE_FLAT", "CLEARED", leader_wallet=wallet, coin=coin,
                             owed=entry.get("owed"), action="CLEARED", engine_can_send="False",
                             notes="held owed close cleared because sleeve is flat; no order sent")
+                        self._owed_held_mismatch_reported.discard(key)
                 except Exception as exc:
                     log_error("owed_held_cleared_sleeve_flat", exc)
         for k, entry in self.owed.stuck(utc_now_ms()):

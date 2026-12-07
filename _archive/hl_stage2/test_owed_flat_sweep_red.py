@@ -24,7 +24,7 @@ KEY = f"{WALLET}|{COIN}"
 class FakeOwed:
     def __init__(self, held=True):
         self._data = {KEY: {"held": held, "side": "SELL", "owed": 0.00154,
-                            "created_ms": engine.utc_now_ms(), "intent_ids": ["held-close"]}}
+                            "created_ms": engine.utc_now_ms(), "intent_ids": ["d46f4dd7"]}}
 
     def clear(self, wallet, coin):
         self._data.pop(f"{wallet}|{coin}", None)
@@ -45,10 +45,14 @@ class FakeAudit:
         self.send_attempts.append((args, kwargs))
 
 
-def make_core(held=True, position=0.0):
+def make_core(held=True, position=0.0, exchange_net=0.0, ledger_net=0.0):
     core = object.__new__(engine.SenderGateway)
     core.owed = FakeOwed(held)
-    core.ledger = SimpleNamespace(wallet_coin_position=lambda _wallet, _coin: position)
+    core.ledger = SimpleNamespace(
+        wallet_coin_position=lambda _wallet, _coin: position,
+        coin_net=lambda _coin: ledger_net,
+    )
+    core._fresh_exchange_net = lambda _coin: exchange_net
     core.audit = FakeAudit()
     core.send_if_allowed = lambda *_args, **_kwargs: core.audit.send_attempts.append("send")
     return core
@@ -93,10 +97,62 @@ def clear_is_audited_without_sending():
     assert core.audit.send_attempts == [], "a send attempt was recorded"
 
 
+
+def held_flat_exchange_mismatch_is_kept_and_audited_once():
+    core = make_core(held=True, position=0.0, exchange_net=0.00544, ledger_net=0.004)
+    logged = []
+    original_log_error = engine.log_error
+    engine.log_error = lambda context, exc: logged.append((context, str(exc)))
+    try:
+        core._owed_stuck_check()
+        core._owed_stuck_check()
+    finally:
+        engine.log_error = original_log_error
+    assert KEY in core.owed._data, "held flat record was cleared despite exchange/ledger mismatch"
+    assert not any(args and args[0] == "OWED_HELD_CLEARED_SLEEVE_FLAT" for args, _ in core.audit.rows), "mismatched record got a clear row"
+    mismatch_rows = [(args, kwargs) for args, kwargs in core.audit.rows if args and args[0] == "OWED_HELD_MISMATCH"]
+    assert len(mismatch_rows) == 1, f"expected one mismatch row, got {len(mismatch_rows)}"
+    args, kwargs = mismatch_rows[0]
+    assert kwargs.get("action") == "OWED_HELD_MISMATCH", f"unexpected mismatch action: {kwargs}"
+    assert kwargs.get("engine_can_send") == "False", f"mismatch row can send: {kwargs}"
+    details = repr((args, kwargs))
+    for expected in (WALLET, COIN, "0.00154", "0.00544", "0.004", "False"):
+        assert expected in details, f"mismatch row omits {expected!r}: {details}"
+    assert any(context == "owed_held_mismatch" for context, _ in logged), f"mismatch was not logged: {logged}"
+    log_text = " ".join(message for _, message in logged)
+    for expected in (WALLET, COIN, "0.00154", "0.00544", "0.004"):
+        assert expected in log_text, f"mismatch log omits {expected!r}: {log_text}"
+
+
+def held_flat_matching_exchange_net_is_cleared():
+    core = make_core(held=True, position=0.0, exchange_net=0.00544, ledger_net=0.00544)
+    core._owed_stuck_check()
+    assert KEY not in core.owed._data, "held record remains despite matching exchange and ledger nets"
+    assert core.audit.rows and core.audit.rows[0][0][0] == "OWED_HELD_CLEARED_SLEEVE_FLAT"
+
+
+def held_flat_unreadable_exchange_is_kept():
+    core = make_core(held=True, position=0.0, exchange_net=None, ledger_net=0.00544)
+    core._owed_stuck_check()
+    assert KEY in core.owed._data, "held record was cleared when exchange net was unreadable"
+    assert not any(args and args[0] == "OWED_HELD_CLEARED_SLEEVE_FLAT" for args, _ in core.audit.rows), "unreadable exchange got a clear row"
+
+
+def wallet_coin_position_read_does_not_create_sleeve():
+    ledger = engine.ManualLedger(path=Path(TMP) / "empty_ledger.json")
+    before = {wallet: dict(coins) for wallet, coins in ledger.data["by_wallet"].items()}
+    assert ledger.wallet_coin_position(WALLET, COIN) == 0.0
+    assert ledger.data["by_wallet"] == before, "wallet_coin_position created a wallet or coin sleeve"
+
+
 failed = 0
 run_check("HELD_FLAT_CLEARED", held_flat_is_cleared)
 run_check("HELD_NONFLAT_KEPT", held_nonflat_is_kept)
 run_check("NONHELD_FLAT_KEPT", nonheld_flat_is_kept)
 run_check("CLEAR_AUDITED_NO_SEND", clear_is_audited_without_sending)
-print(f"TOTAL=4 FAILED={failed}")
+run_check("HELD_FLAT_MISMATCH_KEPT_LOGGED_ONCE", held_flat_exchange_mismatch_is_kept_and_audited_once)
+run_check("HELD_FLAT_MATCHING_NET_CLEARED", held_flat_matching_exchange_net_is_cleared)
+run_check("HELD_FLAT_UNREADABLE_NET_KEPT", held_flat_unreadable_exchange_is_kept)
+run_check("WALLET_COIN_POSITION_READ_NO_CREATE", wallet_coin_position_read_does_not_create_sleeve)
+print(f"TOTAL=8 FAILED={failed}")
 sys.exit(1 if failed else 0)
