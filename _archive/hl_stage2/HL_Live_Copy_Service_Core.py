@@ -8394,7 +8394,7 @@ class CopyFillMatcher:
             intent_id = str(row.get("intent_id") or "").strip()
             if not intent_id or intent_id in self.matched_intent_ids:
                 continue
-            if str(row.get("terminal_state") or "") != "EXIT_RECOVERY_REQUIRED":
+            if str(row.get("terminal_state") or "") not in {"EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
                 continue
             if str(row.get("coin") or "").upper() != coin or normalise_copy_fill_side(row.get("side") or "") != side:
                 continue
