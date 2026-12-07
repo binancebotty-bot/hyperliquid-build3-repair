@@ -2,6 +2,8 @@
 and an exit at import aborts the whole folder run. These suites are therefore not collected here; test_script_suites.py runs
 each one as a subprocess and checks its exit code. Script mode (python -u file.py) is unchanged."""
 collect_ignore = [
+    "test_core_timed_close_retry.py",
+    "test_core_builder_list_fail_closed.py",
     "test_late_closed_persist.py",
     "test_core_audit_header_cache.py",
     "test_core_cap_size_down.py",
