@@ -3525,6 +3525,29 @@ DEDUPE_TAIL_LIMIT = 5000
 DEDUPE_STATE_SCHEMA = 2
 DEDUPE_JSONL_COMPACT_LINES = 500_000
 
+
+def apply_enable_flip(old_cfg: dict, new_cfg: dict, now_ms: int) -> dict:
+    result = dict(new_cfg)
+    old_enabled = bool(old_cfg.get("enabled"))
+    new_enabled = bool(result.get("enabled"))
+    if not old_enabled and new_enabled:
+        result["enabled_at_ms"] = int(now_ms)
+    elif old_enabled and not new_enabled and "enabled_at_ms" in old_cfg:
+        result["enabled_at_ms"] = old_cfg["enabled_at_ms"]
+    return result
+
+
+def backfill_enable_times(wallet_cfgs: dict, earliest_audit_ms: dict, run_start_ms: int) -> dict:
+    result = {}
+    audit_times = {str(wallet).lower(): timestamp for wallet, timestamp in earliest_audit_ms.items()}
+    for wallet, cfg in wallet_cfgs.items():
+        updated = dict(cfg)
+        if not int(fnum(updated.get("enabled_at_ms"), 0)):
+            updated["enabled_at_ms"] = int(fnum(audit_times.get(str(wallet).lower()), run_start_ms) or run_start_ms)
+        result[wallet] = updated
+    return result
+
+
 _CAP_TLS = threading.local()  # exposure-cap size-down fraction handed from _decision to build() on the same thread
 
 
@@ -3561,9 +3584,9 @@ class DedupeStore:
         self._migrate_from_legacy_json(state)
 
     def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
-        """True if a leader fill predates the engine start or this wallet's enable time: it is history, never copied."""
+        """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
         with self._lock:
-            ms = max(self.live_start_ms, self.wallet_enabled_ms.get(normalise_wallet(wallet), 0))
+            ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0) or self.live_start_ms
         return ms > 0 and int(fnum(ts_ms, 0)) < ms
 
     def set_enable_times(self, times: Dict[str, int]) -> None:
