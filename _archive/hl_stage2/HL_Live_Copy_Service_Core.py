@@ -12316,6 +12316,7 @@ class LiveCopyCore:
             if use_source_csv:
                 since = 0
                 fills.extend(self.ingestor.read_from_csv(self.source_csv, self.wallets, since_ms=since))
+            _cursor_updates: Optional[Dict[str, int]] = None
             if poll_live and self._leader_poll_due():
                 poll_status = "POLL_OK"
                 now = utc_now_ms()
@@ -12375,31 +12376,6 @@ class LiveCopyCore:
                     else:
                         poll_status = status
                         summary.network_errors += 1
-                # Persist status every leader-poll cycle, and cursor updates when
-                # present, so copy-only cycles keep displaying last poll truth.
-                try:
-                  with RUNTIME_STATE_LOCK:
-                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    if not isinstance(_cs, dict):
-                        _cs = {}
-                    _ec = _cs.get("last_leader_poll_cursor_ms")
-                    if not isinstance(_ec, dict):
-                        _ec = {}
-                    _active_cursor_wallets = {str(w).lower() for w in self.poll_wallets()}
-                    _ec = {
-                        str(w).lower(): v
-                        for w, v in _ec.items()
-                        if str(w).lower() in _active_cursor_wallets
-                    }
-                    if _cursor_updates:
-                        _ec.update(_cursor_updates)
-                    _cs["last_leader_poll_cursor_ms"] = _ec
-                    _cs["last_leader_poll_status"] = poll_status
-                    _cs["last_leader_poll_status_ms"] = now
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
-                except Exception as _ce:
-                    log_error("leader_poll_cursor", _ce)
-                summary.poll_loop_status = poll_status
             else:
                 summary.poll_loop_status = str(state_for_age.get("last_leader_poll_status") or "POLL_DISABLED") if isinstance(state_for_age, dict) else "POLL_DISABLED"
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
@@ -12441,6 +12417,31 @@ class LiveCopyCore:
                 sync_fills.append(fill)
             for fill in (self._plan_batch(sync_fills) if sync_fills else []):  # same merging/ordering as the workers
                 self._process_leader_fill(fill, summary, self._entry_sends_blocked_reason)
+            if _cursor_updates is not None:
+                # Persist the cursor only after this cycle's fills are queued or handled.
+                try:
+                  with RUNTIME_STATE_LOCK:
+                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
+                    if not isinstance(_cs, dict):
+                        _cs = {}
+                    _ec = _cs.get("last_leader_poll_cursor_ms")
+                    if not isinstance(_ec, dict):
+                        _ec = {}
+                    _active_cursor_wallets = {str(w).lower() for w in self.poll_wallets()}
+                    _ec = {
+                        str(w).lower(): v
+                        for w, v in _ec.items()
+                        if str(w).lower() in _active_cursor_wallets
+                    }
+                    if _cursor_updates:
+                        _ec.update(_cursor_updates)
+                    _cs["last_leader_poll_cursor_ms"] = _ec
+                    _cs["last_leader_poll_status"] = poll_status
+                    _cs["last_leader_poll_status_ms"] = now
+                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
+                except Exception as _ce:
+                    log_error("leader_poll_cursor", _ce)
+                summary.poll_loop_status = poll_status
             summary.send_backlog = self.hot_backlog()
             if poll_copy:
                 self.copy_poll_once(summary)
