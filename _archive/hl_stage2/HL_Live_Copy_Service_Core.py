@@ -399,6 +399,11 @@ def leader_mid(coin: str, use_cached: bool = False) -> float:
     return fnum(m["px"].get(text.upper()), 0.0)
 
 
+def close_diff_alert_bps(pct: float) -> float:
+    """Alert-only close-vs-mid threshold in bps: the UI percent when set (0.2% = 20 bps), else HL_LIVE_CLOSE_DIFF_ALERT_BPS (100)."""
+    return pct * 100.0 if pct > 0 else fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0)
+
+
 def missed_entry_decision(side: str, leader_px: float, market_px: float, follower_px: float,
                           tolerance_bps: float) -> Dict[str, Any]:
     """Boss's missed-entry rule (2026-10-09) for every entry/add, however late (seconds or days):
@@ -7367,7 +7372,7 @@ class SenderGateway:
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
         if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
             diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
-            if diff_bps > fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0):
+            if diff_bps > close_diff_alert_bps(self.cfg.max_close_adverse_diff_pct()):
                 self.audit.append_reconciliation(
                     "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,

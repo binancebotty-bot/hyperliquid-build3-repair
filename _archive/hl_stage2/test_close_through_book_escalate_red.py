@@ -267,6 +267,26 @@ def run_checks():
             "diff_vs_mid" in str(kw.get("notes", "")) for _e, _s, kw in diff_rows),
               "prices=%s rows=%s" % (calls.prices, [kw.get("notes") for _e, _s, kw in diff_rows]))
 
+        # Alert threshold: the UI percent wins (0.2% = 20 bps); unset or 0 falls back to HL_LIVE_CLOSE_DIFF_ALERT_BPS (default 100).
+        os.environ.pop("HL_LIVE_CLOSE_DIFF_ALERT_BPS", None)
+        conv_ok = abs(c.close_diff_alert_bps(0.2) - 20.0) < 1e-9 and abs(c.close_diff_alert_bps(0.0) - 100.0) < 1e-9
+        os.environ["HL_LIVE_CLOSE_DIFF_ALERT_BPS"] = "35"
+        fallback_ok = abs(c.close_diff_alert_bps(0.0) - 35.0) < 1e-9 and abs(c.close_diff_alert_bps(0.2) - 20.0) < 1e-9
+        os.environ.pop("HL_LIVE_CLOSE_DIFF_ALERT_BPS", None)
+        check("CLOSE_DIFF_ALERT_BPS_CONVERSION_AND_FALLBACK", conv_ok and fallback_ok,
+              "conv=%s fallback=%s" % (conv_ok, fallback_ok))
+
+        # A UI threshold of 0.01% (1 bps) alerts on a close 50 bps from mid but never blocks it.
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway(adverse=0.01)
+        gw._place_order = calls
+        ui_rows = []
+        gw.audit.append_reconciliation = lambda event, status, **kw: ui_rows.append((event, status, kw))
+        gw._send_real(intent())
+        check("CLOSE_DIFF_ALERT_FROM_UI_PCT_NEVER_BLOCKS", bool(calls.prices) and any(
+            "diff_vs_mid" in str(kw.get("notes", "")) for _e, _s, kw in ui_rows),
+              "prices=%s rows=%s" % (calls.prices, [kw.get("notes") for _e, _s, kw in ui_rows]))
+
         # Entry retains the configured 20 bps price and fresh-mid source.
         c.follower_mid = lambda coin: 100.0
         calls = RejectingExchange(fill_after=1)

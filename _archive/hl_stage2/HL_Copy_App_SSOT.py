@@ -927,6 +927,9 @@ def _global_controls_for_ui(raw: Any) -> Dict[str, Any]:
     out["marketable_slippage_pct"] = round(fnum(out.get("marketable_bps")) / 100.0, 6)
     out["marketable_slippage_off"] = fnum(out.get("marketable_bps")) <= 0
     out["close_adverse_diff_off"] = fnum(out.get("max_close_adverse_diff_pct")) <= 0
+    # effective alert-only threshold, same rule as close_diff_alert_bps() in HL_Live_Copy_Service_Core.py
+    _pct = fnum(out.get("max_close_adverse_diff_pct"))
+    out["close_diff_alert_bps"] = _pct * 100.0 if _pct > 0 else fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0)
     return out
 
 
@@ -7231,7 +7234,7 @@ def render_live_copy_control_panel() -> str:
           <label>Max per-wallet exposure ($) <input id="gcMaxWallet" type="number" min="0" step="1" placeholder="0 = disabled"></label>
           <label>Max per-order notional ($) <input id="gcMaxOrder" type="number" min="0" step="0.01" placeholder="0 = disabled"></label>
           <label>Marketable slippage % <input id="gcMktPct" type="number" min="0" max="0.50" step="0.01" placeholder="0 = no slippage allowed"><span id="gcMktPctState" class="lc-muted"></span></label>
-          <label>Close diff vs mid % (alert only, never blocks) <input id="gcCloseAdv" type="number" min="0" step="0.01" placeholder="0 = OFF"><span id="gcCloseAdvState" class="lc-muted"></span></label>
+          <label>Close diff vs mid % (alert only, never blocks) <input id="gcCloseAdv" type="number" min="0" step="0.01" placeholder="0 = use env default"><span id="gcCloseAdvState" class="lc-muted"></span></label>
           <label class="wide">Symbol allowlist (empty = all allowed) <input id="gcAllowlist" type="text" placeholder="BTC,ETH"></label>
           <label class="wide">Symbol blocklist <input id="gcBlocklist" type="text" placeholder="DOGE,SHIB"></label>
         </div>
@@ -7916,7 +7919,8 @@ function loadGcForm(gc){
   f('gcMaxWallet',gc.max_wallet_exposure_usd||0);f('gcMaxOrder',gc.max_order_notional_usd||0);
   const mktPct=gc.marketable_slippage_pct!=null?gc.marketable_slippage_pct:(Number(gc.marketable_bps||0)/100);
   const closePct=gc.max_close_adverse_diff_pct!=null?gc.max_close_adverse_diff_pct:0;
-  f('gcMktPct',mktPct);f('gcCloseAdv',closePct);st('gcCloseAdvState',closePct);
+  f('gcMktPct',mktPct);f('gcCloseAdv',closePct);
+  {const el=root.querySelector('#gcCloseAdvState');if(el)el.textContent='alert at '+(gc.close_diff_alert_bps!=null?gc.close_diff_alert_bps:'?')+' bps (alert only, never blocks)';}
   {const el=root.querySelector('#gcMktPctState');if(el)el.textContent=Number(mktPct||0)<=0?'0 = NO slippage allowed: orders are priced exactly at the reference price and may not fill':'';}
   f('gcAllowlist',(gc.symbol_allowlist||[]).join(','));f('gcBlocklist',(gc.symbol_blocklist||[]).join(','));window.__gcBlockCount=(gc.symbol_blocklist||[]).length;window.__gcBlockLoaded=(gc.symbol_blocklist||[]).map(s=>String(s).trim().toUpperCase()).join(',');
 }
