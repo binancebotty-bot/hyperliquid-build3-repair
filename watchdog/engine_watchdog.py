@@ -23,6 +23,8 @@ def check_snapshot(snapshot, now):
         created = _parse_utc(snapshot["created_at"])
     except (KeyError, TypeError, ValueError):
         return "exchange snapshot created_at missing or unparseable"
+    if created > now:
+        return "exchange snapshot created_at is in the future"
     if now - created > SNAPSHOT_MAX_AGE:
         return "exchange snapshot older than 2 minutes"
     if snapshot.get("spot_usdc_read_ok") is not True:
@@ -54,7 +56,7 @@ def check_close_retry(rows, now):
             alerts.append("close retry row has missing or unparseable ts")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"close retry row older than 10 minutes since {row['ts']}")
+            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {row['ts']}")
     return alerts
 
 
@@ -74,12 +76,14 @@ def banner_state(status, now):
     """Banner input. A missing, malformed, stale, future-dated or red status is RED; only a fresh GREEN passes."""
     if now.tzinfo is None or not isinstance(status, dict) or status.get("state") != "GREEN":
         return "RED"
+    if not isinstance(status.get("alerts"), list):
+        return "RED"
     try:
         written = _parse_utc(status["written_at"])
     except (KeyError, TypeError, ValueError):
         return "RED"
     age = now - written
-    return "GREEN" if dt.timedelta(seconds=-30) <= age <= SNAPSHOT_MAX_AGE else "RED"
+    return "GREEN" if dt.timedelta(0) <= age <= SNAPSHOT_MAX_AGE else "RED"
 
 
 def apply_banner_health(banner, status, now):

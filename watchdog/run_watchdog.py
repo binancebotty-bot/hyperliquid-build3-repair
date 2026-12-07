@@ -7,13 +7,17 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 from engine_watchdog import build_status, check_all
 
-REQUIRED_ENV = {"HL_USER_WALLET", "HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
+# Names the launcher requires in the env file. HL_USER_WALLET is derived by the launcher, not read from the file.
+REQUIRED_ENV = {"HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
+ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+ENV_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 INTERVAL_SECONDS = 30
 
 
@@ -32,30 +36,54 @@ def _read_reconciliation(audit_dir):
         return []
 
 
-def write_once(audit_dir, now):
-    """Compute the checks and write watchdog_status.json atomically. A missing audit file is a red alert."""
+def read_env_values(env_file):
+    """Name -> value from the env file. Values stay in memory only; never printed or stored."""
+    values = {}
+    for line in Path(env_file).read_text(encoding="utf-8").splitlines():
+        m = ENV_LINE_RE.match(line)
+        if m:
+            values[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    return values
+
+
+def env_alerts(values):
+    """Alerts name the variable, never its value. Mirrors start_engine_ui.ps1: required names non-empty, address is 0x + 40 hex."""
+    alerts = [f"engine env missing or empty name {name}" for name in sorted(REQUIRED_ENV) if not values.get(name)]
+    addr = values.get("HL_TESTNET_ACCOUNT_ADDRESS")
+    if addr and not ADDRESS_RE.match(addr):
+        alerts.append("engine env HL_TESTNET_ACCOUNT_ADDRESS is not a 0x address (value not printed)")
+    return alerts
+
+
+def write_once(audit_dir, now, env_file=None):
+    """Compute the checks and write watchdog_status.json atomically. A missing audit or env file is a red alert."""
     rows = _read_reconciliation(audit_dir)
     send_rows = [r for r in rows if r.get("terminal_state")]
+    try:
+        env = env_alerts(read_env_values(env_file)) if env_file else ["engine env file not configured"]
+    except OSError:
+        env = [f"engine env file unreadable: {env_file}"]
     alerts = check_all(
         snapshot=_read_snapshot(audit_dir),
         send_rows=send_rows,
         close_retry_rows=rows,
-        env_names=set(os.environ) & REQUIRED_ENV,
-        required_env=REQUIRED_ENV,
+        env_names=set(),
+        required_env=set(),
         now=now,
-    )
+    ) + env
     tmp = audit_dir / "watchdog_status.json.tmp"
     tmp.write_text(json.dumps(build_status(alerts, now)), encoding="utf-8")
     os.replace(tmp, audit_dir / "watchdog_status.json")
 
 
 def main(argv):
-    if len(argv) != 2:
-        print("usage: run_watchdog.py <audit_dir>", file=sys.stderr)
+    if len(argv) not in (2, 3):
+        print("usage: run_watchdog.py <audit_dir> [env_file]", file=sys.stderr)
         return 2
     audit_dir = Path(argv[1])
+    env_file = argv[2] if len(argv) == 3 else None
     while True:
-        write_once(audit_dir, dt.datetime.now(dt.timezone.utc))
+        write_once(audit_dir, dt.datetime.now(dt.timezone.utc), env_file)
         time.sleep(INTERVAL_SECONDS)
 
 

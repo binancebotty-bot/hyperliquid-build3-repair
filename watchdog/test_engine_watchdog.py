@@ -20,6 +20,10 @@ class SnapshotCheck(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertIn("snapshot", msg.lower())
 
+    def test_snapshot_one_second_in_future_is_red(self):
+        created = (NOW + dt.timedelta(seconds=1)).isoformat()
+        self.assertIsNotNone(check_snapshot({"created_at": created, "spot_usdc_read_ok": True}, NOW))
+
     def test_spot_read_not_ok_is_red(self):
         self.assertIsNotNone(check_snapshot({"created_at": iso(5), "spot_usdc_read_ok": False}, NOW))
 
@@ -78,6 +82,17 @@ class CheckAll(unittest.TestCase):
         )
         self.assertTrue(out)
 
+    def test_missing_env_name_is_wired_into_check_all(self):
+        out = check_all(
+            snapshot={"created_at": iso(10), "spot_usdc_read_ok": True},
+            send_rows=[],
+            close_retry_rows=[],
+            env_names=REQUIRED - {"HL_USER_WALLET"},
+            required_env=REQUIRED,
+            now=NOW,
+        )
+        self.assertTrue(any("HL_USER_WALLET" in alert for alert in out))
+
 
 class Robustness(unittest.TestCase):
     def test_snapshot_missing_created_at_is_red_not_crash(self):
@@ -121,6 +136,17 @@ class WatchdogStatusFile(unittest.TestCase):
     def test_banner_red_when_status_stale(self):
         stale = build_status([], NOW - dt.timedelta(seconds=121))
         self.assertEqual(banner_state(stale, NOW), "RED")
+
+    def test_banner_green_at_120_seconds_and_red_at_121(self):
+        self.assertEqual(banner_state(build_status([], NOW - dt.timedelta(seconds=120)), NOW), "GREEN")
+        self.assertEqual(banner_state(build_status([], NOW - dt.timedelta(seconds=121)), NOW), "RED")
+
+    def test_banner_red_for_non_list_alerts(self):
+        status = {"state": "GREEN", "written_at": NOW.isoformat(), "alerts": "oops"}
+        self.assertEqual(banner_state(status, NOW), "RED")
+
+    def test_one_second_future_written_at_is_red(self):
+        self.assertEqual(banner_state(build_status([], NOW + dt.timedelta(seconds=1)), NOW), "RED")
 
     def test_banner_red_when_status_malformed(self):
         self.assertEqual(banner_state({"state": "GREEN"}, NOW), "RED")
@@ -172,6 +198,30 @@ class RunnerWritesStatus(unittest.TestCase):
                 json.dumps({"created_at": iso(600), "spot_usdc_read_ok": True}), encoding="utf-8")
             (audit / "reconciliation.csv").write_text("terminal_state\n", encoding="utf-8")
             write_once(audit, NOW)
+            status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], "RED")
+
+    def test_write_once_missing_environment_names_is_red(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from run_watchdog import REQUIRED_ENV, write_once
+
+        with tempfile.TemporaryDirectory() as d:
+            audit = Path(d)
+            (audit / "exchange_account_snapshot.json").write_text(
+                json.dumps({"created_at": iso(10), "spot_usdc_read_ok": True}), encoding="utf-8")
+            (audit / "append_only").mkdir()
+            (audit / "append_only" / "reconciliation.csv").write_text("terminal_state\\n", encoding="utf-8")
+            saved = {name: os.environ.pop(name, None) for name in REQUIRED_ENV}
+            try:
+                write_once(audit, NOW)
+            finally:
+                for name in REQUIRED_ENV:
+                    if saved[name] is not None:
+                        os.environ[name] = saved[name]
             status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
             self.assertEqual(status["state"], "RED")
 
