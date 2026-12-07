@@ -44,9 +44,26 @@ class CloseRetryCheck(unittest.TestCase):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(300)}]
         self.assertEqual(check_close_retry(rows, NOW), [])
 
+    def test_created_at_retry_row_older_than_ten_minutes_is_red(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "created_at": iso(7200)}]
+        alerts = check_close_retry(rows, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("older than 10 minutes", alerts[0])
+        self.assertNotIn("missing or unparseable ts", alerts[0])
+
+    def test_recent_created_at_retry_row_is_green(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "created_at": iso(60)}]
+        self.assertEqual(check_close_retry(rows, NOW), [])
+
+    def test_retry_row_without_timestamp_is_unparseable(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED"}]
+        self.assertEqual(check_close_retry(rows, NOW), ["close retry row has missing or unparseable ts"])
+
     def test_retry_row_older_than_ten_minutes_is_red(self):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(601)}]
-        self.assertEqual(len(check_close_retry(rows, NOW)), 1)
+        alerts = check_close_retry(rows, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("older than 10 minutes", alerts[0])
 
 
 class EnvCheck(unittest.TestCase):
