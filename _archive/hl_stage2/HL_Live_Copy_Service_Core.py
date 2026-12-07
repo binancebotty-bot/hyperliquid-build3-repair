@@ -9980,21 +9980,22 @@ class LiveCopyCore:
         stamp_fill(fill, "process_started_ms")
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            self.audit.append_reconciliation(
-                "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
-                leader_wallet=fill.leader_wallet,
-                leader_fill_id=fill.leader_fill_id,
-                coin=fill.coin,
-                action="NO_SEND_STALE_SNAPSHOT_REPLAY",
-                reject_category=stale_reason,
-                terminal_state=stale_reason,
-                notes=(
-                    f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
-                    f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
-                    f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
-                    "blocked before intent build and exchange.order"
-                ),
-            )
+            if not self.audit.has_fill_row(fill.leader_fill_id):
+                self.audit.append_reconciliation(
+                    "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
+                    leader_wallet=fill.leader_wallet,
+                    leader_fill_id=fill.leader_fill_id,
+                    coin=fill.coin,
+                    action="NO_SEND_STALE_SNAPSHOT_REPLAY",
+                    reject_category=stale_reason,
+                    terminal_state=stale_reason,
+                    notes=(
+                        f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
+                        f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
+                        f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
+                        "blocked before intent build and exchange.order"
+                    ),
+                )
             return False, stale_reason, None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
