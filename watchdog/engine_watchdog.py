@@ -82,6 +82,13 @@ def banner_state(status, now):
     return "GREEN" if dt.timedelta(seconds=-30) <= age <= SNAPSHOT_MAX_AGE else "RED"
 
 
+def apply_banner_health(banner, status, now):
+    """Set banner["health"] to red when the watchdog status is not a fresh GREEN. Leaves a GREEN banner alone."""
+    override = banner_health_override(status, now)
+    if override is not None:
+        banner["health"] = override
+
+
 def banner_health_override(status, now):
     """Health cell override for the banner: None when GREEN, else a red health with the reason."""
     if banner_state(status, now) == "GREEN":
