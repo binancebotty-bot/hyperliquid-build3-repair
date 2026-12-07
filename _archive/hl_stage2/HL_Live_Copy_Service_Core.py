@@ -6484,8 +6484,7 @@ class SenderGateway:
                 repair_note = self._repair_ledger_if_exchange_flat(intent, parsed_error)
                 if repair_note:
                     netting_note = (netting_note + "; " if netting_note else "") + repair_note
-            if (not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"}
-                    and reject_category == "IOC_NO_IMMEDIATE_MATCH" and "timed_close_retry" in intent.notes):
+            if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
                 self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
                 # a close that only part-filled (thin book) leaves the rest standing as a reduce-only close at the
