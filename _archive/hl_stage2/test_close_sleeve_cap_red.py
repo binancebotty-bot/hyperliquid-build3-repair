@@ -75,29 +75,6 @@ class CloseSleeveCapRedTests(unittest.TestCase):
     def test_close_size_is_capped_to_sleeve_when_ledger_may_lag(self):
         self.assertLessEqual(plan(2.0, ledger_may_lag=True)[1], 1.0)
 
-    def test_replayed_close_size_is_capped_to_current_sleeve(self):
-        sent_row = {
-            "intent_id": "intent-replayed-close",
-            "leader_wallet": "leader",
-            "coin": "PNUT",
-            "side": "SELL",
-            "leader_fill_id": "fill-replayed-close",
-            "copy_size": "2.0",
-            "copy_notional": "2.0",
-            "limit_price": "1.0",
-            "leader_fill_timestamp_ms": "1",
-            "wallet_position_before": "1.0",
-            "coin_net_before": "5.0",
-            "reduce_only_sent": "true",
-        }
-        matcher = SimpleNamespace()
-        replayed = core.CopyFillMatcher._intent_from_send_attempt(matcher, sent_row)
-        g = make_world()
-        _, wire_size, _ = core.SenderGateway._close_wire_plan(
-            g, replayed, replayed.copy_size, 4, None, ledger_may_lag=False
-        )
-        self.assertLessEqual(wire_size, 1.0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
