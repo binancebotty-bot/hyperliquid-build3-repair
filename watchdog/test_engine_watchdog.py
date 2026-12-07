@@ -20,6 +20,10 @@ class SnapshotCheck(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertIn("snapshot", msg.lower())
 
+    def test_snapshot_one_second_in_future_is_red(self):
+        created = (NOW + dt.timedelta(seconds=1)).isoformat()
+        self.assertIsNotNone(check_snapshot({"created_at": created, "spot_usdc_read_ok": True}, NOW))
+
     def test_spot_read_not_ok_is_red(self):
         self.assertIsNotNone(check_snapshot({"created_at": iso(5), "spot_usdc_read_ok": False}, NOW))
 
@@ -77,6 +81,17 @@ class CheckAll(unittest.TestCase):
             now=NOW,
         )
         self.assertTrue(out)
+
+    def test_missing_env_name_is_wired_into_check_all(self):
+        out = check_all(
+            snapshot={"created_at": iso(10), "spot_usdc_read_ok": True},
+            send_rows=[],
+            close_retry_rows=[],
+            env_names=REQUIRED - {"HL_USER_WALLET"},
+            required_env=REQUIRED,
+            now=NOW,
+        )
+        self.assertTrue(any("HL_USER_WALLET" in alert for alert in out))
 
 
 class Robustness(unittest.TestCase):

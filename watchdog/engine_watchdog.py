@@ -23,6 +23,8 @@ def check_snapshot(snapshot, now):
         created = _parse_utc(snapshot["created_at"])
     except (KeyError, TypeError, ValueError):
         return "exchange snapshot created_at missing or unparseable"
+    if created > now:
+        return "exchange snapshot created_at is in the future"
     if now - created > SNAPSHOT_MAX_AGE:
         return "exchange snapshot older than 2 minutes"
     if snapshot.get("spot_usdc_read_ok") is not True:
@@ -54,7 +56,7 @@ def check_close_retry(rows, now):
             alerts.append("close retry row has missing or unparseable ts")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"close retry row older than 10 minutes since {row['ts']}")
+            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {row['ts']}")
     return alerts
 
 
