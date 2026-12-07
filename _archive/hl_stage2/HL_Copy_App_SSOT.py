@@ -1184,7 +1184,74 @@ def _plain_block_reason(code: str) -> str:
     return c.replace("_", " ").lower()
 
 
-_CLOSE_FAILURE_MARKERS = ("MANUAL_EXIT_RECOVERY_REQUIRED", "EXIT_RECOVERY_QUEUE_FAILED")
+_CLOSE_FAILURE_MARKERS = (
+    "MANUAL_EXIT_RECOVERY_REQUIRED", "EXIT_RECOVERY_REQUIRED", "EXIT_RECOVERY_QUEUE_FAILED",
+    "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+)
+
+
+def _critical_close_rows(reconciliation_rows: List[Dict[str, Any]], active_from: int) -> List[Dict[str, Any]]:
+    """Return unresolved, owned close failures as rows understood by the integrity list."""
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in reconciliation_rows or []:
+        if not isinstance(row, dict):
+            continue
+        stamp = inum(row.get("created_at_ms")) or _iso_to_ms(row.get("created_at"))
+        if stamp < active_from:
+            continue
+        intent_id = str(row.get("intent_id") or "").strip()
+        if not intent_id:
+            state = " ".join(str(row.get(k) or "").upper() for k in ("terminal_state", "status", "action"))
+            if any(marker in state for marker in _CLOSE_FAILURE_MARKERS):
+                intent_id = "close:%s:%s" % (str(row.get("coin") or "unknown"), stamp)
+        if intent_id:
+            grouped.setdefault(intent_id, []).append(row)
+
+    active = []
+    for intent_id, rows in grouped.items():
+        rows.sort(key=lambda r: inum(r.get("created_at_ms")) or _iso_to_ms(r.get("created_at")))
+        words = lambda r: " ".join(str(r.get(k) or "").upper() for k in
+                                    ("status", "terminal_state", "action", "reject_category"))
+        if any("OWNERSHIP_CONTRACT_BLOCK" in words(r) for r in rows):
+            continue
+        latest_terminal = next((r for r in reversed(rows) if any(r.get(k) for k in
+                               ("terminal_state", "status", "action"))), {})
+        terminal = " ".join(str(latest_terminal.get(k) or "").upper() for k in
+                             ("terminal_state", "status", "action"))
+        is_failure = any(marker in terminal for marker in _CLOSE_FAILURE_MARKERS)
+        slow_rows = [r for r in rows if "SLOW_SEND_PATH" in words(r)]
+        rejected_close = any("ORDER_REJECTED" in words(r) and
+                             any(w in words(r) for w in ("CLOSE", "EXIT", "REDUCE")) for r in rows)
+        if not is_failure and not (slow_rows and rejected_close):
+            continue
+        source = latest_terminal if is_failure else slow_rows[-1]
+        active.append({
+            "intent_id": str(source.get("intent_id") or intent_id),
+            "coin": source.get("coin"),
+            "leader_wallet": source.get("leader_wallet"),
+            "created_at": source.get("created_at"),
+            "reason": terminal or "SLOW_SEND_PATH rejected close",
+            "classification": "CRITICAL_CLOSE_FAILURE",
+        })
+    return active
+
+
+def _with_reconciliation_close_rows(integrity_status: Dict[str, Any], reconciliation_rows: List[Dict[str, Any]],
+                                    active_from: int) -> Dict[str, Any]:
+    status = dict(integrity_status) if isinstance(integrity_status, dict) else {}
+    hard = dict(status.get("hard_copy_invariant")) if isinstance(status.get("hard_copy_invariant"), dict) else {}
+    active_rows = list(hard.get("active_red_rows_all") or hard.get("active_red_rows") or [])
+    known = {str(r.get("intent_id") or "") for r in active_rows if isinstance(r, dict)}
+    additions = [r for r in _critical_close_rows(reconciliation_rows, active_from)
+                 if r["intent_id"] not in known]
+    if additions:
+        rows_key = "active_red_rows_all" if "active_red_rows_all" in hard else "active_red_rows"
+        hard[rows_key] = active_rows + additions
+        hard["counts"] = dict(hard.get("counts") or {})
+        hard["counts"]["ACTIVE_RED"] = max(inum(hard["counts"].get("ACTIVE_RED")),
+                                             len(active_rows) + len(additions))
+        status["hard_copy_invariant"] = hard
+    return status
 
 
 def _load_resting_withdraw_pending() -> List[Dict[str, Any]]:
@@ -1270,12 +1337,17 @@ def _build_health_summary(service_state: Dict[str, Any], integrity_status: Dict[
             technical.append(f"{k}: {st.get(k)}")
     resting_pending = list(resting_pending or [])
     technical.extend(f"resting limit {r.get('coin', '')} oid={r.get('oid', '')} cancel failed: {r.get('withdraw_pending')}" for r in resting_pending)
+    active_from = max(inum(st.get("started_at_ms")), now_ms - int(fnum(os.getenv("HL_LIVE_ACTIVE_INTEGRITY_WINDOW_MS"), 3600_000)))
+    integrity_status = _with_reconciliation_close_rows(integrity_status, reconciliation_rows or [], active_from)
     hard = integrity_status.get("hard_copy_invariant") if isinstance(integrity_status.get("hard_copy_invariant"), dict) else {}
     hard_counts = hard.get("counts") if isinstance(hard.get("counts"), dict) else {}
-    active_from = max(inum(st.get("started_at_ms")), now_ms - int(fnum(os.getenv("HL_LIVE_ACTIVE_INTEGRITY_WINDOW_MS"), 3600_000)))
-    recon_failing = [r for r in (reconciliation_rows or []) if (inum(r.get("created_at_ms")) or _iso_to_ms(r.get("created_at"))) >= active_from and any(m in " ".join(str(r.get(k) or "").upper() for k in ("status", "terminal_state", "action")) for m in _CLOSE_FAILURE_MARKERS)]
-    close_failing = (inum(counts.get("close_reject_or_recovery_required")) > 0 or inum(hard_counts.get("MANUAL_EXIT_RECOVERY_REQUIRED")) > 0
-                     or bool(recon_failing))
+    recon_failing = _critical_close_rows(reconciliation_rows or [], active_from)
+    ownership_gate_rows = [r for r in (reconciliation_rows or []) if isinstance(r, dict) and
+                           "OWNERSHIP_CONTRACT_BLOCK" in " ".join(str(r.get(k) or "").upper() for k in
+                                                                      ("status", "terminal_state", "action", "reject_category"))]
+    counted_close_failure = (inum(counts.get("close_reject_or_recovery_required")) > 0
+                             or inum(hard_counts.get("MANUAL_EXIT_RECOVERY_REQUIRED")) > 0)
+    close_failing = bool(recon_failing) or (counted_close_failure and not ownership_gate_rows)
     # a position the engine never opened (manual or leftover) is the operator's, not an engine fault: only a coin
     # where the engine's own records hold a size the exchange does not match is a records problem
     pa = integrity_status.get("position_assignment") if isinstance(integrity_status.get("position_assignment"), dict) else {}
@@ -8318,7 +8390,13 @@ async def acknowledge_health(req: Request):
 @app.get("/api/integrity/rows")
 def get_integrity_rows():
     integ = load_json(LIVE_COPY_INTEGRITY_STATUS_FILE, {})
-    clr = _integrity_clear_open(integ if isinstance(integ, dict) else {})
+    now_ms = int(time.time() * 1000)
+    service = load_json(LIVE_COPY_SERVICE_STATE_FILE, {})
+    service = service if isinstance(service, dict) else {}
+    active_from = max(inum(service.get("started_at_ms")), now_ms - int(fnum(os.getenv("HL_LIVE_ACTIVE_INTEGRITY_WINDOW_MS"), 3600_000)))
+    integ = _with_reconciliation_close_rows(integ if isinstance(integ, dict) else {},
+                                            _load_recent_reconciliation_rows()[0], active_from)
+    clr = _integrity_clear_open(integ)
     acked = _IC._acked_ids(INTEGRITY_CLEAR_AUDIT_FILE) | _IC._cleared_ids(INTEGRITY_CLEAR_AUDIT_FILE)
     rows = [{**r, "display": "acknowledged" if r["row_id"] in acked and r["state"] == "ACTIVE_RED" else
              ("cleared" if r["row_id"] in acked else "red")} for r in clr["rows"]]
