@@ -63,6 +63,22 @@ def check_env_names(present, required):
     return [f"engine env missing name {name}" for name in sorted(required - set(present))]
 
 
+def build_status(alerts, now):
+    """Status written to watchdog_status.json. Banner reads it; see banner_state."""
+    return {"state": "RED" if alerts else "GREEN", "alerts": alerts, "written_at": now.isoformat()}
+
+
+def banner_state(status, now):
+    """Banner input. A missing, malformed, stale or red status is RED; only a fresh GREEN passes."""
+    if not isinstance(status, dict) or status.get("state") != "GREEN":
+        return "RED"
+    try:
+        written = _parse_utc(status["written_at"])
+    except (KeyError, TypeError, ValueError):
+        return "RED"
+    return "GREEN" if now - written <= SNAPSHOT_MAX_AGE else "RED"
+
+
 def check_all(snapshot, send_rows, close_retry_rows, env_names, required_env, now):
     """Return all alert strings. An empty list means the banner stays green."""
     alerts = []
