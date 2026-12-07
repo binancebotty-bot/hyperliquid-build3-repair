@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 tmp = Path(tempfile.mkdtemp(prefix="close_escalate_"))
 os.environ.update({
     "HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexistent",
-    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet-other",
+    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet",
     "HL_LIVE_WS_ENABLED": "0", "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
     "HL_LIVE_PREWARM_SYMBOL_META": "0", "HL_LIVE_PREWARM_SDK_CLIENT": "0",
     "HL_LIVE_HOT_SEND_WORKERS": "1", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0",
@@ -58,15 +58,20 @@ def intent(lifecycle="EXIT", side="SELL"):
 class RejectingExchange:
     def __init__(self, fill_after=None):
         self.prices = []
+        self.sizes = []
+        self.reduce_only = []
         self.fill_after = fill_after
     def __call__(self, exchange, coin, is_buy, size, price, tif, reduce_only, *args, **kwargs):
         self.prices.append(price)
+        self.sizes.append(size)
+        self.reduce_only.append(reduce_only)
         if self.fill_after and len(self.prices) >= self.fill_after:
             return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "test"}}]}}}
         return {"status": "ok", "response": {"data": {"statuses": [{"error": "could not immediately match"}]}}}
 
 def run_checks():
-    orig_mid, orig_mark, orig_network = c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK
+    orig_mid, orig_mark, orig_network, orig_leader, orig_now = (
+        c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK, c.leader_mid, c.utc_now_ms)
     try:
         c.FOLLOWER_NETWORK = "testnet-other"
         c.follower_position_mark = lambda coin: 0.0
@@ -91,6 +96,16 @@ def run_checks():
         check("CLOSE_RETRIES_REPRICE_FRESH_MID_MONOTONIC", len(calls.prices) == 3 and
               all(a > b for a, b in zip(calls.prices, calls.prices[1:])), "prices=%s" % calls.prices)
 
+        # A fill on retry 2 completes the close and prevents a third IOC send.
+        mids = iter([100.0, 99.5])
+        c.follower_mid = lambda coin: next(mids, 99.0)
+        calls = RejectingExchange(fill_after=2)
+        gw = gateway()
+        gw._place_order = calls
+        gw._send_real(intent())
+        check("CLOSE_RETRY_FILL_STOPS_FURTHER_SENDS", len(calls.prices) == 2,
+              "prices=%s" % calls.prices)
+
         # Exhaustion is bounded and leaves a durable, explicit critical recovery obligation.
         c.follower_mid = lambda coin: 100.0
         calls = RejectingExchange()
@@ -113,17 +128,81 @@ def run_checks():
         check("CLOSE_IGNORES_ADVERSE_DIFF_REJECTION", bool(calls.prices) and status != "SEND_NOT_ATTEMPTED_CLOSE_ADVERSE_DIFF",
               "status=%s prices=%s" % (status, calls.prices))
 
+        check("CLOSE_IGNORES_ORDER_NOTIONAL_CAP", c._order_cap_refusal("EXIT", 1.0, 100.0) == "")
+        class FailingMarginExchange:
+            def update_leverage(self, *args):
+                raise RuntimeError("margin mode unavailable")
+        gw = gateway()
+        check("CLOSE_IGNORES_MARGIN_MODE_FAILURE", gw._ensure_margin_mode(
+            FailingMarginExchange(), "BTC", intent(), "EXIT", {}) is None)
+
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw._place_order = calls
+        gw.cfg.send_mode_now = lambda: "CLOSE"
+        gw.cfg.master_switch_now = lambda: True
+        ok, status = gw.send_if_allowed(intent())
+        check("CLOSE_ALLOWED_IN_CLOSE_ONLY_MODE", ok and bool(calls.prices),
+              "status=%s prices=%s" % (status, calls.prices))
+
+        # A below-minimum close is still submitted to the exchange.
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw._place_order = calls
+        small_close = intent()
+        small_close.copy_size = 0.01
+        small_close.copy_notional = 1.0
+        _ok, status, _result = gw._send_real(small_close)
+        check("CLOSE_NOT_BLOCKED_BY_MIN_NOTIONAL", bool(calls.prices),
+              "status=%s prices=%s" % (status, calls.prices))
+
+        # Closes are not reduce-only, while the size remains capped at this leader's sleeve.
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw.ledger.sleeve(LEADER, "BTC")["signed_size"] = 0.4
+        gw._place_order = calls
+        gw._send_real(intent())
+        check("CLOSE_NOT_REDUCE_ONLY_SLEEVE_CAPPED", bool(calls.prices) and
+              all(not ro for ro in calls.reduce_only) and all(size <= 0.4 for size in calls.sizes),
+              "reduce_only=%s sizes=%s" % (calls.reduce_only, calls.sizes))
+
+        # An aged reduce-only standing close is cancelled and retried from a fresh follower mid.
+        os.environ["HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"] = "1"
+        c.utc_now_ms = lambda: 200000
+        c.follower_mid = lambda coin: 100.0
+        calls = RejectingExchange(fill_after=1)
+        gw = gateway()
+        gw._place_order = calls
+        gw._exchange_client_for_coin = lambda coin: (object(), "BTC")
+        cancelled = []
+        gw._standing_filled_size = lambda oid, size: 0.0
+        gw._owned_fill_size = lambda oid: 0.0
+        gw._cancel_order = lambda exchange, coin, oid: (cancelled.append(oid) or
+            {"response": {"data": {"statuses": ["success"]}}})
+        gw._standing_guard_ms = 0
+        gw._standing_closes["s1"] = {
+            "oid": "old-close", "coin": "BTC", "sdk_coin": "BTC", "size": 1.0, "side": "SELL",
+            "intent_id": "old-close-intent", "placed_ms": 1000, "reduce_only": True,
+            "sleeve_signed": 1.0, "wallet": LEADER, "led_net": 1.0, "limit_px": 100.0, "sz_dec": 3,
+        }
+        gw.guard_standing_closes()
+        check("AGED_STANDING_CLOSE_CANCELS_AND_REPRICES", cancelled == ["old-close"] and
+              bool(calls.prices) and calls.prices[0] < 100.0,
+              "cancelled=%s prices=%s" % (cancelled, calls.prices))
+
         # Entry retains the configured 20 bps price and fresh-mid source.
         c.follower_mid = lambda coin: 100.0
         calls = RejectingExchange(fill_after=1)
         gw = gateway()
         gw.cfg.marketable_bps = lambda: 20.0
         gw._place_order = calls
+        c.leader_mid = lambda coin, use_cached=False: 100.0
         gw._send_real(intent("ENTRY", "BUY"))
         check("ENTRY_20BPS_PRICING_UNCHANGED", bool(calls.prices) and abs(calls.prices[0] - 100.2) < 0.011,
               "prices=%s" % calls.prices)
     finally:
-        c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK = orig_mid, orig_mark, orig_network
+        c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK, c.leader_mid, c.utc_now_ms = (
+            orig_mid, orig_mark, orig_network, orig_leader, orig_now)
 
 if __name__ == "__main__":
     run_checks()
