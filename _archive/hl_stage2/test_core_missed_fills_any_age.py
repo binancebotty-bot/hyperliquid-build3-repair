@@ -119,7 +119,7 @@ def main():
     # Seed the durable state BEFORE constructing the core so live_start_ms is the real cutover.
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
     st["live_start_ms"] = live_start_ms
-    st["last_leader_poll_cursor_ms"] = {w: now - 10 * DAY for w in window}
+    st["last_leader_poll_cursor_ms"] = {w: now - 10 * DAY - 2 * HOUR for w in window}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
 
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
@@ -218,7 +218,7 @@ def main():
 
     # ---- scenario B: re-poll the same window adds nothing ----------------------------------------
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
-    st["last_leader_poll_cursor_ms"] = {w: now - 10 * DAY for w in window}
+    st["last_leader_poll_cursor_ms"] = {w: now - 10 * DAY - 2 * HOUR for w in window}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
     core._last_leader_poll_ms = 0
     before_per, before_sa, _ = journal()
