@@ -1,7 +1,7 @@
 import datetime as dt
 import unittest
 
-from engine_watchdog import check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
+from engine_watchdog import banner_state, build_status, check_all, check_close_retry, check_env_names, check_send_rows, check_snapshot
 
 NOW = dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=dt.timezone.utc)
 REQUIRED = {"HL_USER_WALLET", "HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -97,6 +97,34 @@ class Robustness(unittest.TestCase):
 
     def test_snapshot_exactly_120_seconds_is_green(self):
         self.assertIsNone(check_snapshot({"created_at": iso(120), "spot_usdc_read_ok": True}, NOW))
+
+
+class WatchdogStatusFile(unittest.TestCase):
+    def test_no_alerts_writes_green_status(self):
+        status = build_status([], NOW)
+        self.assertEqual(status["state"], "GREEN")
+        self.assertEqual(status["alerts"], [])
+
+    def test_alerts_write_red_status(self):
+        status = build_status(["exchange snapshot older than 2 minutes"], NOW)
+        self.assertEqual(status["state"], "RED")
+
+    def test_banner_green_for_fresh_green_status(self):
+        self.assertEqual(banner_state(build_status([], NOW), NOW), "GREEN")
+
+    def test_banner_red_for_red_status(self):
+        self.assertEqual(banner_state(build_status(["x"], NOW), NOW), "RED")
+
+    def test_banner_red_when_watchdog_file_missing(self):
+        self.assertEqual(banner_state(None, NOW), "RED")
+
+    def test_banner_red_when_status_stale(self):
+        stale = build_status([], NOW - dt.timedelta(seconds=121))
+        self.assertEqual(banner_state(stale, NOW), "RED")
+
+    def test_banner_red_when_status_malformed(self):
+        self.assertEqual(banner_state({"state": "GREEN"}, NOW), "RED")
+        self.assertEqual(banner_state({"state": "GREEN", "written_at": "not-a-time"}, NOW), "RED")
 
 
 if __name__ == "__main__":
