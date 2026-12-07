@@ -6462,6 +6462,25 @@ class SenderGateway:
             log_error("fresh_exchange_net", exc)
             return None
 
+    def _fill_proven_owned(self, intent: Intent) -> float:
+        """Our filled net position for one leader and coin, read from durable copy-account fills."""
+        try:
+            if not LIVE_FILLS_CSV.is_file():
+                return abs(self._sleeve_now(intent))
+            wallet = str(intent.fill.leader_wallet or "").strip().lower()
+            coin = canonical_coin_key(intent.fill.coin)
+            signed = 0.0
+            for row in read_csv_rows(LIVE_FILLS_CSV):
+                if (str(row.get("leader_wallet") or "").strip().lower() != wallet
+                        or canonical_coin_key(row.get("coin")) != coin
+                        or str(row.get("source") or "").upper() == "CORE_LEDGER_REPAIR"):
+                    continue
+                signed += ManualLedger.signed_delta(row.get("side"), abs(fnum(row.get("fill_size"), 0.0)))
+            close_sign = ManualLedger.signed_delta(intent.copy_side, 1.0)
+            return max(0.0, -signed * close_sign)
+        except Exception:
+            return abs(self._sleeve_now(intent))
+
     def _close_wire_plan(self, intent: Intent, size: float, sz_dec: Optional[int], min_notional_ok: Any = None,
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
         """Boss (2026-10-11): a follower close is not reduce-only by default, because the follower may need to move its
@@ -6475,7 +6494,10 @@ class SenderGateway:
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         if not self._reduce_only_for_intent(intent):
             return False, size, ""
-        size = min(abs(size), abs(self._sleeve_now(intent)))  # sleeve cap: a close never exceeds our own opened quantity
+        if ledger_may_lag:
+            size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
+        else:
+            size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         timing = timing if timing is not None else {}
         if sz_dec is None:
             return True, size, ""
@@ -6495,9 +6517,7 @@ class SenderGateway:
         if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
         if ledger_may_lag:
-            # Exit recovery remainder (the ledger may not hold the part already filled). Boss 30 Nov 12:50Z, line 9 (final):
-            # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. The remainder is already net of the filled part,
-            # so the owned size is the remainder. A readable flat net sends nothing.
+            # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
             if abs(ex_net) <= POSITION_EPSILON:
                 return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
