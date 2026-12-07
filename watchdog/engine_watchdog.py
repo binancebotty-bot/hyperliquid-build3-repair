@@ -54,7 +54,7 @@ def check_close_retry(rows, now):
             alerts.append("close retry row has missing or unparseable ts")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"close retry row older than 10 minutes since {row['ts']}")
+            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {row['ts']}")
     return alerts
 
 
