@@ -55,6 +55,18 @@ class CloseRetryCheck(unittest.TestCase):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "created_at": iso(60)}]
         self.assertEqual(check_close_retry(rows, NOW), [])
 
+    def test_retry_row_ts_future_by_five_seconds_is_red(self):
+        future = (NOW + dt.timedelta(seconds=6)).isoformat()
+        alerts = check_close_retry([{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": future}], NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("in the future", alerts[0])
+
+    def test_created_at_retry_row_future_by_five_seconds_is_red(self):
+        future = (NOW + dt.timedelta(seconds=6)).isoformat()
+        alerts = check_close_retry([{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "created_at": future}], NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("in the future", alerts[0])
+
     def test_retry_row_without_timestamp_is_unparseable(self):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED"}]
         self.assertEqual(check_close_retry(rows, NOW), ["close retry row has missing or unparseable ts"])
