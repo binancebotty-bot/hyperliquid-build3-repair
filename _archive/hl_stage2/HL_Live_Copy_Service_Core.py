@@ -3721,6 +3721,10 @@ for _ledger_method in ("sleeve", "wallet_coin_position", "coin_net", "total_abs_
     setattr(ManualLedger, _ledger_method, _ledger_locked(getattr(ManualLedger, _ledger_method)))
 
 
+_DURABLE_FILL_CACHE: Dict[str, Any] = {}
+_DURABLE_FILL_CACHE_LOCK = threading.RLock()
+
+
 class AuditLogWriter:
     def append_order_intent(self, intent: Intent) -> None:
         append_csv(ORDER_INTENTS_CSV, ORDER_INTENT_FIELDS, {
@@ -3769,9 +3773,65 @@ class AuditLogWriter:
         """Has this process written any send-attempt or reconciliation row for the leader fill id (the final-row invariant)."""
         return str(fid or "").strip() in self.__dict__.get("_rowed", ())
 
+    def has_durable_fill_row(self, fid: Any) -> bool:
+        """Has any durable send-attempt or reconciliation row been written for this leader fill id?"""
+        fid = str(fid or "").strip()
+        if not fid:
+            return False
+        with _DURABLE_FILL_CACHE_LOCK:
+            caches = [self._durable_fill_ids(path, fields) for path, fields in (
+                (SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS),
+                (RECONCILIATION_CSV, RECONCILIATION_FIELDS),
+            )]
+            return any(fid in fill_ids for fill_ids in caches)
+
+    def _durable_fill_ids(self, path: Path, fields: List[str]) -> set:
+        key = str(path)
+        size = path.stat().st_size if path.exists() else 0
+        cached = _DURABLE_FILL_CACHE.get(key)
+        if cached is None or size < cached["size"]:
+            rows = read_csv_rows(path)
+            fill_ids = set()
+            for row in rows:
+                row_fid = str(row.get("leader_fill_id") or "").strip()
+                state = str(row.get("terminal_state") or row.get("status") or "")
+                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                    fill_ids.add(row_fid)
+            cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids}
+        elif size > cached["size"]:
+            with _lock_for(path):
+                with path.open("rb") as f:
+                    f.seek(cached["size"])
+                    data = f.read()
+                    size = f.tell()
+            if cached["size"] == 0:
+                rows = read_csv_rows(path)
+            else:
+                rows = list(csv.DictReader(io.StringIO(data.decode("utf-8", errors="replace"), newline=""),
+                                           fieldnames=fields))
+            for row in rows:
+                row_fid = str(row.get("leader_fill_id") or "").strip()
+                state = str(row.get("terminal_state") or row.get("status") or "")
+                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                    cached["ids"].add(row_fid)
+            cached["size"] = size
+        return cached["ids"]
+
+    def _note_durable_fill_row(self, path: Path, fid: Any, state: Any) -> None:
+        fid = str(fid or "").strip()
+        state = str(state or "")
+        if not fid or not state or state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+            return
+        with _DURABLE_FILL_CACHE_LOCK:
+            cached = _DURABLE_FILL_CACHE.get(str(path))
+            if cached is not None:
+                cached["ids"].add(fid)
+                cached["size"] = path.stat().st_size if path.exists() else 0
+
     def append_send_attempt(self, row: Dict[str, Any]) -> None:
         append_csv(SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS, row)
         self._note_fill_row(row.get("leader_fill_id"), row.get("terminal_state") or row.get("status"))
+        self._note_durable_fill_row(SEND_ATTEMPTS_CSV, row.get("leader_fill_id"), row.get("terminal_state") or row.get("status"))
 
     def append_live_fill(self, row: Dict[str, Any]) -> None:
         append_csv(LIVE_FILLS_CSV, LIVE_FILL_FIELDS, row)
@@ -3813,6 +3873,7 @@ class AuditLogWriter:
         }
         append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
         self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+        self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
 
 
 class IntentBuilder:
@@ -9980,7 +10041,7 @@ class LiveCopyCore:
         stamp_fill(fill, "process_started_ms")
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            if not self.audit.has_fill_row(fill.leader_fill_id):
+            if not self.audit.has_durable_fill_row(fill.leader_fill_id):
                 self.audit.append_reconciliation(
                     "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
                     leader_wallet=fill.leader_wallet,
