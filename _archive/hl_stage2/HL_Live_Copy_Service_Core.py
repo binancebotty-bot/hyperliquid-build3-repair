@@ -11830,9 +11830,6 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.processed.add(fill.leader_fill_id)  # pre-start history: cursor only, no rows
-            return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             if not self.audit.has_durable_fill_row(fill.leader_fill_id):
@@ -11852,6 +11849,9 @@ class LiveCopyCore:
                     ),
                 )
             return False, stale_reason, None
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.processed.add(fill.leader_fill_id)  # pre-start history: cursor only, no rows
+            return False, "PRE_START_HISTORY_SILENT", None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV
