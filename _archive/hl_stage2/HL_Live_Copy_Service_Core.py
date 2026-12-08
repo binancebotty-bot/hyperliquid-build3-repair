@@ -8998,6 +8998,17 @@ class SenderGateway:
                 ok, reason = send(intent)  # the balance stays owed until the fill is confirmed (settled in the send path)
             except Exception as exc:
                 log_error("pending_release_send", exc)  # outcome unknown: balance kept owed, marker kept, never resent here
+                try:  # a raised send must be VISIBLE, not just a log line: balance stays owed, but the operator gets a row
+                    self.audit.append_reconciliation(
+                        "RELEASE_SEND_EXCEPTION", "RELEASE_SEND_EXCEPTION",
+                        leader_wallet=wallet, leader_fill_id=str(getattr(intent.fill, "leader_fill_id", "")),
+                        intent_id=str(getattr(intent, "intent_id", "")), coin=canonical_coin_key(coin),
+                        action="REVIEW_RELEASE_EXCEPTION", reject_category="RELEASE_SEND_EXCEPTION",
+                        terminal_state="RELEASE_SEND_EXCEPTION",
+                        notes="startup release raised; balance kept owed and not resent; see errors.csv for the traceback",
+                    )
+                except Exception:
+                    pass
                 out.append((k, "EXCEPTION"))
                 continue
             if not ok:
