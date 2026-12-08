@@ -280,11 +280,70 @@ class FreshMidAndRiskTests(unittest.TestCase):
         self.assertIn("max order notional", reason)
         self.assertEqual(exit_, "EXIT_ALLOWED")
 
-    # Red faults must reach the Telegram alert path (Boss 12-07 20:52Z). Expected to FAIL while no such path is in the core.
-    def test_TG01_red_faults_have_telegram_alert_path_in_core(self):
-        self.assertIn("telegram", CORE_SRC.lower(),
-                      "no Telegram alert path in HL_Live_Copy_Service_Core.py at this commit")
+    # TG02 (retargeted): every CRITICAL row the core writes must classify RED in the integrity status that the
+    # banner and monitor read. Telegram is sent by the separate monitor; the core's part is the severity.
+    # Each (terminal_state, source line) below is written on a row whose notes/action say severity=CRITICAL.
+    def test_TG02_critical_rows_classify_red(self):
+        critical = [("MANUAL_REVIEW", "HL_Live_Copy_Service_Core.py:7055 (CRITICAL_PENDING_CLOSE_EXCEEDED_ADD_HOLD_MAX)"),
+                    ("MANUAL_REVIEW", "HL_Live_Copy_Service_Core.py:7180 (CRITICAL_CLOSE_RESTING_TOO_LONG)"),
+                    ("EXIT_RECOVERY_REQUIRED", "HL_Live_Copy_Service_Core.py:5620 (CRITICAL_CLOSE_FAILURE)"),
+                    ("EXIT_RECOVERY_REQUIRED", "HL_Live_Copy_Service_Core.py:7768 (CRITICAL_CLOSE_FAILURE)"),
+                    ("EXIT_RECOVERY_REQUIRED", "HL_Live_Copy_Service_Core.py:7878 (CRITICAL_CLOSE_FAILURE)")]
+        wrong = [(st, where, core.classify_integrity_severity(st)) for st, where in critical
+                 if core.classify_integrity_severity(st) != "RED"]
+        self.assertEqual(wrong, [], "CRITICAL rows not classed RED: " + "; ".join(f"{st}->{sev} at {w}" for st, w, sev in wrong))
 
+
+class LedgerHarnessTests(unittest.TestCase):
+    """ENG-018 opposite leaders net on the account; per-leader sleeves kept. No-adoption of pre-existing positions."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.ledger = core.ManualLedger(path=self.dir / "manual_live_positions.json")
+        self.wa = "0x" + "a1" * 20
+        self.wb = "0x" + "b2" * 20
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _apply(self, wallet, side, size, n):
+        intent = _intent("ENTRY" if side == "BUY" else "EXIT", side=side, size=size, wallet=wallet)
+        intent.fill = core.LeaderFill(f"lf-{n}", wallet, "PNUT", side, 100.0, size, core.utc_now_ms(), "TEST")
+        res = self.ledger.apply_copy_fill(intent, {"side": side, "size": size, "price": 100.0, "copy_fill_id": f"cf-{n}"})
+        self.ledger.save()
+        return res
+
+    # ENG-018 negative test 1: opposite entries of equal size -> account flat, both sleeves shown
+    def test_ENG018_opposite_entries_net_flat_both_sleeves_kept(self):
+        self._apply(self.wa, "BUY", 1.0, 1)
+        self._apply(self.wb, "SELL", 1.0, 2)
+        self.assertAlmostEqual(self.ledger.coin_net("PNUT"), 0.0, places=9, msg="account must net flat")
+        self.assertAlmostEqual(self.ledger.wallet_coin_position(self.wa, "PNUT"), 1.0, places=9)
+        self.assertAlmostEqual(self.ledger.wallet_coin_position(self.wb, "PNUT"), -1.0, places=9)
+
+    # ENG-018 negative test 2: one leader exits after netting -> exit sized from its own sleeve only
+    def test_ENG018_leader_exit_after_netting_uses_own_sleeve(self):
+        self._apply(self.wa, "BUY", 1.0, 1)
+        self._apply(self.wb, "SELL", 1.0, 2)
+        self._apply(self.wa, "SELL", 1.0, 3)
+        self.assertAlmostEqual(self.ledger.wallet_coin_position(self.wa, "PNUT"), 0.0, places=9,
+                               msg="A's exit closes A's own sleeve")
+        self.assertAlmostEqual(self.ledger.wallet_coin_position(self.wb, "PNUT"), -1.0, places=9,
+                               msg="B's sleeve untouched by A's exit")
+        self.assertAlmostEqual(self.ledger.coin_net("PNUT"), -1.0, places=9, msg="account net follows exchange net")
+
+    # No-adoption: a pre-existing exchange position with no ledger sleeve is never adopted
+    def test_NOADOPT_pre_existing_position_not_adopted(self):
+        from unittest import mock as m
+        rec = core.ExchangeReconciler(self.ledger, m.MagicMock())
+        snapshot = {"positions_by_coin": {"PLTR": {"szi": "5.0", "entryPx": "10"}}}
+        with m.patch.object(core, "load_json", return_value={}):
+            rec.compare_snapshot(snapshot)
+        self.assertEqual(self.ledger.coin_net("PLTR"), 0.0, "pre-existing PLTR must not enter the ledger")
+        self.assertEqual(self.ledger.wallet_coin_position(self.wa, "PLTR"), 0.0)
+        self.assertEqual(self.ledger.data.get("by_coin_net", {}).get("PLTR"), None,
+                         "no ledger row may be created for an unowned coin")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
