@@ -3285,7 +3285,10 @@ class ConfigManager:
     def _load(self) -> Dict[str, Any]:
         cfg = load_json_strict(self.config_path, {})
         if not isinstance(cfg, dict):
-            cfg = {}
+            # Valid JSON that is not an object used to be silently coerced to {} -> send_mode "OFF" -> closes held with
+            # no fault anywhere. A settings file that parses but is not settings is a fault, and must say so (D1).
+            raise RuntimeError(
+                f"SETTINGS_UNREADABLE: {self.config_path}: settings must be a JSON object, got {type(cfg).__name__}")
         cfg.setdefault("wallets", {})
         cfg.setdefault("global_controls", {})
         return cfg
