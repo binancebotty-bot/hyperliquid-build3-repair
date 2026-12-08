@@ -1482,7 +1482,8 @@ def _build_live_top_status(
         "ws_restart_needed": restart_needed,
         "copy_poll_status": copy_poll,
         "send_mode": send_mode,
-        "sending": "CLOSE ONLY" if send_mode == "CLOSE" else "ON" if send_mode == "ON" else "OFF",
+        # the pill reports UNKNOWN while the engine has not reported its effective state
+        "sending": "UNKNOWN" if effective is None else "OFF" if effective is False else "CLOSE ONLY" if send_mode == "CLOSE" else "ON" if send_mode == "ON" else "OFF",
         "live_wallets": live_wallets,
         "health": health,
         "resting_entry_limits": inum(service_state.get("resting_entry_limits")) if "resting_entry_limits" in service_state else None,
