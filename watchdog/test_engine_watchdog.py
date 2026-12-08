@@ -77,6 +77,20 @@ class CloseRetryCheck(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertIn("older than 10 minutes", alerts[0])
 
+    def test_retry_row_with_consumer_is_green(self):
+        rows = [
+            {"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "intent_id": "retry-1", "ts": iso(601)},
+            {"action": "CLOSE_RETRY_CONSUMED", "terminal_state": "CLOSE_RETRY_CONSUMED",
+             "intent_id": "retry-1", "notes": "consumes_intent_id=retry-1"},
+        ]
+        self.assertEqual(check_close_retry(rows, NOW), [])
+
+    def test_retry_row_without_consumer_remains_red(self):
+        rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "intent_id": "retry-1", "ts": iso(601)}]
+        alerts = check_close_retry(rows, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("older than 10 minutes", alerts[0])
+
 
 class EnvCheck(unittest.TestCase):
     def test_all_names_present_is_green(self):

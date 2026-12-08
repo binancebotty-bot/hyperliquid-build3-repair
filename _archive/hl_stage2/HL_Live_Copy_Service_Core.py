@@ -6824,6 +6824,60 @@ class SenderGateway:
                 "OWED_CLOSE_STUCK %s side=%s owed=%s since_ms=%s intents=%s" % (
                     k, entry.get("side"), entry.get("owed"), entry.get("created_ms"), len(entry.get("intent_ids", [])))))
 
+    def _consume_close_retry_rows(self) -> None:
+        """Append a consumer row when a later filled close and current flat state settle a retry intent."""
+        try:
+            retries = send_attempt_recovery_rows()
+            existing = list(iter_audit_history(RECONCILIATION_CSV))
+            consumed = {
+                str(row.get("consumes_intent_id") or row.get("intent_id") or "").strip()
+                for row in existing
+                if row.get("action") == "CLOSE_RETRY_CONSUMED"
+                or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED"
+            }
+            fills = read_csv_rows(LIVE_FILLS_CSV)
+            seen = set()
+            for retry in retries:
+                intent_id = str(retry.get("intent_id") or "").strip()
+                if (retry.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED"
+                        or not intent_id or intent_id in consumed or intent_id in seen):
+                    continue
+                seen.add(intent_id)
+                try:
+                    wallet = str(retry.get("leader_wallet") or "").strip().lower()
+                    coin = canonical_coin_key(retry.get("coin"))
+                    if not wallet or not coin or self.ledger is None:
+                        continue
+                    sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
+                    if abs(sleeve_signed) > POSITION_EPSILON:
+                        continue
+                    exchange_net = self._fresh_exchange_net(coin)
+                    if exchange_net is None or abs(exchange_net) > POSITION_EPSILON:
+                        continue
+                    retry_ms = int(fnum(retry.get("created_at_ms") or retry.get("send_attempt_written_ms"), 0))
+                    side = normalise_copy_fill_side(retry.get("side") or "")
+                    later_fill = next((fill for fill in fills
+                                       if str(fill.get("leader_wallet") or "").strip().lower() == wallet
+                                       and canonical_coin_key(fill.get("coin")) == coin
+                                       and normalise_copy_fill_side(fill.get("side") or "") == side
+                                       and str(fill.get("ledger_action") or "").upper() == "CLOSED"
+                                       and int(fnum(fill.get("created_at_ms") or fill.get("live_fill_written_ms"), 0)) > retry_ms), None)
+                    if later_fill is None:
+                        continue
+                    oid = str(later_fill.get("exchange_order_id") or "").strip()
+                    notes = (f"consumes_intent_id={intent_id}; sleeve_signed={sleeve_signed}; "
+                             f"exchange_net={exchange_net}; later_close_fill_oid={oid or 'unknown'}")
+                    self.audit.append_reconciliation(
+                        "CLOSE_RETRY_CONSUMED", "CONSUMED", leader_wallet=wallet, coin=coin,
+                        intent_id=intent_id, consumes_intent_id=intent_id, action="CLOSE_RETRY_CONSUMED",
+                        terminal_state="CLOSE_RETRY_CONSUMED", exchange_net=exchange_net,
+                        exchange_order_id=oid, notes=notes)
+                    consumed.add(intent_id)
+                except Exception as exc:
+                    log_error("close_retry_consume", exc)
+        except Exception as exc:
+            log_error("close_retry_consume", exc)
+
     def _repair_ledger_if_exchange_flat(self, intent: Intent, exchange_error: str) -> str:
         """The exchange refused a reduce-only close because it holds nothing to reduce (outage tests: 24 of 318 rejects in 24 h, RESOLV
         20 of them, the records said the sleeve was open and the account was flat). A fresh read of the follower account on the
@@ -12505,6 +12559,10 @@ class LiveCopyCore:
                 self.sender._owed_stuck_check()
             except Exception as exc:
                 log_error("owed_sweep_cycle", exc)
+            try:
+                self.sender._consume_close_retry_rows()
+            except Exception as exc:
+                log_error("close_retry_consume_cycle", exc)
             self.sender.refresh_asset_universe()
             ws_health = self.ws.write_health()
             # --- Cycle-level entry safety gates ---

@@ -48,8 +48,17 @@ def check_send_rows(rows):
 def check_close_retry(rows, now):
     """Return one alert per ENGINE_CLOSE_RETRY_REQUIRED row older than 10 minutes, or whose timestamp is unreadable."""
     alerts = []
+    rows = list(rows)
+    consumed = {
+        str(row.get("consumes_intent_id") or row.get("intent_id") or "").strip()
+        for row in rows if isinstance(row, dict)
+        and (row.get("action") == "CLOSE_RETRY_CONSUMED"
+             or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED")
+    }
     for row in rows:
         if not isinstance(row, dict) or row.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED":
+            continue
+        if str(row.get("intent_id") or "").strip() in consumed:
             continue
         timestamp = row.get("ts")
         try:
