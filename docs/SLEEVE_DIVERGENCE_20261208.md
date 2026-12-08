@@ -51,3 +51,33 @@ The `live_fills.csv` transitions at lines 150-154 corroborate the result: +0.001
 ## Evidence boundary
 
 The live checkout was only read through Git objects and local audit CSV/config fields. No live service was contacted, no engine state was changed, and no orders were placed. This report is source/audit analysis, not a claim that the engine was tested or that external exchange state was queried.
+
+## D. Task B: 2026-10-08 build vs 2026-12-08 integration
+
+This section is the requested two-build comparison, separate from the preceding keep-tag/ad532 forensic analysis.
+
+- **Older build:** `81c394bd30329606c5dfd5d8be81c2eaa2106890` (2026-10-08).
+- **Newer build:** `717de075cf5e6d2b4f5e95f0e60a23bf33501feb`, resolved from `refs/heads/integ/fixbatch-20261208`; the `717de075` required prefix matches.
+- **Delivery base:** `ad532a1fa36990deac6a70be7687d5ea76af2e36`.
+
+### Open/reduce classification
+
+**Older: account-net convergence.** A genuine leader event updates that wallet's event lineage; proportional mode maps leader position by configured scale, while fixed mode uses persisted attributed fixed-sleeve units (`81c394bd:_archive/hl_stage2/HL_Live_Copy_Service.py:2288-2313, 2316-2327, 2359-2376, 832-850`). `convergence_order_for_coin` aggregates the wallet event positions into one `desired_net` and compares it against account `actual_net` (`HL_Live_Copy_Service.py:2599-2623`). The shadow planner holds on unknown leader or in-flight; it classifies opposite-sign target/actual as a reduce-only flatten leg followed by a pending open, otherwise `abs(desired) < abs(actual)` is reduce/flatten and the residual direction is open/add (`81c394bd:_archive/hl_stage2/convergence_shadow.py:58-118`).
+
+**Newer: intent lifecycle plus per-leader close policy.** Core trusts valid explicit `lifecycle=` notes/reason first, then infers `ENTRY`, `ADD`, `EXIT`, or `REDUCE` from the prior wallet position and signed delta; otherwise lifecycle is unknown (`717de075:_archive/hl_stage2/HL_Live_Copy_Service_Core.py:936-961`). `_reduce_only_for_intent` marks `REDUCE`/`EXIT` reduce-only by default and `ENTRY`/`ADD` not reduce-only (`Core.py:6665-6673`). The operative `_close_wire_plan`, though, normally sends an owned close **without** reduce-only: a leader's close may need to change the shared account net through/away from flat to follow that sleeve. Reduce-only is reserved for specified special cases such as dust/sub-minimum or size precision unavailable (`Core.py:6734-6761, 6784-6801`).
+
+**Difference:** the old planner decides from aggregate target-vs-account-net movement and performs a two-leg flatten/open for a sign reversal. New Core first labels the individual intent and can send a non-reduce-only close sized to that leader's ownership, even where the resulting account movement is not a pure reduction. The lifecycle label alone does not describe the final wire reduce-only flag.
+
+### Sleeve sizing
+
+- **Older:** proportional sleeve is leader position × proportional scale; fixed sleeve is the persisted slice sum. These values form the aggregated desired account net; planner order size is the delta from actual net, not simply the requesting leader's close amount (`81c394bd:_archive/hl_stage2/HL_Live_Copy_Service.py:832-850, 2316-2327, 2599-2623`; `convergence_shadow.py:99-118`).
+- **Newer:** close size is bounded by current wallet+coin ledger sleeve (or fill-proven ownership when ledger may lag), then capped by ownership minus same-side standing close. The normal path floors the owned close delta, may include eligible held-close amount, then applies the sleeve cap again (`717de075:_archive/hl_stage2/HL_Live_Copy_Service_Core.py:6749-6758, 6774-6801, 6803-6810`). Excess over readable net may be held as owed rather than sent by that path (`Core.py:6834-6851`).
+- **Result:** old order size is a net-convergence delta; new close size is per-leader owned sleeve quantity with fill-proof/standing-close caps. Offsetting sleeves can make those materially different.
+
+### In-flight reservation scope
+
+The old per-coin in-flight hold lived in the **dry-run service / shadow-planner path**: `HL_Live_Copy_Service.py` stores the reservation through `mark_in_flight`/`settle_in_flight` (`81c394bd:_archive/hl_stage2/HL_Live_Copy_Service.py:2509-2555`), reloads unresolved sends from existing service state (`:2122-2129`), and passes the hold into the planner's `IN_FLIGHT_HOLD` gate (`81c394bd:_archive/hl_stage2/convergence_shadow.py:58-84`). This documents planner reservation semantics; it is **not proof of live concurrency safety** in that older build. Newer Core has a distinct per-coin thread lock around `_process_leader_fill`, serializing same-coin sends while different coins proceed in parallel (`717de075:_archive/hl_stage2/HL_Live_Copy_Service_Core.py:11322-11345`).
+
+### Graph evidence
+
+The old graph stamp is `81c394bd30329606c5dfd5d8be81c2eaa2106890` (615 nodes, 1,963 links). A fresh Graphify build at the exact newer revision stamps `built_at_commit=717de075cf5e6d2b4f5e95f0e60a23bf33501feb` and `Built from commit: 717de075` (4,935 nodes, 13,448 links); `HL_Live_Copy_Service_Core.py` and `convergence_shadow.py` are represented in its source-file coverage. The build used `update . --force --no-cluster`, then `cluster-only . --no-label --no-viz`, in a clean detached worktree at the target commit.
