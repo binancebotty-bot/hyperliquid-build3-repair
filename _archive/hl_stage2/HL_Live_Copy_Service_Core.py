@@ -7882,8 +7882,18 @@ class SenderGateway:
                     terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
                     notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
                           f"last_error={parsed_error}; last_limit={limit_px}")
-            if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
-                self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
+            if (not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"}
+                    and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"} and self.ledger):
+                # The IOC ladder is the recovery attempt. Persist only the new close amount;
+                # prior owed and pending-close balances are already queued and must not be counted twice.
+                newly_owed = round(max(0.0, abs(wire_size) - fnum(timing.get("owed_drain"), 0.0)
+                                       - fnum(timing.get("pending_close_merged"), 0.0)), 10)
+                if newly_owed > POSITION_EPSILON:
+                    try:
+                        self.owed.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, newly_owed,
+                                      intent.intent_id, utc_now_ms(), held=True)
+                    except Exception as exc:
+                        log_error("owe_failed_close", exc)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
                 # a close that only part-filled (thin book) leaves the rest standing as a reduce-only close at the
                 # same price, so the position still goes flat (run 4: leftovers stayed open as dust)

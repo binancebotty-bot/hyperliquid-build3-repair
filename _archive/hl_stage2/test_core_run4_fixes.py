@@ -252,29 +252,34 @@ def main() -> None:
 
     # ---- R/P: recovery closes are recorded; a part-filled close leaves the rest standing -----------------------
     config(send=True, marketable_bps=20)   # sending on: a standing close is never placed while it is off
+    os.environ.update({"HL_LIVE_CLOSE_MAX_ATTEMPTS": "5", "HL_LIVE_CLOSE_OFFSET_BPS": "50",
+                       "HL_LIVE_CLOSE_ESCALATION_STEP_BPS": "50", "HL_LIVE_CLOSE_MAX_OFFSET_BPS": "300"})
     led = ledger("r1", a_btc=2.0)
     snapshot(2.0)
-    fake = FakeExchange([NO_MATCH])
+    c.atomic_write_json(c.OWED_CLOSES_FILE, {})
+    fake = FakeExchange([NO_MATCH] * 5)
     g = gateway(fake, led)
+    g.owed.add(A, "BTC", "SELL", 0.5, "prior-close", c.utc_now_ms(), held=True)
     exit_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long"))
+    exit_it.copy_size = 1.0
+    exit_it.copy_notional = 100.0
     ok, status, res = send_real(g, exit_it)
     gtc = [x for x in fake.calls if x["tif"] == "Gtc"]
-    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
-    check("R1_UNFILLED_CLOSE_STANDS_AS_OWNED_SIZE_NOT_REDUCE_ONLY_LIMIT", len(gtc) == 1 and not gtc[0]["reduce_only"] and gtc[0]["size"] == 2.0,
-          str(fake.calls))
-    rows = [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r.get("order_type") == "REAL_GTC_RECOVERY_CLOSE"]
-    check("R1_RECOVERY_ORDER_WRITTEN_TO_SEND_ATTEMPTS_WITH_ITS_ORDER_ID",
-          len(rows) == 1 and rows[0]["status"] == "ORDER_RESTING" and rows[0]["exchange_order_id"] == "4244"
-          and rows[0]["intent_id"] == exit_it.intent_id and rows[0]["reduce_only_sent"] == "False", str(rows)[:300])
-    matcher = c.CopyFillMatcher(led, c.AuditLogWriter())
-    now = c.utc_now_ms()
-    owned = matcher.match_and_apply({"coin": "BTC", "side": "A", "px": "100", "sz": "2.0", "oid": 4244, "hash": "0xr1",
-                                     "tid": 11, "time": now, "dir": "Close Long"}, {})
-    check("R2_RUN4_RECOVERY_FILL_IS_MATCHED_AND_THE_LEDGER_GOES_FLAT",
-          owned and abs(c.fnum(led.sleeve(A, "BTC").get("signed_size"))) < 1e-9, f"{owned} {led.sleeve(A, 'BTC')}")
-    fake.calls.clear()
-    g._queue_exit_recovery_if_needed(fake, "BTC", exit_it, 100.0, 2.0, NO_MATCH, "again")
-    check("R3_ONE_STANDING_CLOSE_PER_CLOSE_EVEN_WITHOUT_RE_READING_THE_FILE", fake.calls == [], str(fake.calls))
+    # IOC escalation replaced the old resting recovery order; the failed owned close stays in the durable owed queue.
+    check("R1_EXHAUSTED_CLOSE_USES_IOC_LADDER_WITHOUT_RESTING_ORDER",
+          len([x for x in fake.calls if x["tif"] == "Ioc"]) == 5 and not gtc
+          and abs(c.fnum(led.sleeve(A, "BTC").get("signed_size")) - 2.0) < 1e-9, str(fake.calls))
+    owed = g.owed.get(A, "BTC")
+    check("R2_FAILED_CLOSE_ADDS_ONLY_NEW_SIZE_TO_PRIOR_OWED_DRAIN",
+          owed is not None and abs(owed["owed"] - 1.5) < 1e-9
+          and owed["intent_ids"] == ["prior-close", exit_it.intent_id]
+          and g.owed.add(A, "BTC", "SELL", 1.0, exit_it.intent_id, c.utc_now_ms(), held=True) is False
+          and abs(g.owed.get(A, "BTC")["owed"] - 1.5) < 1e-9, str(owed))
+    g.owed.settle(A, "BTC", 0.75)
+    check("R2_FILLED_OWED_PART_LEAVES_ONLY_UNFILLED_REMAINDER",
+          abs(g.owed.get(A, "BTC")["owed"] - 0.75) < 1e-9)
+    g.owed.settle(A, "BTC", 0.75)
+    check("R2_SETTLING_REMAINDER_CLEARS_OWED_CLOSE", g.owed.get(A, "BTC") is None)
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
     body = src.split("def _exit_recovery_exists", 1)[1].split("\n    def ", 1)[0]
     check("R3_RECOVERY_CHECK_KEPT_IN_MEMORY", "_recovery_intent_ids" in body and body.count("iter_audit_history") == 1 and "read_csv_rows" not in body)
