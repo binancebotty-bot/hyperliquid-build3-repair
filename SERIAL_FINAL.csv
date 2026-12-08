@@ -1,0 +1,202 @@
+file,pytest_exit,pytest_summary,script_exit,script_summary,verdict,mode
+_archive/hl_stage2/test_bench_ttl_boundary.py,0,5 passed in 0.15s,,,PASS,pytest
+_archive/hl_stage2/test_c18_429_no_pause.py,0,2 passed in 1.35s,,,PASS,pytest
+_archive/hl_stage2/test_catchup_plan.py,5,no tests ran in 0.11s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_catchup_re3_fixture.py,5,no tests ran in 0.17s,0,TOTAL=29 FAILED=0,PASS,script
+_archive/hl_stage2/test_close_boss_rulings.py,0,1 passed in 2.04s,,,PASS,pytest
+_archive/hl_stage2/test_close_held_no_ownership.py,0,1 passed in 0.54s,,,PASS,pytest
+_archive/hl_stage2/test_close_inflight_four_closes.py,0,2 passed in 0.57s,,,PASS,pytest
+_archive/hl_stage2/test_close_inflight_sleeve_cap.py,0,1 passed in 0.52s,,,PASS,pytest
+_archive/hl_stage2/test_close_ioc_retry_mid_fallback_red.py,5,no tests ran in 0.48s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_close_lag_no_clamp.py,0,1 passed in 0.55s,,,PASS,pytest
+_archive/hl_stage2/test_close_missing_follower_mid.py,0,1 passed in 0.50s,,,PASS,pytest
+_archive/hl_stage2/test_close_reservation_lifecycle_20261208.py,0,13 passed in 0.67s,,,PASS,pytest
+_archive/hl_stage2/test_close_reservation_release_20261208.py,0,2 passed in 0.62s,,,PASS,pytest
+_archive/hl_stage2/test_close_retry_consume_fires_red.py,3,no tests ran in 0.66s,0,TOTAL=1 FAILED=0,PASS,script
+_archive/hl_stage2/test_close_retry_consume_red.py,3,no tests ran in 0.52s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_close_rows_b4i22_price005_20261208.py,5,no tests ran in 0.56s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_close_rows_behaviour_20261208.py,0,5 passed in 0.55s,,,PASS,pytest
+_archive/hl_stage2/test_close_sleeve_cap_red.py,0,3 passed in 0.54s,,,PASS,pytest
+_archive/hl_stage2/test_close_through_book_escalate_red.py,0,1 passed in 0.57s,,,PASS,pytest
+_archive/hl_stage2/test_close_tolerance_20261208.py,0,11 passed in 0.82s,,,PASS,pytest
+_archive/hl_stage2/test_close_unproven_start_send_off.py,5,no tests ran in 0.15s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_add_hold_pending_close.py,0,"17 passed, 2 subtests passed in 0.59s",,,PASS,pytest
+_archive/hl_stage2/test_core_adl.py,5,no tests ran in 0.12s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_adopt_oid.py,5,no tests ran in 0.11s,0,TOTAL=18 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_append_truncate.py,0,1 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_core_audit_header_cache.py,3,no tests ran in 0.71s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_batch_parallel.py,5,no tests ran in 0.11s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_builder_list_fail_closed.py,3,no tests ran in 1.14s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_c01_close_no_mid.py,0,1 passed in 0.55s,,,PASS,pytest
+_archive/hl_stage2/test_core_cap_size_down.py,3,no tests ran in 0.55s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_catchup_collapse.py,3,no tests ran in 0.55s,0,TOTAL=16 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_catchup_window_rows.py,5,no tests ran in 0.11s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_close_to_target.py,0,1 passed in 0.66s,,,PASS,pytest
+_archive/hl_stage2/test_core_connection_warm.py,5,no tests ran in 0.13s,0,RESULT::SUMMARY_PASS passed=10 failed=0,PASS,script
+_archive/hl_stage2/test_core_crash_loss_persist_before_ack.py,0,17 passed in 0.69s,,,PASS,pytest
+_archive/hl_stage2/test_core_crash_loss_review_fixes.py,0,4 passed in 0.64s,,,PASS,pytest
+_archive/hl_stage2/test_core_crash_recovery_real_dedupe.py,0,"23 passed, 25 subtests passed in 0.62s",,,PASS,pytest
+_archive/hl_stage2/test_core_critical_severity.py,0,1 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_core_csv_field_limit.py,3,no tests ran in 0.59s,0,[log_error:ensure_csv_header] Error('field larger than field limit (10)') (error log write failed: RecursionError('maximum recursion depth exceeded while calling a Python object')),PASS,script
+_archive/hl_stage2/test_core_dex_scope_and_ui_truth.py,5,no tests ran in 0.16s,0,TOTAL=41 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_disk_full.py,5,no tests ran in 0.14s,0,TOTAL=29 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_dispatch_guards.py,5,no tests ran in 0.15s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_dust_rules.py,3,no tests ran in 0.61s,0,TOTAL=9 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_dynamic_lanes.py,5,no tests ran in 0.13s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_engine_gaps.py,5,no tests ran in 0.14s,0,TOTAL=24 FAILED=0 ENV_BLOCKED=0,PASS,script
+_archive/hl_stage2/test_core_exit_replay_restart.py,0,1 passed in 0.48s,,,PASS,pytest
+_archive/hl_stage2/test_core_exposure_fail_cache.py,3,no tests ran in 1.14s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_fill_lag.py,5,no tests ran in 0.11s,0,TOTAL=15 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_flip_real_dedupe.py,0,"21 passed, 25 subtests passed in 0.56s",,,PASS,pytest
+_archive/hl_stage2/test_core_follower_dex_exists.py,3,no tests ran in 0.53s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_gates_alert_only.py,3,no tests ran in 0.55s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_headroom.py,3,no tests ran in 0.13s,0,TOTAL=14 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_headroom_foreign_ws.py,3,no tests ran in 0.17s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_held_past_limit.py,3,no tests ran in 0.52s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_intent_outside_lock.py,3,no tests ran in 0.71s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_ledger_repair.py,5,no tests ran in 0.11s,0,TOTAL=31 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_liq_isolated.py,3,no tests ran in 0.54s,0,TOTAL=14 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_liq_parity.py,5,no tests ran in 0.13s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_liq_projection.py,3,no tests ran in 0.49s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_liquidation.py,5,no tests ran in 0.11s,0,TOTAL=9 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_liquidity_gate.py,0,1 passed in 1.84s,,,PASS,pytest
+_archive/hl_stage2/test_core_live_fill_latency.py,5,no tests ran in 0.11s,0,RESULT::SUMMARY_PASS passed=10 failed=0,PASS,script
+_archive/hl_stage2/test_core_local_first.py,3,no tests ran in 0.97s,0,TOTAL=7 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_memory_bounds.py,3,no tests ran in 6.91s,0,TOTAL=16 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_merged_rows.py,0,1 passed in 0.56s,,,PASS,pytest
+_archive/hl_stage2/test_core_missed_entry_rule.py,5,no tests ran in 0.13s,0,TOTAL=89 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_missed_fill_10d_no_cursor_20261208.py,5,no tests ran in 0.13s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_missed_fills_any_age.py,5,no tests ran in 0.12s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_network_and_global_controls.py,5,no tests ran in 0.12s,0,TOTAL=69 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_no_headroom_dependency.py,3,no tests ran in 0.62s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_no_silent_fill.py,5,no tests ran in 0.11s,0,TOTAL=8 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_one_sided_book_and_close_fault.py,0,15 passed in 0.64s,,,PASS,pytest
+_archive/hl_stage2/test_core_one_sided_prefetch.py,0,16 passed in 0.56s,,,PASS,pytest
+_archive/hl_stage2/test_core_outage_defer.py,5,no tests ran in 0.11s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_outage_replay.py,5,no tests ran in 0.13s,0,TOTAL=17 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_owed_close_queue.py,0,1 passed in 0.67s,,,PASS,pytest
+_archive/hl_stage2/test_core_owed_excess.py,0,1 passed in 0.65s,,,PASS,pytest
+_archive/hl_stage2/test_core_per_leader_ledger.py,0,3 passed in 0.58s,,,PASS,pytest
+_archive/hl_stage2/test_core_poll_fallback.py,5,no tests ran in 0.12s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_proportional_reduction.py,0,"20 passed, 25 subtests passed in 0.56s",,,PASS,pytest
+_archive/hl_stage2/test_core_proportional_sizing_regression.py,0,1 passed in 0.51s,,,PASS,pytest
+_archive/hl_stage2/test_core_r0_ws_resubscribe.py,5,no tests ran in 0.11s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_r1_cursor.py,5,no tests ran in 0.12s,0,TOTAL=7 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_reduce_only_repair.py,0,1 passed in 0.49s,,,PASS,pytest
+_archive/hl_stage2/test_core_run3_fixes.py,5,no tests ran in 0.15s,0,TOTAL=61 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_run4_fixes.py,5,no tests ran in 0.14s,0,TOTAL=54 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_run5_close_safety.py,5,no tests ran in 0.13s,0,TOTAL=8 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_scope_sweep_resilience.py,5,no tests ran in 0.12s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_send_lock_isolation.py,3,no tests ran in 0.96s,0,TOTAL=8 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_send_mode_fails_closed.py,5,no tests ran in 0.11s,0,TOTAL=13 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_send_off_exit_owed_restart.py,0,1 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_core_send_provenance.py,0,4 passed in 0.52s,,,PASS,pytest
+_archive/hl_stage2/test_core_send_stage_stamps2.py,3,no tests ran in 0.53s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_send_switch_off_info_reads.py,5,no tests ran in 0.13s,0,TOTAL=1 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_sender_key.py,5,no tests ran in 0.13s,0,TOTAL=32 FAILED=0 ENV_BLOCKED=0,PASS,script
+_archive/hl_stage2/test_core_slot_reservation_pacing.py,0,4 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_core_stage_stamps.py,3,no tests ran in 0.59s,0,TOTAL=7 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_stale_snapshot_replay.py,5,no tests ran in 0.11s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_standing_close_guard.py,0,1 passed in 2.05s,,,PASS,pytest
+_archive/hl_stage2/test_core_state_bound_dedupe.py,3,no tests ran in 2.02s,0,TOTAL=45 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_stuck_guard_alarm.py,0,4 passed in 0.76s,,,PASS,pytest
+_archive/hl_stage2/test_core_switch_states.py,5,no tests ran in 0.12s,0,TOTAL=9 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_symbol_blocklist.py,0,"1 passed, 1 warning in 0.99s",,,PASS,pytest
+_archive/hl_stage2/test_core_tail_read_off_lock.py,3,no tests ran in 7.47s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_timed_close_retry.py,3,no tests ran in 0.54s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_trace_rotation.py,3,no tests ran in 0.51s,0,"RESULT::trace_rotation_PASS | ['t.jsonl.1', 't.jsonl.2', 't.jsonl.3']",PASS,script
+_archive/hl_stage2/test_core_warm_dex_clients.py,3,no tests ran in 0.55s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_ws_pool_and_slots.py,5,no tests ran in 0.11s,0,TOTAL=37 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_ws_resubscribe.py,3,no tests ran in 0.54s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_core_ws_startup_grace.py,5,no tests ran in 0.11s,0,TOTAL=7 FAILED=0,PASS,script
+_archive/hl_stage2/test_critical_close_alert_red.py,0,5 passed in 0.72s,,,PASS,pytest
+_archive/hl_stage2/test_csv_field_limit.py,3,no tests ran in 0.13s,0,RESULT::csv_field_limit_PASS,PASS,script
+_archive/hl_stage2/test_cursor_before_queue_red.py,5,no tests ran in 0.11s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_d2_settings_read_failure_is_fault_red.py,0,3 passed in 0.51s,,,PASS,pytest
+_archive/hl_stage2/test_dust_close_carry_red.py,5,no tests ran in 0.48s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_enable_time_record_red.py,0,6 passed in 0.61s,,,PASS,pytest
+_archive/hl_stage2/test_exchange_truth_retry.py,0,1 passed in 2.59s,,,PASS,pytest
+_archive/hl_stage2/test_fixc_cache_red.py,5,no tests ran in 0.50s,0,PASS: first=444.8 ms steady=0.117 ms,PASS,script
+_archive/hl_stage2/test_fixc_restart_red.py,5,no tests ran in 0.11s,0,PASS: 1 terminal row for STALE-RESTART-DURABLE-001 after restart,PASS,script
+_archive/hl_stage2/test_flat_account_critical_ledger_repair_red.py,5,no tests ran in 0.59s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_health_ack.py,0,1 passed in 0.90s,,,PASS,pytest
+_archive/hl_stage2/test_held_stale_and_flat.py,0,1 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_historical_red_all_rows.py,0,2 passed in 0.12s,,,PASS,pytest
+_archive/hl_stage2/test_hotpath_replay_bench.py,5,no tests ran in 0.11s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_http_keepalive.py,0,1 passed in 0.34s,,,PASS,pytest
+_archive/hl_stage2/test_integrity_clear.py,0,6 passed in 0.13s,,,PASS,pytest
+_archive/hl_stage2/test_integrity_clear_api.py,0,8 passed in 1.43s,,,PASS,pytest
+_archive/hl_stage2/test_integrity_clear_ui.py,0,12 passed in 0.14s,,,PASS,pytest
+_archive/hl_stage2/test_j2_local_rejects.py,3,no tests ran in 0.68s,0,TOTAL=18 FAILED=0,PASS,script
+_archive/hl_stage2/test_j4_pc_run_specs.py,3,no tests ran in 0.12s,0,TOTAL=57 FAILED=0,PASS,script
+_archive/hl_stage2/test_known_external_position.py,0,1 passed in 1.82s,,,PASS,pytest
+_archive/hl_stage2/test_known_external_recon_rows.py,0,1 passed in 0.85s,,,PASS,pytest
+_archive/hl_stage2/test_lag_owned_cap_red.py,0,4 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_lane_control_recheck.py,0,1 passed in 10.69s,,,PASS,pytest
+_archive/hl_stage2/test_late_closed_persist.py,5,no tests ran in 0.53s,0,TOTAL=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_leader_ownership_invariant.py,0,4 passed in 0.51s,,,PASS,pytest
+_archive/hl_stage2/test_liq_account_mode.py,0,8 passed in 0.56s,,,PASS,pytest
+_archive/hl_stage2/test_liq_equity_projection.py,0,5 passed in 0.53s,,,PASS,pytest
+_archive/hl_stage2/test_liq_parity_class.py,0,3 passed in 0.50s,,,PASS,pytest
+_archive/hl_stage2/test_live_screen_pill_browser.py,5,no tests ran in 0.12s,0,RESULT::PILL_BROWSER_ENV_BLOCKED | PILL_BROWSER_ENV_BLOCKED: Node cannot load the Playwright module,PASS,script
+_archive/hl_stage2/test_live_screen_truth.py,5,no tests ran in 0.12s,0,TOTAL=17 FAILED=0,PASS,script
+_archive/hl_stage2/test_monitor_alert_proof.py,5,no tests ran in 0.13s,0,TOTAL=28 FAILED=0,PASS,script
+_archive/hl_stage2/test_no_silent_fill_script.py,0,1 passed in 5.60s,,,PASS,pytest
+_archive/hl_stage2/test_oid_roundtrip_red.py,3,no tests ran in 0.52s,0,TOTAL=7 FAILED=0,PASS,script
+_archive/hl_stage2/test_order_cap_refusal.py,0,"4 passed, 21 subtests passed in 0.52s",,,PASS,pytest
+_archive/hl_stage2/test_outage_classify.py,0,1 passed in 0.14s,,,PASS,pytest
+_archive/hl_stage2/test_outage_classify_deferred.py,5,no tests ran in 0.24s,0,PASS test_outage_classify_deferred,PASS,script
+_archive/hl_stage2/test_owed_flat_sweep_red.py,3,no tests ran in 0.60s,0,TOTAL=9 FAILED=0,PASS,script
+_archive/hl_stage2/test_owed_sweep_idempotent_red.py,3,no tests ran in 0.53s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_owed_sweep_wiring_red.py,3,no tests ran in 0.53s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_owed_zero_sleeve_20261208.py,0,2 passed in 0.54s,,,PASS,pytest
+_archive/hl_stage2/test_owned_sleeve_survival_b4i11_20261208.py,5,no tests ran in 0.63s,0,TOTAL=1 FAILED=0,PASS,script
+_archive/hl_stage2/test_ownership_alarm_instant.py,5,no tests ran in 0.54s,0,TOTAL=11 PASSED=11 FAILED=0,PASS,script
+_archive/hl_stage2/test_ownership_rows_20261208.py,0,3 passed in 0.55s,,,PASS,pytest
+_archive/hl_stage2/test_ownership_sleeve_rows.py,5,no tests ran in 0.54s,0,TOTAL=17 PASSED=17 FAILED=0,PASS,script
+_archive/hl_stage2/test_pending_close_balance.py,5,no tests ran in 0.77s,0,TOTAL=27 FAILED=0,PASS,script
+_archive/hl_stage2/test_pending_close_cap_audit_red.py,5,no tests ran in 0.48s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_pending_close_cap_red.py,5,no tests ran in 0.51s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_pending_close_proof.py,5,no tests ran in 0.63s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_post_start_close_not_silent.py,0,1 passed in 15.28s,,,PASS,pytest
+_archive/hl_stage2/test_pre_enable_outage_red.py,0,2 passed in 0.67s,,,PASS,pytest
+_archive/hl_stage2/test_pre_enable_uses_enabled_at.py,0,1 passed in 0.50s,,,PASS,pytest
+_archive/hl_stage2/test_pre_start_batch_silent.py,0,1 passed in 2.34s,,,PASS,pytest
+_archive/hl_stage2/test_pre_start_silent.py,0,1 passed in 1.97s,,,PASS,pytest
+_archive/hl_stage2/test_red_banner_count.py,5,no tests ran in 0.91s,0,TOTAL=5 FAILED=0,PASS,script
+_archive/hl_stage2/test_red_classifier_proof.py,5,no tests ran in 0.82s,0,TOTAL=12 FAILED=0,PASS,script
+_archive/hl_stage2/test_red_historical_carry.py,5,no tests ran in 0.79s,0,TOTAL=4 FAILED=0,PASS,script
+_archive/hl_stage2/test_replay_close_sleeve_cap.py,0,1 passed in 0.49s,,,PASS,pytest
+_archive/hl_stage2/test_run_report.py,0,1 passed in 0.14s,,,PASS,pytest
+_archive/hl_stage2/test_run_report_paging.py,3,no tests ran in 0.18s,0,RESULT::paging_PASS | got=4500 calls=3,PASS,script
+_archive/hl_stage2/test_screen_run4.py,5,no tests ran in 0.13s,0,TOTAL=86 FAILED=0,PASS,script
+_archive/hl_stage2/test_script_suites.py,0,37 passed in 42.37s,,,PASS,pytest
+_archive/hl_stage2/test_send_mode_resolver_parity.py,0,33 passed in 0.70s,,,PASS,pytest
+_archive/hl_stage2/test_send_on_vs_off_order.py,5,no tests ran in 0.10s,0,TOTAL=2 FAILED=0,PASS,script
+_archive/hl_stage2/test_send_switch_rows_20261208.py,0,"30 passed, 2 skipped in 0.67s",,,PASS,pytest
+_archive/hl_stage2/test_single_exchange_order_callsite.py,0,1 passed in 1.06s,,,PASS,pytest
+_archive/hl_stage2/test_standing_guard_resend_20261208.py,5,no tests ran in 0.47s,0,"RESULT::SG_RESEND_01_PASS owed_added=[('0xw', 'BTC', 'SELL', 10.0, 'i1:age-retry:1796763889021')]",PASS,script
+_archive/hl_stage2/test_t1a_cloid_pending_row.py,5,no tests ran in 0.11s,0,TOTAL=14 FAILED=0,PASS,script
+_archive/hl_stage2/test_t1b_startup_orphan.py,5,no tests ran in 0.15s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_t1c_stop_cancel.py,5,no tests ran in 0.13s,0,TOTAL=10 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_audit_summary_size.py,3,no tests ran in 1.37s,0,TOTAL=9 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_blocklist_effective_and_clear_guard.py,0,"1 passed, 1 warning in 0.83s",,,PASS,pytest
+_archive/hl_stage2/test_ui_blocklist_js_save_path.py,0,1 passed in 0.36s,,,PASS,pytest
+_archive/hl_stage2/test_ui_floor_display.py,0,"10 passed, 1 warning in 0.89s",,,PASS,pytest
+_archive/hl_stage2/test_ui_floor_note_after_save.py,5,no tests ran in 0.28s,0,TOTAL=3 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_global_controls_preserve_unowned.py,5,no tests ran in 0.11s,0,  from starlette.testclient import TestClient as TestClient  # noqa,PASS,script
+_archive/hl_stage2/test_ui_home_card_unknown_values.py,0,7 passed in 1.22s,,,PASS,pytest
+_archive/hl_stage2/test_ui_incremental_edges.py,3,no tests ran in 0.72s,0,TOTAL=6 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_incremental_summary.py,5,no tests ran in 0.13s,0,TOTAL=12 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_restore_red.py,0,"19 passed, 1 warning in 0.87s",,,PASS,pytest
+_archive/hl_stage2/test_ui_send_attempts_dedupe.py,3,no tests ran in 0.70s,0,TOTAL=2 FAILED=0,PASS,script
+_archive/hl_stage2/test_ui_send_mode_controls.py,0,"9 passed, 1 warning in 0.91s",,,PASS,pytest
+_archive/hl_stage2/test_ui_since_live_start.py,0,1 passed in 0.83s,,,PASS,pytest
+_archive/hl_stage2/test_xyz_entry_fail_closed.py,0,5 passed in 0.52s,,,PASS,pytest
+_archive/hl_stage2/test_xyz_gate_and_fetch.py,0,5 passed in 0.50s,,,PASS,pytest
+_archive/hl_stage2/test_xyz_liquidity_dex_aware_red.py,5,no tests ran in 0.49s,0,TOTAL=4 FAILED=0,PASS,script
+certification/test_core_invariants.py,0,"10 passed, 3 skipped in 0.94s",,,PASS,pytest
+tools/cert/tests/test_cert_scripts.py,0,18 passed in 2.49s,,,PASS,pytest
+watchdog/test_banner_guard.py,0,3 passed in 0.01s,,,PASS,pytest
+watchdog/test_engine_watchdog.py,0,48 passed in 0.07s,,,PASS,pytest
+watchdog/test_env_fix.py,0,7 passed in 0.02s,,,PASS,pytest
