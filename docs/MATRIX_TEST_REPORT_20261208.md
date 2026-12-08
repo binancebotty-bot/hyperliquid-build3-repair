@@ -103,3 +103,14 @@ All filtered NOT_TESTED rows not listed as covered below are skipped. Most requi
 - ORD-010 | Leader-to-send delay measured; stale entries take the missed-entry path | For every copy order the delay from the leader's trade to our send is measured and recorded. An ENTRY/ADD whose leader trade is more than 30 s old when it reaches the sender is not sent as a normal copy; it goes through the missed-entry rule (ENG-017). Exits are never dropped for age.
 - SET-009 | Ledger never diverges from the exchange | Every follower fill on the exchange reaches the engine ledger; the ledger's net position per coin always matches the exchange. Any unexplained difference stops new sends and is shown as a Critical diff until resolved.
 - ENG-017 | Missed leader entry or add | When a genuine leader ENTRY/ADD was missed (connection gap, rejected or unfilled order) and is recovered from the leader's fills: if the follower can enter now at the leader's price or better, or within tolerance, the engine takes the entry; otherwise it records a diff that is shown in the UI and places a resting limit order at the desired price until it fills or the leader's lineage makes it obsolete.
+
+## Additional focused run (2026-12-08)
+
+| Row ID | Test | PASS/FAIL | Reason |
+|---|---|---|---|
+| RISK-009 | `_archive/hl_stage2/test_matrix_risk_send.py::test_risk_009_daily_loss_blocks_entry_not_owned_exit` | PASS | `_daily_loss_block()` reports `DAILY_LOSS_LIMIT_REACHED`; real `send_if_allowed` blocks ENTRY and permits an owned EXIT past this entry-only gate. |
+| RISK-010 | `_archive/hl_stage2/test_matrix_risk_send.py::test_risk_010_wallet_max_diff_is_not_a_core_enforced_bound` | PASS (finding recorded) | Core has no per-wallet `max_diff_pct` enforcement; the test retains this documented finding and does not claim enforcement. |
+| ORD-007 | `_archive/hl_stage2/test_matrix_risk_send.py::test_ord_007_close_only_mode_refuses_entry_before_ownership_gate` | PASS | Real `send_if_allowed` in CLOSE mode refuses ENTRY before the ownership gate; no fake placement call occurs. |
+| PRICE-003 | `_archive/hl_stage2/test_matrix_risk_send.py::test_price_003_approved_marketable_bound_is_encoded_in_order_limit` | PASS | `_send_real` exercises the real ownership gate using seeded proof seams; final order placement is faked and receives an explicit nonzero limit. |
+
+Command used the specified venv Python and focused pytest file, with testnet, WebSocket disabled, env file absent, and TMP/TEMP/TMPDIR plus audit under scratch. Exit code 0; 4 passed.
