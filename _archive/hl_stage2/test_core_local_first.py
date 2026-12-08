@@ -20,6 +20,7 @@ os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexist
                    "HL_LIVE_PREWARM_SDK_CLIENT": "0", "HL_LIVE_HOT_SEND_WORKERS": "2"})
 import requests  # noqa: E402
 import HL_Live_Copy_Service_Core as c  # noqa: E402
+import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
 requests.post = requests.get = c.requests.post = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))
 RESULTS = []

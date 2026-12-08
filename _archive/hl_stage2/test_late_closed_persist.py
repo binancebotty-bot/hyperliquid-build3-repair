@@ -13,6 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import HL_Live_Copy_Service_Core as core  # noqa: E402
+import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
 W_OLD = "0x4fd3016ced8756b0cd9d9a96f390e08633f223d8"
 W_NEW = "0x1111111111111111111111111111111111111111"
