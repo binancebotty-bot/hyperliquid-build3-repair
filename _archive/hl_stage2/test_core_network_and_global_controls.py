@@ -334,6 +334,11 @@ def global_controls_tests() -> None:
         led = c.ManualLedger(path=tmp / f"send{seq[0]}.json")
         if sleeve:
             led.sleeve(LEADER, "BTC")["signed_size"] = sleeve
+            led._recompute_net(led.data)
+        previous_positions = list(book["positions"])
+        if side == "SELL" and sleeve:
+            book["positions"] = [{"coin": "BTC", "szi": str(sleeve),
+                                  "positionValue": str(abs(sleeve) * 100)}]
         # a SELL with a sleeve is a close: the leader fill flattens the leader, so the start proves it
         intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, start="1.0" if (side == "SELL" and sleeve) else None))
         fake = FakeExchange()
@@ -352,6 +357,7 @@ def global_controls_tests() -> None:
         finally:
             c.HLAccount, c.HLExchange = saved
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+            book["positions"] = previous_positions
         return status, fake.calls, intent
 
     status, calls, intent = send({"marketable_bps": 10})
@@ -361,8 +367,8 @@ def global_controls_tests() -> None:
     status, calls, _ = send({}, mid=0.0)
     check("G12_CROSS_NETWORK_NO_FOLLOWER_PRICE_NO_ORDER", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and not calls, status)
     status, calls, _ = send({"marketable_bps": 50, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
-    check("G13_CLOSE_DIFF_GUARD_BLOCKS_CLOSE_TOO_FAR_THROUGH_MID",
-          status == "SEND_NOT_ATTEMPTED_CLOSE_ADVERSE_DIFF" and not calls, f"{status} {calls}")
+    check("G13_CLOSE_DIFF_ALERT_DOES_NOT_BLOCK_CLOSE",
+          len(calls) == 1, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
     check("G13_CLOSE_WITHIN_DIFF_SENT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 50}, side="SELL", mid=100.0, sleeve=10.0)
