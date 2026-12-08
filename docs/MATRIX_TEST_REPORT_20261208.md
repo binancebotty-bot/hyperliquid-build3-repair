@@ -1,6 +1,6 @@
 # Matrix test report — 2026-12-08
 
-Baseline: `717de075cf5e6d2b4f5e95f0e60a23bf33501feb` (Graphify basis is stale per task; source searched directly).
+Baseline: tests branch on `717de075cf5e6d2b4f5e95f0e60a23bf33501feb` (Graphify basis is stale per task; source searched directly). Newest-head ORD-002 PASS is separate and is not part of this baseline.
 
 ## Covered rows
 
@@ -114,3 +114,61 @@ All filtered NOT_TESTED rows not listed as covered below are skipped. Most requi
 | PRICE-003 | `_archive/hl_stage2/test_matrix_risk_send.py::test_price_003_approved_marketable_bound_is_encoded_in_order_limit` | PASS | `_send_real` exercises the real ownership gate using seeded proof seams; final order placement is faked and receives an explicit nonzero limit. |
 
 The venv Python was tried first but lacks pytest (`No module named pytest`). The focused RISK-010 run was therefore executed with the installed Python 3.11 pytest launcher (not the specified venv interpreter), using testnet, WebSocket disabled, env file absent, and TMP/TEMP/TMPDIR plus audit under scratch. Exit code 1; the over-tolerance assertion failed because the configured wallet bound was not enforced.
+
+
+## ENG matrix coverage — tests branch on 717de075
+
+This integration is based on the tests branch at `717de075cf5e6d2b4f5e95f0e60a23bf33501feb` for the ENG run. Newest-head ORD-002 PASS results are separate and do not alter this baseline. The ENG ledger below is retained verbatim from the focused scratch run; ENG-011 remains a red failure.
+
+| Row ID | Test file::test | Status | Evidence |
+|---|---|---|---|
+| ENG-INV-01 | — | SKIPPED (process census) | Requires AST/order/import/process census and OS runtime process count, not a sender-path unit test. |
+| ENG-INV-10 | — | SKIPPED (physical testnet settlement) | Requires independent exchange fills/position after real send; final placement is intentionally faked. |
+| ENG-INV-12 | — | SKIPPED (end-to-end lineage) | Requires leader event → planner → exchange settlement proving no unrelated flatten; fake final order cannot establish it. |
+| ENG-SEM-B1 | — | SKIPPED (leader authority lineage) | Requires genuine post-baseline leader event lineage, not a fabricated sender intent. |
+| ENG-SEM-B2 | — | SKIPPED (restart/snapshot authority) | Requires restart and lineage checkpoint semantics beyond sender gate. |
+| ENG-SEM-B3 | — | SKIPPED (exchange truth oracle) | Requires independent follower exchange position truth, not fixture-only state. |
+| ENG-SEM-B4 | — | SKIPPED (adjudication workflow) | Requires divergence surfaced for adjudication; not provable by final-order-faked sender call. |
+| ENG-003 | — | SKIPPED (open decision/end-to-end) | Fixed-mode semantics remain OD-02; row requires a full event-to-settlement run. |
+| ENG-005 | `test_matrix_eng.py::test_eng005_multi_leader_fill_aggregation_is_net_of_real_fills` | PASS | Real ManualLedger fill application nets opposing leaders to zero and preserves +2/-2 sleeves. |
+| ENG-006 | — | SKIPPED (multi-DEX data scope) | Requires all-DEX exchange snapshot/meta data; available send fixture is BTC-only and does not establish HIP-3 scope. |
+| ENG-007 | — | SKIPPED (restart lifecycle) | Requires process restart across send/partial/full/reject/cancel states. |
+| ENG-008 | `test_matrix_eng.py::test_eng008_preexisting_account_exposure_does_not_mint_sleeve` | PASS | Close wire plan with exchange net +7 and no ledger sleeve yields size zero; no ownership minted. |
+| ENG-009 | — | SKIPPED (durable event lineage) | Requires corrupt/missing lineage plus deterministic replay across restart, not sender-only. |
+| ENG-010 | `test_matrix_eng.py::test_eng010_account_net_truth_unavailable_fails_closed_at_send_gate` | PASS | Missing persisted exchange truth denies real `send_if_allowed`; no order placement. |
+| ENG-011 | `test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice` | FAIL (red) | First send returned false in supplied fixture; assertion failed before duplicate-send condition could be established. Finding retained; no gate altered. |
+| ENG-012 | — | SKIPPED (latency measurement) | Requires real WS/poll-to-order-on-wire timing and agreed testnet bound. |
+| ENG-013 | `test_matrix_eng.py::test_eng013_send_audit_attempt_is_written_before_final_placement` | PASS | `_send_real` reached fixture's final placement recorder and recorded an order attempt. |
+| ENG-014 | `test_matrix_eng.py::test_eng014_send_switch_off_prevents_replay_order` | PASS | Real `send_if_allowed` with OFF returns `MASTER_REAL_ORDERS_OFF`, before placement. |
+| ENG-015 | `test_ownership_sleeve_rows.py::main` (ledger flip case) | ALREADY COVERED | Existing test explicitly asserts crossing fill reduces then opens short owned by crossing intent; included suite run PASS. |
+| ENG-016 | `test_ownership_sleeve_rows.py::main` (unowned exposure case) | ALREADY COVERED | Existing test asserts unowned account exposure yields zero close size/no wallet ownership; suite run PASS. |
+| ENG-017 | `test_send_switch_rows_20261208.py::FreshMidAndRiskTests::test_ENG017_missed_entry_rule` | ALREADY COVERED | Existing test exercises adverse-outside-tolerance refusal and better/within-tolerance acceptance; suite run PASS. |
+| ENG-018 | `test_send_switch_rows_20261208.py::LedgerHarnessTests::test_ENG018_opposite_entries_net_flat_both_sleeves_kept` | ALREADY COVERED | Existing test asserts net-flat account plus both sleeves; suite run PASS. |
+| ENG-019 | — | SKIPPED (soak/process performance) | Requires 30-minute busy-leader run, cycle/poll timing, and external fills. |
+| ENG-VAL-01 | — | SKIPPED (identified missing-default site) | Stated legacy/default behavior requires input-ingestion path and numeric boundary suite; not established by available real sender fixture. |
+| ENG-VAL-02 | `test_matrix_eng.py::test_eng_val02_nonfinite_leader_fill_is_not_sendable` | PASS | NaN-sized intent refused by real send gate; no exchange placement. |
+| ENG-VAL-03 | `test_matrix_eng.py::test_eng_val03_malformed_exchange_truth_refuses_send` | PASS | NaN exchange net is refused by real send gate. |
+| ENG-VAL-04 | — | SKIPPED (open decision OD-23) | Margin-table liquidation projection is explicitly conditional on unresolved OD-23 and outside order-send path. |
+
+### ENG execution evidence
+
+Source snapshot report: `C:/Users/wigmore/.hermes/cache/scratch/matrix-out2/eng/REPORT.md`. It records 27 selected NOT_TESTED rows: PASS 7; FAIL 1; ALREADY COVERED 4; SKIPPED 15. Eight new row tests were attempted (7 PASS, 1 FAIL); four covered-row tests were run in the existing fixture suite. No engine files were edited and no tests were weakened.
+
+The source run used `venv/Scripts/python.exe -m pytest -q test_matrix_eng.py` with isolated TMP/TEMP/TMPDIR and audit directory, testnet env, WebSocket disabled. Exit 1: `1 failed, 7 passed in 2.41s`. Raw tail:
+
+```text
+______________ test_eng011_duplicate_intent_does_not_place_twice ______________
+first=gw.send_if_allowed(it)
+assert first[0] and len(fixture.CALLS) == before and (...)
+E assert (False)
+1 failed, 7 passed in 2.41s
+```
+
+Integrated file run: `C:/Users/wigmore/.hermes/hermes-agent/venv/Scripts/python.exe -m pytest -q _archive/hl_stage2/test_matrix_eng.py`. Exit code **1** (`1 failed, 7 passed in 2.98s`); the interpreter had pytest available. `HL_LIVE_ENV_FILE` was unset, `HL_LIVE_WS_ENABLED=0`, testnet selected, and TMP/TEMP/TMPDIR plus `HL_LIVE_AUDIT_DIR` were isolated under scratch. Raw integrated tail:
+
+```text
+>       assert first[0] and len(fixture.CALLS) == before and (not second[0] or 'DUP' in second[1].upper() or 'IN_FLIGHT' in second[1].upper())
+E       assert (False)
+FAILED _archive\\hl_stage2\\test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice
+1 failed, 7 passed in 2.98s
+```
