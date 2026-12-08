@@ -8031,14 +8031,15 @@ class SenderGateway:
                                 "sleeve_tol": 0.0,
                             }
                             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
-                    # Return tolerance-specific status for test assertion
-                    return False, "TOLERANCE_REST_AT_LEADER", {
-                        "exchange_response": response, "oid": oid, "limit_px": limit_px, "wire_size": wire_size,
-                        "copy_notional": abs(wire_size * limit_px), "exchange_called": True, "error": parsed_error, "timing": timing,
-                        "reject_category": "", "terminal_state": "TOLERANCE_REST_AT_LEADER",
-                        "operator_action": "MONITOR_TOLERANCE_REST", "order_type": "REAL_GTC_TOLERANCE_REST",
-                        "reduce_only_sent": use_reduce_only,
-                        "notes": f"close outside tolerance not profitable; rested GTC at leader price {limit_px}"}
+                    if ok and status == "ORDER_RESTING" and oid:
+                        # Return tolerance-specific status only for a registered resting close.
+                        return False, "TOLERANCE_REST_AT_LEADER", {
+                            "exchange_response": response, "oid": oid, "limit_px": limit_px, "wire_size": wire_size,
+                            "copy_notional": abs(wire_size * limit_px), "exchange_called": True, "error": parsed_error, "timing": timing,
+                            "reject_category": "", "terminal_state": "TOLERANCE_REST_AT_LEADER",
+                            "operator_action": "MONITOR_TOLERANCE_REST", "order_type": "REAL_GTC_TOLERANCE_REST",
+                            "reduce_only_sent": use_reduce_only,
+                            "notes": f"close outside tolerance not profitable; rested GTC at leader price {limit_px}"}
                 else:
                     return self._resting_entry_result(
                         intent, sdk_coin, response, limit_px, wire_size, timing, missed,

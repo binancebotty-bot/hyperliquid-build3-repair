@@ -183,3 +183,27 @@ def test_stale_standing_close_escalates_once_and_remains_reserved(monkeypatch):
     assert len(rows) == 1, rows
     assert "s-tol" in gw._standing_closes
     assert len(after_second) == len(after_first)
+
+
+def test_rejected_tolerance_gtc_falls_through_to_close_recovery():
+    gw = gateway(tolerance_pct=1.0, held=1.0, entry=100.0)
+    calls = []
+    gw._place_order = lambda exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, *a, **k: (
+        calls.append(dict(tif=tif, px=limit_px)) or
+        {"status": "ok", "response": {"data": {"statuses": [{"error": "order rejected"}]}}}
+    )
+    old = c.follower_mid
+    c.follower_mid = lambda coin: 90.0
+    try:
+        result = gw.send_if_allowed(intent())
+    finally:
+        c.follower_mid = old
+    ok, status = result[:2]
+    assert len(calls) == 1 and calls[0]["tif"] == "Gtc" and calls[0]["px"] == 100.0, calls
+    assert not ok and status != "TOLERANCE_REST_AT_LEADER", result
+    assert "s-tol" not in gw._standing_closes
+    rows = c.read_csv_rows(c.RECONCILIATION_CSV)
+    failures = [row for row in rows if row.get("event") == "EXIT_RECOVERY"
+                and row.get("status") == "EXIT_RECOVERY_REQUIRED"
+                and row.get("intent_id") == "i-tol"]
+    assert failures and failures[-1].get("action") == "CRITICAL_CLOSE_FAILURE", failures
