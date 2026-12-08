@@ -66,7 +66,9 @@ def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
     # Explicit entry basis enables the profitable-close case.
     sleeve["entry_price"] = entry
     led._recompute_net(led.data)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    assert gw._standing_closes == {}
     fake = FakeExchange()
     gw._resolve_coin = lambda coin: dict(RESOLVED_BTC)
     gw._get_exchange_client = lambda *a, **k: fake
@@ -122,6 +124,37 @@ def test_underwater_close_outside_tolerance_rests_and_reconciles():
     assert gw._standing_closes, "expected standing close registry _standing_closes"
     # AuditLogWriter stores reconciliation via its configured audit path; status is the fallback assertion.
     assert "TOLERANCE" in status.upper() or "RECOVERY" in status.upper(), status
+
+def test_duplicate_rest_is_not_placed_twice():
+    gw = gateway(tolerance_pct=1.0, held=2.0, entry=100.0)
+    old = c.follower_mid
+    c.follower_mid = lambda coin: 90.0
+    CALLS.clear()
+    try:
+        first_ok, first_status = gw.send_if_allowed(intent())
+        assert not first_ok and len(CALLS) == 1, (first_status, CALLS)
+        assert CALLS[0]["tif"].lower() == "gtc" and CALLS[0]["px"] == 100.0, (first_status, CALLS)
+        assert gw._standing_closes.get("s-tol"), gw._standing_closes
+        original_oid = gw._standing_closes["s-tol"]["oid"]
+        assert original_oid == "1001", gw._standing_closes
+        # Keep the real rest live when the second close tries to withdraw it.
+        exchange, _ = gw._exchange_client_for_coin("BTC")
+        exchange.cancel = lambda coin, oid: {"status": "error", "response": {"data": {"statuses": [{"error": "cancel unavailable"}]}}}
+
+        audit_path = c.RECONCILIATION_CSV
+        before = len(c.read_csv_rows(audit_path))
+        calls_before = len(CALLS)
+        second_ok, second_reason = gw.send_if_allowed(intent(size=1.5))
+        assert len(CALLS) == calls_before, (second_reason, CALLS)
+        assert second_ok is False and second_reason == "TOLERANCE_REST_ALREADY_ACTIVE", (second_ok, second_reason)
+        rows = c.read_csv_rows(audit_path)[before:]
+        duplicate_rows = [row for row in rows if row.get("event") == "CLOSE_TOLERANCE"
+                          and row.get("status") == "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST"]
+        assert len(duplicate_rows) == 1, rows
+        sleeve_rows = [row for sleeve, row in gw._standing_closes.items() if sleeve == "s-tol"]
+        assert len(sleeve_rows) == 1 and sleeve_rows[0].get("oid") == original_oid, gw._standing_closes
+    finally:
+        c.follower_mid = old
 
 def _seed_standing_close(gw, *, placed_ms=None):
     gw._standing_closes["s-tol"] = {
@@ -207,3 +240,74 @@ def test_rejected_tolerance_gtc_falls_through_to_close_recovery():
                 and row.get("status") == "EXIT_RECOVERY_REQUIRED"
                 and row.get("intent_id") == "i-tol"]
     assert failures and failures[-1].get("action") == "CRITICAL_CLOSE_FAILURE", failures
+
+
+def _repeat_alert_rows(gw, monkeypatch):
+    audit_path = c.RECONCILIATION_CSV
+    before = len(c.read_csv_rows(audit_path))
+    gw.escalate_stale_closes()
+    rows = c.read_csv_rows(audit_path)[before:]
+    return [r for r in rows if r.get("event") == "CLOSE_FAULT"
+            and r.get("status") == "MANUAL_REVIEW"
+            and r.get("exchange_order_id") == "1001"]
+
+def test_standing_close_alert_repeats_after_31_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 1_860_000}
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
+
+def test_standing_close_alert_does_not_repeat_after_5_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 300_000}
+    assert _repeat_alert_rows(gw, monkeypatch) == []
+
+    assert "s-tol" in gw._standing_closes
+
+def test_standing_close_alert_repeats_again_after_another_31_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 4_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 1_860_000}
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    gw._close_fault_last_alert_ms["1001"] = c.utc_now_ms() - 1_860_000
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
+
+
+def test_standing_close_alert_timestamp_survives_restart(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, dict(gw._standing_closes))
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
+    saved = c.load_json(c.STANDING_CLOSES_FILE, {})
+    assert saved["s-tol"].get("last_alert_ms"), saved
+
+    fresh_seed = gateway(held=1.0)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    fresh = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), fresh_seed.ledger)
+    assert fresh._standing_closes["s-tol"].get("last_alert_ms") == saved["s-tol"]["last_alert_ms"]
+    assert _repeat_alert_rows(fresh, monkeypatch) == []
+    assert "s-tol" in fresh._standing_closes
+
+    saved["s-tol"]["last_alert_ms"] = c.utc_now_ms() - 1_860_000
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    stale_seed = gateway(held=1.0)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    stale = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), stale_seed.ledger)
+    assert len(_repeat_alert_rows(stale, monkeypatch)) == 1
+    assert "s-tol" in stale._standing_closes
+

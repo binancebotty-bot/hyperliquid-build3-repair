@@ -7371,22 +7371,37 @@ class SenderGateway:
                 and (not key or canonical_coin_key(r.get("coin")) == key)]
 
     def escalate_stale_closes(self) -> int:
-        """Each stale standing close is escalated once: a CRITICAL MANUAL_REVIEW row. While it stands, adds on that coin
-        are blocked (see _close_fault_block). Returns the number newly escalated."""
+        """Escalate overdue standing closes and repeat alerts at the configured interval."""
         done = self.__dict__.setdefault("_close_fault_alerted", set())
+        last_alert = self.__dict__.setdefault("_close_fault_last_alert_ms", {})
+        repeat_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC"), 1800.0)) * 1000)
         fresh = 0
+        emitted = False
         for row in self._close_fault_rows():
             oid = str(row.get("oid") or "")
-            if oid in done:
+            now = utc_now_ms()
+            previous = int(fnum(last_alert.get(oid, row.get("last_alert_ms", 0)), 0))
+            repeated = oid in done or previous > 0
+            if repeated and (repeat_ms <= 0 or now - previous < repeat_ms):
                 continue
             done.add(oid)
+            last_alert[oid] = now
+            with self._resting_lock:
+                for standing in self._standing_closes.values():
+                    if str(standing.get("oid") or "") == oid:
+                        standing["last_alert_ms"] = now
             fresh += 1
+            rested_sec = (now - int(fnum(row.get("placed_ms"), 0))) / 1000
             self.audit.append_reconciliation(
                 "CLOSE_FAULT", "MANUAL_REVIEW", leader_wallet=str(row.get("wallet") or ""), coin=str(row.get("coin") or ""),
                 intent_id=str(row.get("intent_id") or ""), exchange_order_id=oid,
                 action="CRITICAL_CLOSE_RESTING_TOO_LONG", reject_category="CLOSE_FAULT", terminal_state="MANUAL_REVIEW",
-                notes=(f"severity=CRITICAL; close oid={oid} {row.get('side')} {row.get('size')} resting "
-                       f"{(utc_now_ms() - int(fnum(row.get('placed_ms'), 0))) / 1000:.0f}s; adds on this coin are blocked"))
+                notes=(f"severity=CRITICAL; close oid={oid} {row.get('side')} {row.get('size')} "
+                       f"{'repeat alert; ' if repeated else ''}resting {rested_sec:.0f}s; adds on this coin are blocked"))
+            emitted = True
+        if emitted:
+            with self._resting_lock:
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
         return fresh
 
     def _close_fault_block(self, intent: Intent) -> str:
