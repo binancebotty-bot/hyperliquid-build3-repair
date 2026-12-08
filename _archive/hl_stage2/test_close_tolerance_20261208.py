@@ -5,11 +5,6 @@ It stubs _pre_exchange_asset_safety, _pre_send_ownership_gate, and
 _validate_final_wire_order permissively, and replaces _place_order with a recorder.
 Those gates are therefore NOT under test here. Tolerance behavior is exercised
 through send_if_allowed/_send_real, including the real close pricing/recovery path.
-
-The leader-close resting-resolution test is an explicit xfail until an existing
-leader-close resolution entry point can be driven from this fixture: this base
-has no discovered call matching the missed-entry resolver contract. Do not treat
-that xfail as coverage or silently skip it.
 """
 import os
 import sys
@@ -128,7 +123,50 @@ def test_underwater_close_outside_tolerance_rests_and_reconciles():
     # AuditLogWriter stores reconciliation via its configured audit path; status is the fallback assertion.
     assert "TOLERANCE" in status.upper() or "RECOVERY" in status.upper(), status
 
-import pytest
-@pytest.mark.xfail(reason="No existing leader-close resting-resolution entry point could be exercised from this fixture on base; implementation lane must wire the missed-entry resolution path and replace this explicit failure with behavioral coverage.", strict=True)
-def test_standing_close_resolves_on_leader_close_partial_fill_is_owed():
-    pytest.fail("UNIMPLEMENTED TEST CONTRACT: drive the existing missed-entry leader-close resolver; cancel standing close; verify only filled quantity is removed and the sleeve-capped remainder is sent/resting")
+def _seed_standing_close(gw, *, placed_ms=None):
+    gw._standing_closes["s-tol"] = {
+        "oid": "stand-1", "sdk_coin": "BTC", "side": "SELL", "size": 1.0,
+        "placed_ms": c.utc_now_ms() if placed_ms is None else placed_ms,
+        "wallet": LEADER, "coin": "BTC", "intent_id": "i-tol",
+    }
+
+def test_standing_close_resolves_on_leader_close_partial_fill_is_owed(monkeypatch):
+    gw = gateway(held=1.0)
+    fake = FakeExchange()
+    calls = []
+    cancel = fake.cancel
+    fake.cancel = lambda coin, oid: (calls.append((coin, oid)) or cancel(coin, oid))
+    _seed_standing_close(gw)
+
+    wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
+    assert calls == [("BTC", "stand-1")]
+    assert "s-tol" not in gw._standing_closes
+    assert result is None
+    assert wire_size == 1.0
+
+    _seed_standing_close(gw)
+    gw._standing_filled_size = lambda oid, size: 0.4
+    wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
+    assert result is None
+    assert wire_size == 0.6
+    assert "s-tol" not in gw._standing_closes
+
+def test_stale_standing_close_escalates_once_and_remains_reserved(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 200_000)
+    audit_path = c.RECONCILIATION_CSV
+    before = len(c.read_csv_rows(audit_path))
+
+    gw.escalate_stale_closes()
+    after_first = c.read_csv_rows(audit_path)
+    gw.escalate_stale_closes()
+    after_second = c.read_csv_rows(audit_path)
+
+    rows = [row for row in after_second[before:]
+            if row.get("event") == "CLOSE_FAULT"
+            and row.get("status") == "MANUAL_REVIEW"
+            and row.get("exchange_order_id") == "stand-1"]
+    assert len(rows) == 1, rows
+    assert "s-tol" in gw._standing_closes
+    assert len(after_second) == len(after_first)
