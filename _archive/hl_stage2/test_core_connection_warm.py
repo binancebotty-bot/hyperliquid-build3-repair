@@ -31,6 +31,12 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 SEEN_PORTS: set = set()  # client ports the server saw: one per TCP connection
 
 
+import threading as _threading
+# Triage C: warm() starts 4 threads; without this barrier a fast reply lets a later thread reuse the first connection,
+# so the count of 'connections opened' depended on timing. Hold each request until 4 are in flight (timeout keeps it safe).
+_WARM_BARRIER = _threading.Barrier(4)
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -38,6 +44,10 @@ class _Handler(BaseHTTPRequestHandler):
         SEEN_PORTS.add(self.client_address[1])
         n = int(self.headers.get("Content-Length", 0))
         self.rfile.read(n)
+        try:
+            _WARM_BARRIER.wait(timeout=2)
+        except _threading.BrokenBarrierError:
+            _WARM_BARRIER.reset()
         body = b'{"ok":true}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
