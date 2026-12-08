@@ -95,6 +95,23 @@ def main() -> None:
         check("OTHER_LEADER_NOT_ALARMED_%s" % tag,
               not any((b.get("leader_wallet") or "") == other.lower() for b in breaches))
 
+    # ---- banner half: the real audit writer feeds the integrity status the banner is drawn from ----
+    real_ledger = c.ManualLedger(path=tmp / "banner.json")
+    seed(real_ledger, LEADER_A, -1.0)
+    real_matcher = c.CopyFillMatcher(real_ledger, c.AuditLogWriter())
+    book(real_matcher, real_ledger, intent("imp-banner", LEADER_A, "SELL", 1.0, True),
+         {"side": "SELL", "size": 1.0, "price": 100.0, "copy_fill_id": "impossible-banner"})
+    try:
+        status = c.build_live_integrity_status()
+        banner = status.get("status")
+        banner_detail = str(status.get("counts", {}))[:200]
+    except Exception as exc:  # a status build that raises must not pass the check
+        banner, banner_detail = "EXCEPTION", repr(exc)
+    # RED alone is not evidence: a clean audit dir is already RED (audit proof missing). The banner must name the breach.
+    names_breach = "OWNERSHIP_GATE_FILL_BOOKING_BREACH" in str(status) if banner != "EXCEPTION" else False
+    check("BANNER_RED_AND_NAMES_THE_BREACH_AFTER_IMPOSSIBLE_BOOKING", banner == "RED" and names_breach,
+          "banner=%s names_breach=%s %s" % (banner, names_breach, banner_detail))
+
     # ---- a clean booking raises nothing and adds no measurable send-path cost ----
     ledger = c.ManualLedger(path=tmp / "clean.json")
     audit = Audit()
