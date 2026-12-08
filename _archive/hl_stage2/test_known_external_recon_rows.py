@@ -6,6 +6,7 @@ import os, sys, json, tempfile, pathlib, subprocess
 def _run() -> int:
     audit = pathlib.Path(tempfile.mkdtemp(prefix="known_recon_"))
     os.environ["HL_LIVE_AUDIT_DIR"] = str(audit)
+    os.environ["HL_LIVE_CONFIG_FILE"] = str(audit / "live_config.json")  # D4: config path is explicit
     os.environ.setdefault("HL_FOLLOWER_NETWORK", "testnet")
     os.environ.setdefault("HL_LEADER_NETWORK", "mainnet")
     here = pathlib.Path(__file__).resolve().parent
