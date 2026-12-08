@@ -166,6 +166,7 @@ def main() -> None:
     print("RESULT::END_OF_NEW_BEHAVIOUR_TESTS")
     passed = sum(1 for _, ok in RESULTS if ok)
     print("TOTAL=%d PASSED=%d FAILED=%d" % (len(RESULTS), passed, len(RESULTS) - passed))
+    sys.exit(0 if passed == len(RESULTS) else 1)
 
 
 if __name__ == "__main__":
