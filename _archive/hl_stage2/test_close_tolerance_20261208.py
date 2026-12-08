@@ -207,3 +207,44 @@ def test_rejected_tolerance_gtc_falls_through_to_close_recovery():
                 and row.get("status") == "EXIT_RECOVERY_REQUIRED"
                 and row.get("intent_id") == "i-tol"]
     assert failures and failures[-1].get("action") == "CRITICAL_CLOSE_FAILURE", failures
+
+
+def _repeat_alert_rows(gw, monkeypatch):
+    audit_path = c.RECONCILIATION_CSV
+    before = len(c.read_csv_rows(audit_path))
+    gw.escalate_stale_closes()
+    rows = c.read_csv_rows(audit_path)[before:]
+    return [r for r in rows if r.get("event") == "CLOSE_FAULT"
+            and r.get("status") == "MANUAL_REVIEW"
+            and r.get("exchange_order_id") == "1001"]
+
+def test_standing_close_alert_repeats_after_31_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 1_860_000}
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
+
+def test_standing_close_alert_does_not_repeat_after_5_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 300_000}
+    assert _repeat_alert_rows(gw, monkeypatch) == []
+
+def test_standing_close_alert_repeats_again_after_another_31_minutes(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 4_000_000)
+    gw._close_fault_alerted = {"1001"}
+    gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 1_860_000}
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    gw._close_fault_last_alert_ms["1001"] = c.utc_now_ms() - 1_860_000
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
