@@ -69,7 +69,7 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(**gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": gc, "wallets": {
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON", **gc}, "wallets": {
             LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 
     seq = [0]
@@ -113,7 +113,7 @@ def main() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def gateway(fake):
-        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger=c.ManualLedger(path=tmp / "gw_ledger.json"))
         gw._resolve_coin = lambda coin: dict(resolved)
         gw._get_exchange_client = lambda *a, **k: fake
         gw._exchange_client_has_symbol = lambda *a, **k: True
