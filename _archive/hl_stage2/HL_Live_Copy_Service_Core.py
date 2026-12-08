@@ -6989,7 +6989,13 @@ class SenderGateway:
             drain = float(timing.get("owed_drain") or 0.0) if isinstance(timing, dict) else 0.0
             sent = min(drain, float(filled or 0.0))
             if sent > POSITION_EPSILON:
-                self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, sent)
+                entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
+                if entry:
+                    owed = float(entry["owed"])
+                    if entry.get("held") and entry.get("sleeve_after") is not None:
+                        remaining = max(0.0, min(owed, abs(self._sleeve_now(intent))) - sent)
+                        sent = owed - remaining
+                    self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, sent)
         except Exception as exc:
             log_error("owed_settle", exc)
 

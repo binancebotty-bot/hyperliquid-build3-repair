@@ -1,0 +1,28 @@
+
+=== _archive/hl_stage2/test_core_switch_states.py ===
+RESULT::S0_THREE_STATE_SWITCH_RECOGNISED_PASS
+RESULT::S1_EXPLICIT_SEND_MODE_CONTROLS_SWITCH_PASS
+RESULT::S2_SEND_MODE_OFF_SENDS_NOTHING_PASS
+RESULT::S4_CLOSE_BLOCKS_ENTRY_PASS
+RESULT::S5_CLOSE_BLOCKS_ADD_PASS
+RESULT::S6_CLOSE_SENDS_REDUCTIONS_ONLY_PASS
+RESULT::S8_SEND_MODE_ON_SENDS_ALL_PASS
+RESULT::S9_RESTING_ENTRY_LIMITS_WITHDRAWN_ON_CLOSE_PASS
+RESULT::S10_UI_READS_SEND_MODE_PASS
+TOTAL=9 FAILED=0
+EXIT_CODE=0
+
+=== _archive/hl_stage2/test_close_reservation_release_20261208.py ===
+..                                                                       [100%]
+2 passed in 0.33s
+EXIT_CODE=0
+
+=== _archive/hl_stage2/test_close_reservation_lifecycle_20261208.py ===
+.............                                                            [100%]
+13 passed in 0.44s
+EXIT_CODE=0
+
+=== _archive/hl_stage2/test_close_held_no_ownership.py ===
+.                                                                        [100%]
+1 passed in 0.35s
+EXIT_CODE=0
