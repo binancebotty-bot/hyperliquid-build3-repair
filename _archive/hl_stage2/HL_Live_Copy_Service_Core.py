@@ -213,6 +213,8 @@ def _follower_dex_names() -> Optional[set]:
     "follower positions unavailable" (outage tests Q8-Q16: zero copies). The refresh never blocks a reader."""
 
     cache, now = _FOLLOWER_DEX_NAMES, utc_now_ms()
+    if EXPOSURE_FETCHER is not None:
+        return cache["names"]
     if now - cache["ms"] <= (300000 if cache["names"] is not None else 30000):
         return cache["names"]
     if not _FOLLOWER_DEX_LOCK.acquire(blocking=False):
@@ -221,7 +223,7 @@ def _follower_dex_names() -> Optional[set]:
         res = _XNET.list_perp_dexes(fetcher=EXPOSURE_FETCHER or MIDS_FETCHER, info_url=HL_INFO_URL, timeout=HTTP_TIMEOUT_SEC)
         cache["ms"] = utc_now_ms()
         got = {str(d).strip().lower() for d in res.get("dexes", []) if str(d).strip()} if res.get("ok") else set()
-        if res.get("ok"):
+        if res.get("ok") and got:
             cache["names"] = got
         else:
             cache["names"] = None
@@ -240,8 +242,6 @@ def follower_dex_scope() -> List[str]:
     Testnet lists hundreds of DEXes; reading all of them every few seconds cannot keep prices fresh,
     so the rest are covered by the slow full sweep, which adds any DEX the follower holds."""
     known = _follower_dex_names()
-    if known is None:
-        return []
     names = {n.strip().lower() for n in str(os.getenv("HL_FOLLOWER_DEXES") or "").split(",") if n.strip()}
     learned = set(_LEARNED_DEXES)
     if known is not None:  # a learned DEX the follower network does not have cannot hold a position there: leave it out
