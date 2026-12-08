@@ -58,16 +58,14 @@ def make_sender(sleeve=0.0, exchange=0.0):
 
 
 def consume(monkeypatch_sender, rows=None, fills=None, reconciliation=None):
-    original_recovery = engine.send_attempt_recovery_rows
     original_fills = engine.read_csv_rows
     original_audit = engine.iter_audit_history
-    engine.send_attempt_recovery_rows = lambda: list(rows if rows is not None else RETRIES)
+    retries = rows if rows is not None else RETRIES
     engine.read_csv_rows = lambda _path: list(fills if fills is not None else [FILL])
-    engine.iter_audit_history = lambda _path: list(reconciliation or [])
+    engine.iter_audit_history = lambda _path: list(retries) + list(reconciliation or [])
     try:
         monkeypatch_sender._consume_close_retry_rows()
     finally:
-        engine.send_attempt_recovery_rows = original_recovery
         engine.read_csv_rows = original_fills
         engine.iter_audit_history = original_audit
 
@@ -103,11 +101,11 @@ def nonflat_sleeve_appends_none():
 def second_run_appends_nothing():
     sender = make_sender()
     consume(sender)
+    before = len(sender.audit.rows)
     consumers = [{"action": "CLOSE_RETRY_CONSUMED", "terminal_state": "CLOSE_RETRY_CONSUMED",
                   "intent_id": retry["intent_id"]} for retry in RETRIES]
     consume(sender, reconciliation=consumers)
-    rows = [row for _args, row in sender.audit.rows if row.get("action") == "CLOSE_RETRY_CONSUMED"]
-    assert len(rows) == len(RETRIES), f"second run duplicated consumer row: {rows}"
+    assert len(sender.audit.rows) == before, f"second run appended rows: {sender.audit.rows[before:]}"
 
 
 failed = 0
