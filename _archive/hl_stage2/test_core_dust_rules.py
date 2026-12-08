@@ -45,10 +45,10 @@ check("C_SUBMIN_PARTIAL_EXIT_HELD_AS_PENDING_CLOSE", ok is False and ts == "PEND
 # (d) sub-min EXIT that closes the WHOLE account position: sent
 ok, ts = gate(gw(tiny), intent("EXIT", "SELL", tiny), tiny)
 check("D_SUBMIN_WHOLE_POSITION_CLOSE_SENT", ok is True, (ok, ts))
-# (e) same but the ledger disagrees with the exchange: blocked (not provably whole)
+# (e) same but the ledger disagrees with the exchange: NOT sent; held as a pending close, never dropped (12-05 ruling, ec53b5e3)
 g = gw(tiny); g.ledger.coin_net = lambda k: tiny * 3
 ok, ts = gate(g, intent("EXIT", "SELL", tiny), tiny)
-check("E_LEDGER_EXCHANGE_DISAGREE_BLOCKED", ok is False and ts == "DUST_BELOW_MIN_NOTIONAL", (ok, ts))
+check("E_LEDGER_EXCHANGE_DISAGREE_HELD_NOT_SENT", ok is False and ts == "PENDING_CLOSE_DEFERRED", (ok, ts))
 # (f) a sub-min close on the wrong side (would flip / open): blocked
 ok, ts = gate(gw(tiny), intent("EXIT", "BUY", tiny), tiny)
 check("F_WRONG_SIDE_NEVER_A_DUST_CLOSE", ok is False, (ok, ts))
