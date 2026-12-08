@@ -106,12 +106,12 @@ g = setup("BTC", 0.0)
 ok, ts = gate(g, intent("BTC", "EXIT", "SELL", tiny), tiny)
 check("T5_FLAT_SLEEVE_CLOSE_NEVER_OPENS", ok is False and abs(g.pending_close.balance(A, "BTC")) < 1e-12, (ok, ts))
 
-# T6: the merged close is capped at OUR sleeve, not only the account net: a sleeve of 0.2 carries the 0.1 lot, a sleeve of 0.05 does not
+# T6: the merged close is capped at OUR sleeve, not only the account net: a 0.2 sleeve carries at most two 0.1 lots; a 0.05 sleeve carries neither
 g = setup("BTC", -15.0, sleeve=-0.2)
-for _ in range(3):
+for _ in range(7):
     gate(g, intent("BTC", "EXIT", "BUY", s), s)
 merged, consumed = g._merge_pending_close(intent("BTC", "EXIT", "BUY", s), s, 4, PX, {})
-check("T6_SLEEVE_ROOM_CARRIES_THE_LOT", consumed > 0 and merged <= 0.2 + 1e-9, (merged, consumed))
+check("T6_SLEEVE_CAP_IS_TWO_LOTS", consumed > 0 and abs(merged - 0.2) < 1e-9, (merged, consumed))
 g = setup("BTC", -15.0, sleeve=-0.05)
 for _ in range(3):
     gate(g, intent("BTC", "EXIT", "BUY", s), s)

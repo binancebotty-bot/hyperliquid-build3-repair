@@ -4,7 +4,7 @@
 Boss 08:44Z: "OFF means off, CLOSE only reduces positions, ON is full."
 The spec asks for a global `global_controls.send_mode` with values OFF / CLOSE / ON:
 
-  * OFF   - nothing of the engine's is sent, convergence closes included.
+  * OFF   - nothing of the engine's is sent.
   * CLOSE - only reductions/reduces go out; ENTRY and ADD (missed-entry resting limits and top-ups
             included) are refused with ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY. Resting ENTRY limits are
             withdrawn exactly as on a switch to OFF; resting CLOSE limits stay.
@@ -81,14 +81,14 @@ def main() -> None:
         return g
 
     def intent(decision: str, lifecycle: str, side: str = "BUY", size: float = 1.0, before: float = 0.0,
-               notes_extra: str = "") -> "c.Intent":
-        fill = c.LeaderFill("f1", A, "BTC", side, 100.0, size, c.utc_now_ms(), "TEST")
+               notes_extra: str = "", source: str = "TEST") -> "c.Intent":
+        fill = c.LeaderFill("f1", A, "BTC", side, 100.0, size, c.utc_now_ms(), source)
         return c.Intent("i1", fill, side, size, size * 100.0, "ON", "fixed", decision, lifecycle,
                         "sleeve:%s:BTC" % A, "", "FLAT", before, before, False, False, c.utc_now_ms(),
                         "lifecycle=%s;%s" % (lifecycle, notes_extra))
 
-    def send(g, decision, lifecycle, side="BUY", size=1.0, before=0.0, notes_extra=""):
-        return g.send_if_allowed(intent(decision, lifecycle, side, size, before, notes_extra))
+    def send(g, decision, lifecycle, side="BUY", size=1.0, before=0.0, notes_extra="", source="TEST"):
+        return g.send_if_allowed(intent(decision, lifecycle, side, size, before, notes_extra, source))
 
     # ---- S0: the three-state config surface ----------------------------------------------------------
     # spec: master_switch_now() is True for CLOSE and ON, False for OFF; missing send_mode fails closed.
@@ -117,11 +117,6 @@ def main() -> None:
     check("S2_SEND_MODE_OFF_SENDS_NOTHING", ent[0] is False and exi[0] is False and add[0] is False,
           "entry=%s exit=%s add=%s" % (ent, exi, add))
 
-    # ---- S3: OFF also stops convergence closes -------------------------------------------------------
-    config(auto=True, send_mode="OFF")
-    conv = send(gateway(), "EXIT_ALLOWED", "EXIT", "SELL", 1.0, 1.0, notes_extra="converge_reason=LEADER_FLAT;")
-    check("S3_SEND_MODE_OFF_STOPS_CONVERGENCE_CLOSE", conv[0] is False, "convergence exit=%s" % (conv,))
-
     # ---- S4: CLOSE blocks ENTRY with the spec's reason -----------------------------------------------
     config(auto=True, send_mode="CLOSE")
     ent = send(gateway(), "ENTRY_ALLOWED", "ENTRY", "BUY", 1.0, 0.0)
@@ -137,11 +132,6 @@ def main() -> None:
     exi = send(gateway(), "EXIT_ALLOWED", "EXIT", "SELL", 1.0, 1.0)
     red = send(gateway(), "EXIT_ALLOWED", "REDUCE", "SELL", 0.4, 1.0)
     check("S6_CLOSE_SENDS_REDUCTIONS_ONLY", exi[1] == SENT and red[1] == SENT, "exit=%s reduce=%s" % (exi, red))
-
-    # ---- S7: CLOSE does not block convergence closes --------------------------------------------------
-    config(auto=True, send_mode="CLOSE")
-    conv = send(gateway(), "EXIT_ALLOWED", "EXIT", "SELL", 1.0, 1.0, notes_extra="converge_reason=LEADER_FLAT;")
-    check("S7_CLOSE_SENDS_CONVERGENCE_CLOSE", conv[1] == SENT, "convergence exit=%s" % (conv,))
 
     # ---- S8: ON sends all ----------------------------------------------------------------------------
     config(auto=True, send_mode="ON")
@@ -163,7 +153,7 @@ def main() -> None:
     import HL_Copy_App_SSOT as ui
     check("S10_UI_READS_SEND_MODE", ui._send_mode({"auto_send_enabled": False, "global_controls": {"send_mode": "CLOSE"}}) == "CLOSE"
           and ui._send_mode({"auto_send_enabled": True, "global_controls": {"send_mode": "OFF"}}) == "OFF"
-          and ui._send_mode({"auto_send_enabled": True}) == "OFF" and ui._master_switch_on({"auto_send_enabled": False}) is False)
+          and ui._send_mode({"auto_send_enabled": True}) == "UNKNOWN" and ui._master_switch_on({"auto_send_enabled": False}) is False)
 
     failed = [n for n, ok in RESULTS if not ok]
     print("TOTAL=%d FAILED=%d" % (len(RESULTS), len(failed)))

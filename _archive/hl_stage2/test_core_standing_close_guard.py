@@ -1,6 +1,6 @@
 """Standing recovery closes are not reduce-only; the guard cancels one whose target, sleeve or account changed, or that is old.
 Run (from _archive/hl_stage2): HL_LIVE_ENV_FILE=/nonexistent python -u test_core_standing_close_guard.py"""
-import os, sys, tempfile, threading, time
+import csv, os, sys, tempfile, threading, time
 from pathlib import Path
 from types import SimpleNamespace
 tmp = Path(tempfile.mkdtemp(prefix="sg_"))
@@ -69,7 +69,7 @@ check("FAILED_RECOVERY_CANCEL_DOES_NOT_BLOCK_CLOSE",
 n, can, _ = guard(base, gmode="CLOSE")
 check("HEADER_CLOSE_ONLY_DOES_NOT_CANCEL_A_STANDING_CLOSE", n == 0 and not can)
 n, can, left = guard(dict(base, reduce_only=True), age_ms=10 ** 9)
-check("REDUCE_ONLY_ROWS_ARE_LEFT_ALONE", n == 0 and not can)
+check("REDUCE_ONLY_ROWS_ARE_STILL_CANCELLED_WHEN_STALE", n == 1 and can == ["7"] and "s1" not in left)
 n, can, left = guard(dict(base, sleeve_signed=10.0, sleeve_tol=3.0), sleeve=7.0)
 check("SLEEVE_MAY_SHRINK_BY_THE_UNSEEN_PART_FILL", n == 0, str((n, can)))
 n, can, left = guard(dict(base, sleeve_signed=10.0, sleeve_tol=3.0), sleeve=5.0)
@@ -80,16 +80,27 @@ check("SLEEVE_FLIPPING_CANCELS", n == 1)
 # plan: ledger may lag. Boss 30 Nov 12:50Z (line 9, final): the owned size, not clamped to the exchange net, not reduce-only;
 # only a flat readable net sends nothing. (Was: sized from the exchange alone, reduce-only inside the net.)
 def plan(side, size, ex, lag, mode="ON", min_ok=lambda s: True, intent_size=None):
-    me = SimpleNamespace(ledger=Ledger(0, 0), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: "ON"))
-    me._reduce_only_for_intent = lambda i: True
-    me._fresh_exchange_net = lambda coin: ex
-    me._floor_wire_size = lambda s, d: round(s, d)
-    me._sleeve_now = lambda i: 1.0
-    me.owed = SimpleNamespace(clear=lambda *a: None)
-    me._with_owed_drain = lambda i, e, ns, sz, t: ns
-    intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xw", coin="BTC"), copy_side=side,
-                             copy_size=size if intent_size is None else intent_size)
-    return c.SenderGateway._close_wire_plan(me, intent, size, 3, min_ok, None, lag)
+    with tempfile.TemporaryDirectory(prefix="standing_lag_owned_") as tmp:
+        fills_path = Path(tmp) / "live_fills.csv"
+        with fills_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=c.LIVE_FILL_FIELDS)
+            writer.writeheader()
+            writer.writerow({"leader_wallet": "0xw", "coin": "BTC", "side": "BUY", "fill_size": "6.0"})
+        old_path = c.LIVE_FILLS_CSV
+        c.LIVE_FILLS_CSV = fills_path
+        try:
+            me = SimpleNamespace(ledger=Ledger(0, 0), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: "ON"))
+            me._reduce_only_for_intent = lambda i: True
+            me._fresh_exchange_net = lambda coin: ex
+            me._floor_wire_size = lambda s, d: round(s, d)
+            me._sleeve_now = lambda i: 1.0
+            me.owed = SimpleNamespace(clear=lambda *a: None)
+            me._with_owed_drain = lambda i, e, ns, sz, t: ns
+            intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xw", coin="BTC", side="SELL"), copy_side=side,
+                                     copy_size=size if intent_size is None else intent_size)
+            return c.SenderGateway._close_wire_plan(me, intent, size, 3, min_ok, None, lag)
+        finally:
+            c.LIVE_FILLS_CSV = old_path
 check("LAG_SIZES_FROM_OWNED_NOT_EXCHANGE", plan("SELL", 6.0, 4.0, True) == (False, 6.0, ""))
 check("LAG_NOTHING_TO_CLOSE_SKIPS", plan("SELL", 6.0, 0.0, True)[1] == 0.0 and plan("SELL", 6.0, -3.0, True)[1] == 6.0)
 check("ZERO_REMAINDER_IS_NOT_REEXPANDED", plan("SELL", 0.0, 4.0, True, intent_size=6.0)[1] == 0.0)
