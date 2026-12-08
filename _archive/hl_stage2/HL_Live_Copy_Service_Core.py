@@ -3973,6 +3973,11 @@ class ManualLedger:
                     log_error("close_reservation_expired", RuntimeError(
                         f"RED: close {expired_id} for {reservation.get('sleeve', '')} unbooked after expiry; released"))
                     expired = True
+            if available <= POSITION_EPSILON:
+                for stale_id, reservation in list(res.items()):
+                    if reservation.get("sleeve") == sleeve_id and stale_id != intent_id:
+                        res.pop(stale_id)
+                        expired = True
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
             capped = min(abs(size), max(0.0, round(available - taken, 10)))
             if capped > POSITION_EPSILON:
