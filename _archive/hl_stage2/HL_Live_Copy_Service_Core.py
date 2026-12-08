@@ -8959,6 +8959,58 @@ class SenderGateway:
             "operator_action": "HOLD_PENDING_CLOSE", "timing": timing, "limit_px": limit_px, "wire_size": 0.0,
         }
 
+    def release_parked_min_notional_closes(self, send: Any = None, mid_fn: Any = None, now_ms: Optional[int] = None) -> List[Tuple[str, str]]:
+        """Startup sweep (8 Dec incident). Each parked balance that is still below the minimum notional is re-armed ONCE, as
+        one reduce-only EXIT through the normal send gates, priced from a fresh follower mid. The balance is zeroed while
+        the send is in flight (so the merge path cannot count it twice); a refused send restores what is missing; a marker
+        written before the send makes each row at most once. A row the uplift cannot cover (cap, no mid) stays parked."""
+        send = send or self.send_if_allowed
+        mid_fn = mid_fn or follower_mid
+        now = utc_now_ms() if now_ms is None else int(now_ms)
+        marker_path = PENDING_CLOSE_FILE.with_name("pending_close_released.json")
+        released = load_json(marker_path, {})
+        released = released if isinstance(released, dict) else {}
+        out: List[Tuple[str, str]] = []
+        cfg_min = self._effective_symbol_min_notional({})
+        for k, e in [(k, dict(v)) for k, v in self.pending_close._data.items()]:
+            wallet, coin = k.split("|", 1)
+            side, amount = str(e.get("side") or ""), fnum(e.get("balance"), 0.0)
+            marker = "%s|%d" % (k, int(e.get("created_ms") or 0))
+            if amount <= POSITION_EPSILON or side not in {"BUY", "SELL"} or marker in released:
+                continue
+            mid = fnum(mid_fn(coin), 0.0)
+            if not (math.isfinite(mid) and mid > 0) or amount * mid >= cfg_min:
+                continue  # no fresh mid, or not a min-notional row: left parked
+            intent = self._release_intent(wallet, coin, side, amount, mid, now)
+            if self._exit_min_notional_uplift(intent, amount, None, mid, {}, {}) <= amount + POSITION_EPSILON:
+                continue  # the uplift cannot cover it within the cap: stays parked, never sent
+            released[marker] = now
+            atomic_write_json(marker_path, released)
+            self.pending_close.settle(wallet, coin, amount)  # in flight: zeroed so the merge cannot count it again
+            try:
+                ok, reason = send(intent)
+            except Exception as exc:
+                log_error("pending_release_send", exc)  # outcome unknown: no restore, no resend (marker kept)
+                out.append((k, "EXCEPTION"))
+                continue
+            if not ok:
+                missing = amount - self.pending_close.balance(wallet, coin)  # a defer may already have re-added it
+                if missing > POSITION_EPSILON:
+                    self.pending_close.add(wallet, coin, side, missing, now, cap=amount)
+                released.pop(marker, None)
+                atomic_write_json(marker_path, released)  # refused before send: retried on the next startup
+            out.append((k, str(reason)))
+        return out
+
+    def _release_intent(self, wallet: str, coin: str, side: str, amount: float, mid: float, now: int) -> "Intent":
+        """One reduce-only EXIT for a parked balance (copy side as recorded: BUY closes a short)."""
+        fill = LeaderFill(f"pending_release:{wallet}:{coin}:{now}", wallet, coin, side, mid, amount, now, "PENDING_RELEASE")
+        sleeve = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0)
+        return Intent(f"pending_release:{wallet}:{coin}:{now}", fill, side, amount, amount * mid, "ON", "fixed", "EXIT_ALLOWED",
+                      "EXIT", ManualLedger.sleeve_id(wallet, coin), "", "SHORT" if side == "BUY" else "LONG", sleeve,
+                      fnum(self.ledger.coin_net(coin), 0.0), True, True, created_at_ms=now,
+                      notes="lifecycle=EXIT;source=PENDING_RELEASE")
+
     def _exit_min_notional_uplift(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
                                   timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> float:
         """EXIT/REDUCE only (8 Dec incident: ARB/ADA/ONDO/POL shorts left open after the leader closed, because each
@@ -15123,6 +15175,8 @@ def main() -> None:
         print(f"startup orphan-order check: {_orphan.get('detail')}", file=sys.stderr)
         if not _orphan.get("ok"):
             raise SystemExit(f"STARTUP_ORPHAN_CHECK_FAILED: {_orphan.get('detail')}")
+        _released = core.sender.release_parked_min_notional_closes()  # 8 Dec: re-arm parked min-notional exits, once each
+        print(f"parked min-notional release sweep: {_released}", file=sys.stderr)
         copy_poll_interval = max(0.5, float(args.copy_poll_interval))
         core.copy_poll_interval_seconds = copy_poll_interval if args.poll_copy else 0.0
         if args.ws:
