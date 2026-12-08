@@ -1102,9 +1102,11 @@ def classify_integrity_severity(terminal_state: str, severity: str = "") -> str:
         return "AMBER"
     if state.startswith("MISSED_ENTRY") or state.startswith("MISSED_ADD"):
         return "AMBER"
-    if state in {"EXIT_RECOVERY_REQUIRED", "EXIT_RECOVERY_QUEUED", "EXIT_RECOVERY_ACTIVE", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
-        return "AMBER"
-    if state == "MANUAL_EXIT_RECOVERY_REQUIRED":
+    if state == "EXIT_RECOVERY_REQUIRED":
+        return "RED"
+    if state in {"EXIT_RECOVERY_QUEUED", "EXIT_RECOVERY_ACTIVE", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
+        return "RED" if str(severity or "").upper() == "CRITICAL" else "AMBER"
+    if state in {"MANUAL_EXIT_RECOVERY_REQUIRED", "MANUAL_REVIEW"}:
         return "RED"
     if state.startswith("CLOSE_"):
         return "RED"
@@ -3962,10 +3964,7 @@ class ManualLedger:
         delta = self.signed_delta(side, size)
         applied_delta = delta
         breach_reason = ""
-        # A reducing fill belongs to this leader's sleeve only up to flat.
-        if before * delta < 0 and abs(delta) > abs(before) + POSITION_EPSILON:
-            applied_delta = -before
-            breach_reason = "LEADER_SLEEVE_CROSS_ZERO"
+        # A real exchange fill is booked in full; a crossing remainder opens the new sleeve.
         applied_size = abs(applied_delta)
         breach_size = max(0.0, size - applied_size)
         after = before + applied_delta
@@ -6690,9 +6689,7 @@ class SenderGateway:
         if reason:
             return True
         ex_net, led_net = fnum(exchange.get(key), 0.0), self.ledger.coin_net(key)
-        if ex_net * delta < 0 and abs(delta) <= abs(ex_net) + POSITION_EPSILON:
-            return True
-        return abs(ex_net - led_net) > max(POSITION_EPSILON, 0.001 * abs(delta))
+        return False
 
     def _fresh_exchange_net(self, coin: str) -> Optional[float]:
         """The follower account's net position in one coin from a fresh read (scope DEXs plus the coin's own DEX), or
@@ -12703,7 +12700,7 @@ class LiveCopyCore:
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
                     _start = (_cursor - LEADER_POLL_OVERLAP_MS if _cursor > 0
-                              else max(0, now - POLL_WINDOW_MS - POLL_OVERLAP_MS))
+                              else max(0, self.cfg.enabled_at_ms(w) - POLL_OVERLAP_MS))
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
