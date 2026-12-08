@@ -430,7 +430,7 @@ def missed_entry_decision(side: str, leader_px: float, market_px: float, followe
     tol = max(0.0, tolerance_bps) / 10000.0
     return {"ok": True, "take": adverse_bps <= max(0.0, tolerance_bps) + 1e-9, "adverse_bps": adverse_bps,
             "desired_px": desired, "cap_px": desired * (1.0 + tol) if buy else desired * (1.0 - tol),
-            "leader_px": leader_px, "market_px": market_px}
+            "leader_px": leader_px, "market_px": market_px, "tolerance_bps": max(0.0, tolerance_bps)}
 
 
 def already_closed_late_entries(fills: List["LeaderFill"], now_ms: int) -> Dict[str, str]:
@@ -810,7 +810,7 @@ def leader_timing_columns(fill: Any, written_ms: int) -> Dict[str, Any]:
 
 RECONCILIATION_FIELDS = [
     "created_at", "created_at_ms", "event", "status", "leader_wallet", "leader_fill_id", "intent_id",
-    "copy_fill_id", "coin", "manual_net", "exchange_net", "action", "reject_category", "terminal_state",
+    "copy_fill_id", "coin", "price", "leader_price", "tolerance", "manual_net", "exchange_net", "action", "reject_category", "terminal_state",
     "exchange_order_id", "engine_can_close", "engine_can_send", "notes",
 ]
 
@@ -5997,6 +5997,14 @@ class SenderGateway:
                 "rests until filled or the leader reduces/closes; reconcile on the exchange if needed")
         if ok and status == "ORDER_RESTING":
             self._register_resting_entry(intent, sdk_coin, oid, px, size, why)
+            self.audit.append_reconciliation(
+                "RESTING_LIMIT_PLACED", "ORDER_RESTING",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=intent.fill.coin, price=px,
+                leader_price=missed.get("leader_px", intent.fill.price),
+                tolerance=missed.get("tolerance_bps", ""), exchange_order_id=oid,
+                action="RESTING_LIMIT_PLACED", terminal_state="ENTRY_LIMIT_RESTING_PRICE_MOVED",
+                notes=note)
         return ok, status, {
             "exchange_response": response, "oid": oid, "limit_px": px, "wire_size": size,
             "copy_notional": abs(size * px), "exchange_called": True, "error": error, "timing": timing,
@@ -7718,6 +7726,14 @@ class SenderGateway:
                 }
             # Boss: a trade at the same price, better, or within tolerance executes at once however late it is;
             # only one beyond tolerance rests a limit at the leader's price (the 30 s stale cutoff is withdrawn)
+            if not missed["take"]:
+                self.audit.append_reconciliation(
+                    "MISSED_ENTRY_DECISION", "OUT_OF_TOLERANCE",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin, price=market_px,
+                    leader_price=intent.fill.price, tolerance=bps, action="NO_CHASE_REST_LEADER_LIMIT",
+                    terminal_state="MISSED_ENTRY_OUT_OF_TOLERANCE",
+                    notes=f"adverse_bps={missed.get('adverse_bps', 0.0):.2f}; desired_limit_price={missed.get('desired_px')}")
             if missed["take"]:  # same, better or within tolerance: never pay beyond leader price + tolerance
                 base_px = min(follower_px, missed["desired_px"]) if intent.copy_side == "BUY" else max(follower_px, missed["desired_px"])
             else:  # moved too far: no chase, rest a limit at the leader's price
