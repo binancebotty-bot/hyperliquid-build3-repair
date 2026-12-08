@@ -7752,6 +7752,13 @@ class SenderGateway:
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
+        if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
+            diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
+            if diff_bps > close_diff_alert_bps(self.cfg.max_close_adverse_diff_pct()):
+                self.audit.append_reconciliation(
+                    "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"diff_vs_mid_bps={diff_bps:.2f}; limit={limit_px}; mid={follower_px}; alert only, not blocking")
         # BOSS RULING (CLOSE tolerance): outside tolerance + in profit = SEND marketable; outside + loss = REST LIMIT at leader price (GTC) + alert (NOT IOC escalation)
         close_tolerance_pct = self.cfg.max_close_adverse_diff_pct()
         rest_gtc_at_leader = False
@@ -7791,7 +7798,7 @@ class SenderGateway:
                                     leader_wallet=intent.fill.leader_wallet,
                                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                                     notes=f"adverse_bps={adverse_bps:.2f}; limit={intent.fill.price}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; duplicate rest prevented; existing oid={existing_rest.get('oid')}")
-                                # Continue to send marketable instead of resting again
+                                return False, "TOLERANCE_REST_ALREADY_ACTIVE", {"status": "TOLERANCE_REST_ALREADY_ACTIVE", "exchange_called": False, "write_send_attempt": False, "notes": "duplicate tolerance rest prevented; existing standing close remains active"}
                             else:
                                 rest_gtc_at_leader = True
                                 tolerance_rest = True
