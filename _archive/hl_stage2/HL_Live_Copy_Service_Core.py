@@ -3964,13 +3964,22 @@ class ManualLedger:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
             res = self._close_reserved()
+            now_ms = utc_now_ms()
+            max_age_ms = int(fnum(os.getenv("HL_LIVE_CLOSE_RESERVATION_MAX_SEC"), 300)) * 1000
+            expired = False
+            for expired_id, reservation in list(res.items()):
+                if int(fnum(reservation.get("ts_ms"), now_ms)) < now_ms - max_age_ms:
+                    res.pop(expired_id)
+                    log_error("close_reservation_expired", RuntimeError(
+                        f"RED: close {expired_id} for {reservation.get('sleeve', '')} unbooked after expiry; released"))
+                    expired = True
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
             capped = min(abs(size), max(0.0, round(available - taken, 10)))
             if capped > POSITION_EPSILON:
                 res[intent_id] = {"sleeve": sleeve_id, "size": capped, "booked": 0.0, "ts_ms": utc_now_ms()}
-            elif res.pop(intent_id, None) is None:
-                return capped
-            atomic_write_json(self._reserve_path, res)
+                atomic_write_json(self._reserve_path, res)
+            elif res.pop(intent_id, None) is not None or expired:
+                atomic_write_json(self._reserve_path, res)
             return capped
 
     def settle_close(self, intent_id: str, booked: float = 0.0, final_size: Optional[float] = None, hold: bool = False) -> None:
@@ -6709,7 +6718,7 @@ class SenderGateway:
 
     @staticmethod
     def _is_close_intent(intent: Intent) -> bool:
-        """Return whether the intent represents a close."""
+        """Return whether the intent represents a close; this does not set its wire reduce-only flag."""
         return classify_send_lifecycle(intent) in {"REDUCE", "EXIT"} or bool(intent.reduce_only_intended)
 
     @staticmethod
@@ -6834,8 +6843,10 @@ class SenderGateway:
                    if str(standing.get("side") or "").upper() == intent.copy_side.upper() else 0.0)
         capped = min(abs(size), max(0.0, current - resting))
         reserve = getattr(getattr(self, "ledger", None), "reserve_close", None)
-        if reserve is not None and getattr(intent, "intent_id", ""):
-            capped = reserve(intent.sleeve_id, intent.intent_id, capped, current - resting)
+        intent_id = getattr(intent, "intent_id", "")
+        sleeve_id = getattr(intent, "sleeve_id", "")
+        if reserve is not None and intent_id and sleeve_id:
+            capped = reserve(sleeve_id, intent_id, capped, current - resting)
         return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
 
     def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
