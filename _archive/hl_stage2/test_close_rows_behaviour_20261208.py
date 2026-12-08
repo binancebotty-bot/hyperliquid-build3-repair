@@ -57,12 +57,13 @@ class CloseRowBehaviour(unittest.TestCase):
     def tearDown(self):
         pass
 
-    # CR-RO-01: a close that opposes the net and fits inside |net| is reduce-only.
-    def test_CR_RO_01_opposing_within_net_is_reduce_only(self):
+    # CR-RO-01 (checklist line 9, supersedes 31 Oct): closes are NOT reduce-only except where the exchange
+    # requires it. Netting must not set reduce-only. Engine currently returns True: FAULT, expected to FAIL.
+    def test_CR_RO_01_opposing_within_net_not_reduce_only_by_netting(self):
         s = make_self(exchange_net=10.0)
         ok = s._reduce_only_on_wire(make_close("SELL", 4.0), 4.0)
-        record("CR_RO_01", ok is True)
-        self.assertTrue(ok)
+        record("CR_RO_01", ok is False)
+        self.assertFalse(ok)
 
     # CR-RO-02: 31 Oct flip ruling. Owned close larger than the exchange net, ledger agrees with the exchange,
     # so the close must NOT be forced reduce-only (a reduce-only flip would be rejected and never close).
@@ -72,16 +73,16 @@ class CloseRowBehaviour(unittest.TestCase):
         record("CR_RO_02", ok is False)
         self.assertFalse(ok)
 
-    # CR-RO-03: when the ledger does not match the exchange, the close stays reduce-only (fail closed).
-    def test_CR_RO_03_ledger_mismatch_stays_reduce_only(self):
+    # CR-RO-03 (line 9): ledger/exchange mismatch must not force reduce-only; the owned size goes out and the
+    # mismatch is reported. Engine currently returns True: FAULT, expected to FAIL.
+    def test_CR_RO_03_ledger_mismatch_not_reduce_only(self):
         s = make_self(exchange_net=10.0, ledger_net=7.0)
         ok = s._reduce_only_on_wire(make_close("SELL", 12.0), 12.0)
-        record("CR_RO_03", ok is True)
-        self.assertTrue(ok)
+        record("CR_RO_03", ok is False)
+        self.assertFalse(ok)
 
-    # CR-RO-04: MIS-TARGETED. Targets the netting-retry helper _reduce_only_on_wire, which is not the first-send path.
-    # The first send (_close_wire_plan, ~line 6670-6700) returns reduce_only False when the net is unreadable, which
-    # matches checklist line 9. This test does not test that path; it fails for a different reason. Retarget before use.
+    # CR-RO-04 (line 9): unreadable net -> owned size, NOT reduce-only. Targets the netting-retry helper only; the
+    # first-send path (_close_wire_plan) returns False here already. Retarget to _close_wire_plan to cover that path.
     def test_CR_RO_04_unreadable_exchange_not_reduce_only(self):
         s = make_self(exchange_net=10.0)
         s._persisted_exchange_positions = lambda: ({}, "SNAPSHOT_UNAVAILABLE")
