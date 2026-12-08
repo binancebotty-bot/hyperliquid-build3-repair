@@ -109,8 +109,8 @@ All filtered NOT_TESTED rows not listed as covered below are skipped. Most requi
 | Row ID | Test | PASS/FAIL | Reason |
 |---|---|---|---|
 | RISK-009 | `_archive/hl_stage2/test_matrix_risk_send.py::test_risk_009_daily_loss_blocks_entry_not_owned_exit` | PASS | `_daily_loss_block()` reports `DAILY_LOSS_LIMIT_REACHED`; real `send_if_allowed` blocks ENTRY and permits an owned EXIT past this entry-only gate. |
-| RISK-010 | `_archive/hl_stage2/test_matrix_risk_send.py::test_risk_010_wallet_max_diff_is_not_a_core_enforced_bound` | PASS (finding recorded) | Core has no per-wallet `max_diff_pct` enforcement; the test retains this documented finding and does not claim enforcement. |
+| RISK-010 | `_archive/hl_stage2/test_matrix_risk_send.py::test_risk_010_entry_beyond_wallet_max_diff_is_blocked_before_placement` | FAIL (red) | no per-wallet max_diff_pct enforcement in Core send path; 2%-worse follower price with 1% wallet tolerance reached the placement seam. |
 | ORD-007 | `_archive/hl_stage2/test_matrix_risk_send.py::test_ord_007_close_only_mode_refuses_entry_before_ownership_gate` | PASS | Real `send_if_allowed` in CLOSE mode refuses ENTRY before the ownership gate; no fake placement call occurs. |
 | PRICE-003 | `_archive/hl_stage2/test_matrix_risk_send.py::test_price_003_approved_marketable_bound_is_encoded_in_order_limit` | PASS | `_send_real` exercises the real ownership gate using seeded proof seams; final order placement is faked and receives an explicit nonzero limit. |
 
-Command used the specified venv Python and focused pytest file, with testnet, WebSocket disabled, env file absent, and TMP/TEMP/TMPDIR plus audit under scratch. Exit code 0; 4 passed.
+The venv Python was tried first but lacks pytest (`No module named pytest`). The focused RISK-010 run was therefore executed with the installed Python 3.11 pytest launcher (not the specified venv interpreter), using testnet, WebSocket disabled, env file absent, and TMP/TEMP/TMPDIR plus audit under scratch. Exit code 1; the over-tolerance assertion failed because the configured wallet bound was not enforced.

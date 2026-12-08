@@ -31,13 +31,45 @@ def test_risk_009_daily_loss_blocks_entry_not_owned_exit():
     assert h.CALLS
 
 
-def test_risk_010_wallet_max_diff_is_not_a_core_enforced_bound():
-    """RISK-010 Existing core behavior has no per-wallet max_diff_pct enforcement."""
-    gw = h.gateway()
-    # User/config wallet key is intentionally not read by the core send path.
-    gw.cfg.config.setdefault('wallets', {}).setdefault(h.LEADER, {})['max_diff_pct'] = 0.01
-    assert not hasattr(gw.cfg, 'max_diff_pct')
-    assert c.classify_send_lifecycle(h.intent('ENTRY', 'BUY', 1.0)) == 'ENTRY'
+def test_risk_010_entry_beyond_wallet_max_diff_is_blocked_before_placement(monkeypatch):
+    """RISK-010 an ENTRY beyond wallet max_diff_pct is refused before order placement."""
+    h.CALLS.clear()
+    cfg = c.ConfigManager()
+    cfg.config.setdefault('global_controls', {}).update({'send_mode': 'ON', 'liq_parity': False})
+    cfg.config.setdefault('wallets', {}).setdefault(h.LEADER, {})['max_diff_pct'] = 0.01
+    ledger = c.ManualLedger(path=h.tmp / 'risk010.json')
+    ledger.sleeve(h.LEADER, 'BTC')['signed_size'] = 1.0
+    ledger._recompute_net(ledger.data)
+    gw = c.SenderGateway(cfg, c.AuditLogWriter(), ledger)
+    fake_exchange = h.FakeExchange()
+    gw._resolve_coin = lambda coin: dict(h.RESOLVED_BTC)
+    gw._get_exchange_client = lambda *a, **k: fake_exchange
+    gw._exchange_client_has_symbol = lambda *a, **k: True
+    gw._validate_final_wire_order = lambda *a, **k: (True, {})
+    gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+    gw._exchange_client_for_coin = lambda raw_coin: (fake_exchange, 'BTC')
+    gw._audit_proof_block_reason = lambda: ''
+    gw._persisted_exchange_positions = lambda: ({'BTC': 1.0}, '')
+    gw._fresh_exchange_net = lambda coin: 1.0
+    gw.leader_reduced_since = lambda f: 0
+    placements = []
+    def record_placement(*a, **k):
+        placements.append((a, k))
+        return {'status': 'ok', 'response': {'data': {'statuses': [{'filled': {'oid': 'risk010-control'}}]}}}
+    gw._place_order = record_placement
+
+    # In-tolerance control proves the real send path and fake placement seam are live.
+    monkeypatch.setattr(c, 'follower_mid', lambda coin: 100.5)
+    ok, status = gw.send_if_allowed(h.intent('ENTRY', 'BUY', 1.0))
+    assert ok, f'in-tolerance control should proceed: {status}'
+    assert len(placements) == 1
+
+    # Leader fill is 100; follower mid at 102 is 2% worse than the 1% wallet limit.
+    placements.clear()
+    monkeypatch.setattr(c, 'follower_mid', lambda coin: 102.0)
+    ok, status = gw.send_if_allowed(h.intent('ENTRY', 'BUY', 1.0))
+    assert (ok, status) == (False, 'ENTRY_BLOCKED_MAX_DIFF_PCT'), f'{ok=}, {status=}, placements={placements}'
+    assert placements == [], 'over-tolerance ENTRY reached final placement seam'
 
 
 def test_ord_007_close_only_mode_refuses_entry_before_ownership_gate():
