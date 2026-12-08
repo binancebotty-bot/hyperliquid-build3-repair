@@ -3311,7 +3311,12 @@ def _build_live_wallet_rows(
             if _sa.get("terminal_state"):
                 _last_terminal_by_wallet[_saw] = str(_sa.get("terminal_state"))
     rows: List[Dict[str, Any]] = []
-    for wallet, cfg in sorted(wallets.items()):
+    archived_wallets = live_config.get("archived_wallets", {})
+    if not isinstance(archived_wallets, dict):
+        archived_wallets = {}
+    wallet_configs = {**archived_wallets, **wallets}
+    for wallet, cfg in sorted(wallet_configs.items()):
+        retired = wallet in archived_wallets and wallet not in wallets
         if not isinstance(cfg, dict):
             cfg = {}
         w = wallet.lower()
@@ -3396,7 +3401,7 @@ def _build_live_wallet_rows(
             _w_exposure = fnum(open_exposure)
         last_fill_d = perf.get("last_actual_fill", {})
         _account_only = False  # per-wallet P&L now comes from the engine's own ledger sleeves
-        mode_label = "Live" if (mode == "LIVE" and service_eligible) else ("Close-only" if (mode == "CLO" and service_eligible) else "Off")
+        mode_label = "Exiting" if retired and _w_open_coins else ("Live" if (mode == "LIVE" and service_eligible) else ("Close-only" if (mode == "CLO" and service_eligible) else "Off"))
 
         rows.append({
             "wallet": wallet,
