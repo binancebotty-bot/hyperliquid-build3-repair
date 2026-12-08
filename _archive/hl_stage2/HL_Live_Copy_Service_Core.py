@@ -7781,17 +7781,29 @@ class SenderGateway:
                         profitable = False
                     if not profitable:
                         # Outside tolerance AND not profitable: rest GTC at leader price, do not send IOC
-                        rest_gtc_at_leader = True
-                        tolerance_rest = True
-                        limit_px = intent.fill.price  # leader price
-                        gtc_px = limit_px
-                        rest_now = True
-                        tolerance_alert_status = "TOLERANCE_REST_AT_LEADER"
-                        self.audit.append_reconciliation(
-                            "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_REST",
-                            leader_wallet=intent.fill.leader_wallet,
-                            leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
-                            notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; resting GTC at leader price")
+                        # Double-rest prevention: check if this sleeve already has a tolerance rest
+                        with self._resting_lock:
+                            existing_rest = self._standing_closes.get(intent.sleeve_id)
+                            if existing_rest and existing_rest.get("oid"):
+                                # Already has a resting tolerance close; do not rest again, alert instead
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={intent.fill.price}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; duplicate rest prevented; existing oid={existing_rest.get('oid')}")
+                                # Continue to send marketable instead of resting again
+                            else:
+                                rest_gtc_at_leader = True
+                                tolerance_rest = True
+                                limit_px = intent.fill.price  # leader price
+                                gtc_px = limit_px
+                                rest_now = True
+                                tolerance_alert_status = "TOLERANCE_REST_AT_LEADER"
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; resting GTC at leader price")
                     else:
                         # Outside tolerance BUT profitable: alert only, send marketable (IOC)
                         self.audit.append_reconciliation(
