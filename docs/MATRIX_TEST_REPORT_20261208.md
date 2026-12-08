@@ -207,3 +207,13 @@ These dispositions add no engine or test-code changes. No placeholder test files
 
 - Existing tests rerun: **PRICE-003 and PRICE-008; 2 passed, exit 0**. This is a rerun of existing tests, not new behavior coverage.
 - Four previously skipped rows remain **SKIPPED**: PRICE-001 (the record says validated-freshness mark does not reach apply_fixed_sleeve_event(); required timestamp/age, wire-price and independent-book/fill oracle is unavailable through the supplied Gateway fixture); PRICE-002 (legacy source reference requires re-derivation and no verified cache path was established through Gateway); PRICE-004 (no row threshold for “unacceptable” is specified, and realistic cases need a liquid book); PRICE-006 (requires an independent executable-price snapshot and exchange fill, with the record noting mainnet proof for meaningful adverse-diff evidence). No new behavior tests were executed for these rows; disposition skips are not coverage.
+
+## MX-FINISH census dispositions (2026-12-08)
+
+This dated disposition records the matrix-out3 census report; it adds no test or engine changes and does not promote any row to coverage.
+
+- Worker-reported exact Git blob equivalence for `_archive/hl_stage2/HL_Live_Copy_Service_Core.py`: blob `6adc73c9c1516a9554f7aa169087bb6c5879e2d97fe5dcfbde7bc91dd9719f9f` at `717de075cf5e6d2b4f5e95f0e60a23bf33501feb` and the branch tip inspected by the worker. This is recorded as a worker-reported claim, not independently re-certified here.
+- Census disposition: **51 in-scope rows remain NOT_TESTED** (ENG-011 excluded); no statuses are promoted based on mere test-file presence.
+- MX-FINISH: **0 new tests run**, **0 PASS**, **0 FAIL**, **0 newly certified ALREADY COVERED**, and **0 test exit codes**. No new behavior test execution occurred.
+- Blocked row IDs reported by the census (exact source order): `ENG-INV-01, ENG-INV-10, ENG-INV-12, ENG-SEM-B1, ENG-SEM-B2, ENG-SEM-B3, ENG-SEM-B4, ENG-003, ENG-005, ENG-006, ENG-007, ENG-008, ENG-009, ENG-010, ENG-012, ENG-013, ENG-014, ENG-015, ENG-016, PRICE-001, PRICE-002, PRICE-003, PRICE-004, PRICE-006, PRICE-008, ORD-003, ORD-004, ORD-005, ORD-007, ORD-009, RISK-001, RISK-002, RISK-003, RISK-004, RISK-005, RISK-007, RISK-008, RISK-009, RISK-010, RISK-012, RISK-013, RISK-014, RISK-016, ENG-VAL-01, ENG-VAL-02, ENG-VAL-03, ENG-VAL-04, ENG-018, ENG-019, ORD-010, ENG-017`.
+- **ENG-011 is handled separately at `b1f18e3e` (engine-red);** its existing row above is unchanged.
