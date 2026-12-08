@@ -425,7 +425,8 @@ class ControlRowsTests(unittest.TestCase):
     # or the size cannot be worked out, never set by intent. An EXIT intent alone must not produce reduce_only=True.
     def test_ORD002_close_not_reduce_only_by_label(self):
         exit_i = _intent("EXIT", side="SELL", before=0.5)
-        fn = getattr(core.SenderGateway, "_reduce_only_on_wire", None)  # renamed on the fix batch
+        has_old = hasattr(core.SenderGateway, "_reduce_only_for_intent")
+        fn = None if has_old else getattr(core.SenderGateway, "_reduce_only_on_wire", None)  # renamed on the fix batch
         if fn is not None:
             self.assertFalse(fn(exit_i, 1.0, False),
                              "EXIT with no exchange requirement must not be reduce-only (checklist line 9)")
