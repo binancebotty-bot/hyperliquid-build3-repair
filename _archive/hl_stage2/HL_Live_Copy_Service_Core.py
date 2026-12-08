@@ -8485,9 +8485,9 @@ class SenderGateway:
         led_net = self.ledger.coin_net(key) if self.ledger else ex_net
         return abs(ex_net) > tol and abs(ex_net + delta) <= tol and abs(led_net - ex_net) <= tol
 
-    def _pending_close_eligible(self, intent: "Intent", size: float) -> Optional[float]:
-        """The exchange net in the coin (signed) when this EXIT/REDUCE may be held or merged: the close reduces the account
-        without crossing zero and the ledger agrees. A flat account clears the held balance. None otherwise (caller keeps its block)."""
+    def _pending_close_eligible(self, intent: "Intent", size: float, hold_only: bool = False) -> Optional[float]:
+        """Hold eligibility checks the leader sleeve; send/merge eligibility also requires ledger and exchange agreement.
+        A flat account or sleeve clears the held balance. None otherwise (caller keeps its block)."""
         if classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
             return None
         exchange, reason = self._persisted_exchange_positions()
@@ -8499,6 +8499,11 @@ class SenderGateway:
         if abs(ex_net) <= POSITION_EPSILON or abs(sleeve) <= POSITION_EPSILON:
             self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat account or flat sleeve: the held part is moot
             return None
+        if hold_only:
+            new_sleeve = sleeve + ManualLedger.signed_delta(intent.copy_side, abs(size))
+            if abs(new_sleeve) > abs(sleeve) + POSITION_EPSILON or sleeve * new_sleeve < 0:
+                return None
+            return min(abs(ex_net), abs(sleeve))
         new_net = ex_net + ManualLedger.signed_delta(intent.copy_side, abs(size))
         led_net = self.ledger.coin_net(key) if self.ledger else ex_net
         if abs(led_net - ex_net) > POSITION_EPSILON or abs(new_net) > abs(ex_net) + POSITION_EPSILON or ex_net * new_net < 0:
@@ -8512,7 +8517,7 @@ class SenderGateway:
         size = abs(fnum(requested, 0.0))
         if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
             return None
-        if self._pending_close_eligible(intent, size) is None:
+        if self._pending_close_eligible(intent, size, hold_only=True) is None:
             return None
         try:
             self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms())
