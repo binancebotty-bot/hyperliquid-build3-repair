@@ -5969,16 +5969,19 @@ class SenderGateway:
         }
 
     def _hold_close_no_ownership(self, intent: Intent, reason: str) -> None:
-        """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a close with no ownership record sends nothing, alerts, and is HELD in the
-        owed queue (once per intent) to be re-sent when ownership appears."""
+        """Hold an owned close refused before sending, for the existing owed-close consumer."""
         if classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"} and not intent.reduce_only_intended:
             return
         try:
             wallet = normalise_wallet(intent.fill.leader_wallet)
             key = canonical_coin_key(intent.fill.coin)
-            self.owed.add(wallet, key, intent.copy_side, abs(fnum(intent.copy_size, 0.0)), intent.intent_id, utc_now_ms(), held=True)
+            sleeve = self._sleeve_now(intent)
+            if sleeve * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
+                return
+            amount = min(abs(fnum(intent.copy_size, 0.0)), abs(sleeve))
+            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(), held=True)
             log_error("close_held_no_ownership", RuntimeError(
-                f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={intent.copy_size} "
+                f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={amount} "
                 f"intent={intent.intent_id}: {reason}"))
         except ValueError as exc:
             log_error("close_held_no_ownership", exc)
@@ -7220,6 +7223,7 @@ class SenderGateway:
         if stale_reason:
             return False, stale_reason
         if not self.cfg.master_switch_now():
+            self._hold_close_no_ownership(intent, "sending is OFF")
             return False, "MASTER_REAL_ORDERS_OFF"
         if self.sender_key_invalid:
             return False, "SEND_BLOCKED_SENDER_KEY_NOT_VALID"
@@ -7274,6 +7278,7 @@ class SenderGateway:
             self._append_local_block_reconciliation(intent, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED"), gate_block)
             return False, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED")
         if not self.cfg.master_switch_now():  # switched off while the gate waited for fresh records
+            self._hold_close_no_ownership(intent, "sending switched OFF")
             return False, "MASTER_REAL_ORDERS_OFF"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.send_mode_now() == "CLOSE":  # or to close-only meanwhile
             return False, "ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY"
