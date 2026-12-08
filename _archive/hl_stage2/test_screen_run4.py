@@ -322,6 +322,8 @@ def main() -> None:
     banner_cfg = ui.load_json(ui.LIVE_COPY_CONFIG_FILE, {})
     banner_cfg["global_controls"] = {"send_mode": "ON"}
     ui.atomic_write_json(ui.LIVE_COPY_CONFIG_FILE, banner_cfg)
+    ui.atomic_write_json(ui.LIVE_COPY_AUDIT_DIR / "watchdog_status.json", {"state": "GREEN", "alerts": [],
+                         "written_at": ui.datetime.now(ui.timezone.utc).isoformat()})
     ui._AUDIT_SUMMARY_CACHE.clear()
     summary = client.get("/api/live-audit-summary").json()
     b = summary.get("status_banner") or {}

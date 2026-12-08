@@ -11738,7 +11738,14 @@ class LiveCopyCore:
                 log_error("held_sibling_row", exc)
 
     def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
-        """Catch-up: every late entry the leader already closed gets one durable row before its id is confirmed."""
+        """Catch-up: log enabled-wallet fills only; pre-enable history is silent but durably deduped."""
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.accept_leader(fill.leader_fill_id)
+            self.dedupe.confirm_leader(fill.leader_fill_id)
+            for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
+                self.dedupe.accept_leader(sid)
+                self.dedupe.confirm_leader(sid)
+            return
         self.dedupe.accept_leader(fill.leader_fill_id)
         self.audit.append_reconciliation(
             "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
@@ -11826,6 +11833,9 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
+            return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             if not self.audit.has_durable_fill_row(fill.leader_fill_id):
@@ -11845,9 +11855,6 @@ class LiveCopyCore:
                     ),
                 )
             return False, stale_reason, None
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.processed.add(fill.leader_fill_id)  # pre-start history: cursor only, no rows
-            return False, "PRE_START_HISTORY_SILENT", None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV
@@ -12768,7 +12775,10 @@ class LiveCopyCore:
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
             summary.leader_fills_seen = len(fills)
             fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled)
-            for _zf, _why in _net_zero:  # a stale run that netted to zero: every id still gets its row and is marked handled
+            for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
+                if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
+                    self.dedupe.processed.add(_zf.leader_fill_id)  # pre-enable history: cursor only, no rows
+                    continue
                 self._fill_trace("catchup_net_zero", _zf)
                 self.dedupe.processed.add(_zf.leader_fill_id)
                 with self._idem_lock:

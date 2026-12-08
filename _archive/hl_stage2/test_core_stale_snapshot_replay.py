@@ -50,10 +50,11 @@ def main() -> None:
     exposure = {"assetPositions": [], "marginSummary": {"accountValue": "1000000"}}
     c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(exposure)
     c.LEADER_FETCHER = c.EXPOSURE_FETCHER
+    c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
         "global_controls": {"min_notional": 1, "max_order_notional_usd": 100000},
-        "wallets": {LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
+        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
     })
 
     # The snapshot fill exists before the engine starts and is older than any freshness window.
