@@ -1,0 +1,69 @@
+# Gate scoreboard on integ/fixbatch-20261208 f43e80b9 with overlays from tests/* branches (triage-b, triage-c, close-rows, send-rows, ownership-rows, baseline-triage)
+Run: python3 <file> (no -I), HL_LIVE_ENV_FILE=/nonexistent, timeout 150s, 8 in parallel.
+Files: 193; exit 0: 171; non-zero: 22.
+
+## test_close_held_no_ownership.py (exit 1)
+- failing checks: NO_OWNERSHIP_CLOSE_IS_HELD, HELD_CLOSE_NOT_HELD_TWICE
+
+## test_close_ioc_retry_mid_fallback_red.py (exit 1)
+- failing checks: MISSING_ALL_MIDS_BOUNDED_CRITICAL_THEN_REST
+
+## test_close_retry_consume_red.py (exit 1)
+- failing checks: FLAT_LATER_FILL_APPENDS_ONE_CONSUMER, SECOND_RUN_APPENDS_NOTHING
+
+## test_close_through_book_escalate_red.py (exit 1)
+- failing checks: AGED_STANDING_CLOSE_SENDS_NOTHING_SWITCH_OFF
+
+## test_core_add_hold_pending_close.py (exit 1)
+- error: AssertionError: RuntimeError not raised; AssertionError: False != True
+
+## test_core_close_to_target.py (exit 1)
+- failing checks: AGREEING_CLOSE_NOT_REDUCE_ONLY, CLOSE_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY, ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY, PAST_TARGET_SENDS_OWNED_SIZE_NOT_CLAMPED, NEVER_CLOSES_MORE_THAN_THE_LEADER_CLOSE, WALLET_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER, WALLET_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_OWNED, HEADER_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER, HEADER_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_OWNED, HEADER_CLOSE_ONLY_CLOSE_STILL_NEVER_EXCEEDS_THE_LEADER_CLOSE, UNREADABLE_EXCHANGE_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY, ENTRY_IS_UNCHANGED, SWITCH_OFF_FALLBACK_IS_REDUCE_ONLY, LEDGER_MAY_LAG_SENDS_OWNED_NOT_REDUCE_ONLY, NO_TRIM_SO_MIN_NOTIONAL_NEVER_FORCES_REDUCE_ONLY, NO_MIN_CHECK_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY, SHORT_SLEEVE_BUY_CLOSE, PURE_REDUCTION_OPPOSING_WITHIN_NET_NOT_REDUCE_ONLY, OVERSIZED_CLOSE_SENDS_OWNED_NOT_REDUCE_ONLY, SAME_SIDE_CLOSE_PRESERVES_EXISTING_BEHAVIOR, LINE9_ABOVE_NET_EDGE_SENDS_OWNED_NOT_REDUCE_ONLY, LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY
+
+## test_core_dex_scope_and_ui_truth.py (exit 1)
+- failing checks: S5_NEW_LEADER_MARKET_RESOLVES_ON_FIRST_TRADE, S6_HELD_DEX_JOINS_SCOPE, S6_HELD_DEX_NOW_IN_EXPOSURE_CAPS, S6_NEXT_SWEEP_SKIPS_IT
+
+## test_core_disk_full.py (exit 1)
+- failing checks: D4D_RUN_CYCLE_REPORTS_STATE_FAILURE_THROUGH_PUBLIC_INTERFACE
+
+## test_core_follower_dex_exists.py (exit 1)
+- failing checks: UNKNOWN_FAILS_CLOSED_NO_FALLBACK, EMPTY_ANSWER_IS_UNKNOWN, TEST_FETCHER_SKIPS_LOOKUP
+
+## test_core_network_and_global_controls.py (exit 1)
+- failing checks: G12_CROSS_NETWORK_LIMIT_FROM_FOLLOWER_MID_UNITS_KEPT
+
+## test_core_run3_fixes.py (exit 1)
+- failing checks: S2_FRESH_ENTRY_INSIDE_TOLERANCE_TAKEN, S2_LATE_ENTRY_45S_WITHIN_TOLERANCE_EXECUTES_AT_ONCE, S2_LATE_ENTRY_3600S_WITHIN_TOLERANCE_EXECUTES_AT_ONCE, S2_BEYOND_TOLERANCE_RESTS_AT_LEADER_PRICE, N2_SINGLE_LEADER_CLOSE_STAYS_REDUCE_ONLY, N3_RECORDS_DISAGREE_STAYS_REDUCE_ONLY, N5_PARTIAL_CLOSE_INSIDE_THE_NET_REDUCE_ONLY, N9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY_ONCE, N9_NO_CATCH_UP_NO_BLIND_RESEND
+
+## test_core_run4_fixes.py (exit 1)
+- failing checks: R1_UNFILLED_CLOSE_STANDS_AS_OWNED_SIZE_NOT_REDUCE_ONLY_LIMIT, R1_RECOVERY_ORDER_WRITTEN_TO_SEND_ATTEMPTS_WITH_ITS_ORDER_ID, R2_RUN4_RECOVERY_FILL_IS_MATCHED_AND_THE_LEDGER_GOES_FLAT, R3_ONE_STANDING_CLOSE_PER_CLOSE_EVEN_WITHOUT_RE_READING_THE_FILE, P7_NO_STANDING_CLOSE_PLACED_AFTER_SENDING_IS_SWITCHED_OFF, O1_FIRST_ENTRY_BEYOND_TOLERANCE_RESTS, O1_SECOND_ONE_WHILE_THE_FIRST_RESTS_IS_NOT_SENT, O1_IT_IS_A_CLASSIFIED_NO_SEND_NOT_A_RED, O2_OTHER_LEADER_OR_OTHER_SIDE_STILL_RESTS, O3_ONCE_FILLED_A_NEW_ONE_MAY_REST, O4_WITHIN_TOLERANCE_STILL_TAKEN_AT_ONCE_WHILE_ONE_RESTS
+
+## test_core_run5_converge.py (exit 1)
+- error: AttributeError: 'LiveCopyCore' object has no attribute 'converge_once'
+
+## test_core_slot_reservation_pacing.py (exit 1)
+- error: AssertionError: Lists differ: [AttributeError("'RecordingSenderGateway' [2321 chars]g'")] != []; AssertionError: Lists differ: [AttributeError("'RecordingSenderGateway' [2321 chars]g'")] != []
+
+## test_core_stale_snapshot_replay.py (exit 1)
+- failing checks: STALE_FILL_HAS_EXACTLY_ONE_REAL_TERMINAL, NO_FILL_LEFT_WITH_ZERO_TERMINAL_ROWS
+
+## test_core_standing_close_guard.py (exit 1)
+- failing checks: LAG_SIZES_FROM_OWNED_NOT_EXCHANGE, LAG_NOTHING_TO_CLOSE_SKIPS, LAG_FULL_POSITION_KEEPS_ORDER_SIZE, LAG_WALLET_CLOSE_ONLY_IS_NOT_REDUCE_ONLY
+
+## test_core_switch_states.py (exit 1)
+- failing checks: S10_UI_READS_SEND_MODE
+
+## test_live_screen_truth.py (exit 1)
+- failing checks: L3_PILL_FOLLOWS_MASTER_SWITCH, L6_NO_WALLETPROOF_ENGINE
+
+## test_pending_close_balance.py (exit 1)
+- failing checks: T6_SLEEVE_CAP_NEVER_EXCEEDED
+
+## test_screen_run4.py (exit 1)
+- failing checks: S1_SENDING_OFF_WHEN_SWITCH_OFF, S1_ONE_LABEL_ON_SCREEN, S12_BANNER_FACTS
+
+## test_standing_guard_resend_20261208.py (exit 1)
+- failing checks: SG_RESEND_01
+
+## test_ui_floor_display.py (exit 1)
+- no check name found; see log
