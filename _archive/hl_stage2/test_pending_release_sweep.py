@@ -62,7 +62,7 @@ check("EACH_SENT_AT_PARKED_AMOUNT", all(abs(i.copy_size - amounts[i.fill.coin]) 
       [(i.fill.coin, i.copy_size) for i in sent])
 check("EACH_IS_REDUCE_ONLY_EXIT", all(i.reduce_only_intended and c.classify_send_lifecycle(i) == "EXIT" for i in sent))
 check("EACH_KEEPS_BUY_SIDE", all(i.copy_side == "BUY" for i in sent))
-check("BALANCES_ZEROED_AFTER_SEND", all(abs(bal(g, k)) < 1e-12 for k in amounts), {k: bal(g, k) for k in amounts})
+check("BALANCES_KEPT_OWED_UNTIL_FILL", all(abs(bal(g, k) - amounts[k]) < 1e-9 for k in amounts), {k: bal(g, k) for k in amounts})
 
 # 2. A second sweep never repeats a row (persisted marker).
 sent2 = []
@@ -84,6 +84,7 @@ check("MERGE_DOES_NOT_RECOUNT_IN_FLIGHT_BALANCE", probe.get("consumed") == 0 and
 g = world(rows=[("ARB", 83.82043065, 1796721372492)])
 merged = {}
 probe_intent = g._release_intent(LEADER, "ARB", "BUY", 83.82043065, MIDS["ARB"], NOW)
+probe_intent.notes = "lifecycle=EXIT;"  # an ordinary exit close: no release tag, so the merge is NOT skipped
 _w, consumed_unguarded = g._merge_pending_close(probe_intent, 83.82043065, None, MIDS["ARB"], {}, {})
 check("MUTATION_CONTROL_UNGUARDED_MERGE_WOULD_DOUBLE_COUNT", consumed_unguarded > 0, consumed_unguarded)
 
@@ -101,7 +102,7 @@ g = world()
 def boom(intent):
     raise RuntimeError("exchange timeout")
 g.release_parked_min_notional_closes(send=boom, mid_fn=mid, now_ms=NOW)
-check("EXCEPTION_NO_RESTORE", all(abs(bal(g, k)) < 1e-12 for k in amounts), {k: bal(g, k) for k in amounts})
+check("EXCEPTION_BALANCE_KEPT_OWED", all(abs(bal(g, k) - amounts[k]) < 1e-9 for k in amounts), {k: bal(g, k) for k in amounts})
 again = []
 g.release_parked_min_notional_closes(send=recorder(again), mid_fn=mid, now_ms=NOW + 5)
 check("EXCEPTION_ROW_NEVER_RESENT", len(again) == 0, len(again))

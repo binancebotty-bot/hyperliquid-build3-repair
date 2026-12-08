@@ -5001,6 +5001,11 @@ class OwedCloseQueue:
         return out
 
 
+def _is_pending_release(intent: Any) -> bool:
+    """True for the startup release of a parked balance (its balance is settled on fill, never merged or re-deferred)."""
+    return "source=PENDING_RELEASE" in str(getattr(intent, "notes", "") or "")
+
+
 class PendingCloseLedger:
     """Follower closes held below the minimum notional or the lot size, to be sent as one close once they make a whole lot
     (PENDING_CLOSE_DEFERRED). Keyed wallet|coin: {side, balance, created_ms}. Only leader closes add, so the balance never
@@ -8925,6 +8930,8 @@ class SenderGateway:
                              reason: str) -> Optional[Tuple[bool, Dict[str, Any]]]:
         """Hold a sub-minimum or sub-lot close in the pending balance instead of dropping it (PENDING_CLOSE_DEFERRED).
         Returns None when the close may not be held, so the caller keeps its block."""
+        if _is_pending_release(intent):
+            return None  # a release already owns this balance: a refusal must not add it back a second time
         size = abs(fnum(requested, 0.0))
         if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
             return None
@@ -8961,9 +8968,10 @@ class SenderGateway:
 
     def release_parked_min_notional_closes(self, send: Any = None, mid_fn: Any = None, now_ms: Optional[int] = None) -> List[Tuple[str, str]]:
         """Startup sweep (8 Dec incident). Each parked balance that is still below the minimum notional is re-armed ONCE, as
-        one reduce-only EXIT through the normal send gates, priced from a fresh follower mid. The balance is zeroed while
-        the send is in flight (so the merge path cannot count it twice); a refused send restores what is missing; a marker
-        written before the send makes each row at most once. A row the uplift cannot cover (cap, no mid) stays parked."""
+        one EXIT through the normal send gates, priced from a fresh follower mid. The balance stays owed and is settled in
+        the send path on the confirmed fill; the merge and defer paths skip release intents, so it is never counted twice.
+        A refused send clears the marker (retried at the next startup); a marker written before the send means a crash in
+        between never resends. A row the uplift cannot cover (cap, no mid) stays parked."""
         send = send or self.send_if_allowed
         mid_fn = mid_fn or follower_mid
         now = utc_now_ms() if now_ms is None else int(now_ms)
@@ -8985,20 +8993,16 @@ class SenderGateway:
             if self._exit_min_notional_uplift(intent, amount, None, mid, {}, {}) <= amount + POSITION_EPSILON:
                 continue  # the uplift cannot cover it within the cap: stays parked, never sent
             released[marker] = now
-            atomic_write_json(marker_path, released)
-            self.pending_close.settle(wallet, coin, amount)  # in flight: zeroed so the merge cannot count it again
+            atomic_write_json(marker_path, released)  # written BEFORE the send: a crash in between never resends
             try:
-                ok, reason = send(intent)
+                ok, reason = send(intent)  # the balance stays owed until the fill is confirmed (settled in the send path)
             except Exception as exc:
-                log_error("pending_release_send", exc)  # outcome unknown: no restore, no resend (marker kept)
+                log_error("pending_release_send", exc)  # outcome unknown: balance kept owed, marker kept, never resent here
                 out.append((k, "EXCEPTION"))
                 continue
             if not ok:
-                missing = amount - self.pending_close.balance(wallet, coin)  # a defer may already have re-added it
-                if missing > POSITION_EPSILON:
-                    self.pending_close.add(wallet, coin, side, missing, now, cap=amount)
                 released.pop(marker, None)
-                atomic_write_json(marker_path, released)  # refused before send: retried on the next startup
+                atomic_write_json(marker_path, released)  # refused before any order: the row is retried next startup
             out.append((k, str(reason)))
         return out
 
@@ -9015,7 +9019,7 @@ class SenderGateway:
                                   timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> float:
         """EXIT/REDUCE only (8 Dec incident: ARB/ADA/ONDO/POL shorts left open after the leader closed, because each
         partial close was below the $10 minimum and was held with nothing to release it). A reduce-only close below the
-        minimum notional is rounded UP to the minimum, so it is sent instead of parked. Reduce-only, so it can never open
+        minimum notional is rounded UP to the minimum, so it is sent instead of parked. Capped at the position, so it can never flip the side (the wire reduce-only flag is still set by _close_wire_plan). It can never open
         exposure. Capped at the account position and our own sleeve, and the over-close is bounded by
         HL_LIVE_EXIT_UPLIFT_MAX_ABS_USD. Otherwise the wire size is returned unchanged (the existing hold applies)."""
         if not bool(intent.reduce_only_intended) or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
@@ -9040,6 +9044,8 @@ class SenderGateway:
 
     def _merge_pending_close(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
                             timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+        if _is_pending_release(intent):
+            return wire_size, 0.0  # the release's own balance is settled on its fill, never merged into the wire again
         """The close plus the held balance, once that is a whole lot at the minimum notional and never more than the exchange
         holds in the coin. Returns (size, consumed); consumed is the part of the balance this close carries.
         (wire_size, 0.0) when nothing is taken from the balance."""
@@ -9061,6 +9067,15 @@ class SenderGateway:
     def _pending_close_settle_sent(self, intent: "Intent", timing: Dict[str, Any], response: Any) -> None:
         """Settle the held balance only on a confirmed fill of this close: a rejected close keeps it, and a partial fill
         settles only the part that filled (the rest stays held)."""
+        if _is_pending_release(intent):
+            _ok, status, _oid, _err = self._parse_hl_response(response)
+            try:
+                filled = fnum(response["response"]["data"]["statuses"][0]["filled"]["totalSz"], 0.0) if status == "ORDER_FILLED" else 0.0
+            except Exception:
+                filled = 0.0
+            if filled > POSITION_EPSILON:  # only what filled leaves the balance; a partial fill keeps the rest owed
+                self.pending_close.settle(intent.fill.leader_wallet, intent.fill.coin, filled)
+            return
         merged = float(timing.get("pending_close_merged") or 0.0)
         base = float(timing.get("pending_close_base") or 0.0)
         _ok, status, _oid, _err = self._parse_hl_response(response)
