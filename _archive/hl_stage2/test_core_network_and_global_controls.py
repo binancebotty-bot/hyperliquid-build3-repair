@@ -337,7 +337,7 @@ def global_controls_tests() -> None:
         # a SELL with a sleeve is a close: the leader fill flattens the leader, so the start proves it
         intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, start="1.0" if (side == "SELL" and sleeve) else None))
         fake = FakeExchange()
-        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
         gw._resolve_coin = lambda coin: dict(resolved)
         gw._get_exchange_client = lambda *a, **k: fake
         gw._exchange_client_has_symbol = lambda *a, **k: True

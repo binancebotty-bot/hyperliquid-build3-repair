@@ -4595,12 +4595,7 @@ class IntentBuilder:
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
-        if lifecycle == "EXIT" and (fill.raw or {}).get("converge_reason") and (fill.raw or {}).get("startPosition") is None:
-            # A converge close is a full close of the engine sleeve by construction: the leader is flat or already on the
-            # other side, so there is no reduction fraction to establish. Closes are never blocked for a missing fraction.
-            copy_size = min(abs(before), round(abs(fill.size), 8))
-            copy_notional = copy_size * fill.price
-        elif lifecycle == "EXIT":
+        if lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
             if raw_start is None:
                 # No startPosition: the reduction fraction is unknown. Closes are never blocked, so a reduce-only close
@@ -6868,6 +6863,8 @@ class SenderGateway:
 
     def _sleeve_now(self, intent: Intent) -> float:
         """Our ledger sleeve for this leader and coin (signed)."""
+        if self.ledger is None:
+            raise RuntimeError("_sleeve_now requires a ledger")
         return float(self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin)).get("signed_size") or 0.0)
 
     def _settle_owed_drain(self, intent: Intent, timing: Any, filled: float) -> None:
@@ -8643,7 +8640,7 @@ class SenderGateway:
     def _closes_whole_account_position(self, intent: "Intent", wire_size: float) -> bool:
         """The exchange accepts a close under its $10 minimum only when it closes the account's WHOLE position in the
         coin (run 5: a $0.005 reduce-only sliver of a larger PNUT position was rejected; Build 4 EXC-008: sub-minimum
-        residue is closed only by account-net convergence). True when the exchange's position in the coin is exactly
+        residue is closed only by a leader fill). True when the exchange's position in the coin is exactly
         this close, and the ledger agrees with the exchange."""
         exchange, reason = self._persisted_exchange_positions()
         if reason:
@@ -10932,11 +10929,8 @@ class LiveCopyCore:
         self.hot_send_workers = max(1, min(32, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 24))))
         self._hot_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
         self._hot_queue = self._hot_queues[0]
-        # run 5: convergence closes waited ~7.7 min behind a worker's batch of entries and were re-queued every few
-        # minutes without ever being sent. Closes (leader exits and convergence) get their own lane per worker,
-        # which the worker empties before every fill it sends.
+        # Leader exits get their own lane per worker, which the worker empties before every fill it sends.
         self._prio_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
-        self._converge_queued: set = set()  # sleeves with a convergence close still waiting on a worker
         self._queued_keys: set = set()  # guard keys of fills waiting on a worker
         self._pending_ts: Dict[str, Tuple[str, int]] = {}  # guard key -> (leader wallet, fill time) while queued or in flight
         self._coin_lane: Dict[str, Tuple[int, int]] = {}  # coin -> (lane, count of queued+in-flight fills)
@@ -10974,11 +10968,6 @@ class LiveCopyCore:
         self._last_copy_sweep = float("-inf")
         self._copy_thread: Optional[threading.Thread] = None
         self._copy_last: Dict[str, Any] = {}
-        self._converge_thread: Optional[threading.Thread] = None
-        self._converge_seen: Dict[Tuple[str, str, str], int] = {}   # sleeve -> first read showing the leader left
-        self._converge_sent: Dict[Tuple[str, str, str], int] = {}   # sleeve -> last close queued
-        self._converge_tries: Dict[Tuple[str, str, str], int] = {}  # sleeve -> closes queued so far
-        self._converge_last: Dict[str, Any] = {}
         self._hot_threads: List[threading.Thread] = []
         self._pending_seen: Dict[str, Tuple[int, str, str, str]] = {}  # guard key -> (queued at ms, wallet, coin, fill id)
         self._pending_rowed: set = set()
@@ -11006,10 +10995,10 @@ class LiveCopyCore:
                 t.join(timeout=1.0)
         _drain_status_write_workers()
 
-    def _prewarm_with_parity(self, fill: LeaderFill, local_block: bool, converge: bool = False) -> None:
+    def _prewarm_with_parity(self, fill: LeaderFill, local_block: bool) -> None:
         """The exchange reads a send needs (IntentBuilder.prewarm) plus the parity gate's leader read, side by side."""
         parity_warm = None
-        if (not local_block and not converge and self.cfg.liq_parity_enabled()
+        if (not local_block and self.cfg.liq_parity_enabled()
                 and not _fill_dir(fill).startswith(("close", "liquidat"))):  # the gate only judges entries and adds
             def _warm_parity():
                 try:
@@ -11066,7 +11055,7 @@ class LiveCopyCore:
             self._pending_seen[key] = (utc_now_ms(), str(fill.leader_wallet), str(fill.coin), str(fill.leader_fill_id))
             # Dynamic per-coin lane assignment (P2a):
             # - If coin already has queued/in-flight fills, use its lane (order kept)
-            # - For close fills (CONVERGE or leader exit) with no existing lane, use shard-based assignment
+            # - For leader exits with no existing lane, use shard-based assignment
             #   so they go to the same lane as manually queued entries for that coin
             # - Otherwise pick the lane with the fewest queued+in-flight fills
             if coin_key in self._coin_lane:
@@ -11159,8 +11148,6 @@ class LiveCopyCore:
                 notes=f"worker {tname} has been on this fill for {(now - at) // 1000}s; all thread stacks written to stuck_threads_{now}.txt")
 
     def _is_close_fill(self, fill: LeaderFill) -> bool:
-        if fill.source == "CONVERGE":
-            return True
         try:
             return self.ledger.classify_leader_side_for_wallet(fill.leader_wallet, fill.coin, fill.side)[0] == "EXIT"
         except Exception:
@@ -11254,9 +11241,6 @@ class LiveCopyCore:
                 self._pending_ts.pop(_gk, None)
                 self._pending_seen.pop(_gk, None)
                 self._pending_rowed.discard(_gk)
-                if f.source == "CONVERGE":
-                    raw = f.raw if isinstance(f.raw, dict) else {}
-                    self._converge_queued.discard((f.leader_wallet, canonical_coin_key(f.coin), str(raw.get("position_id") or "")))
                 # Decrement coin lane count (P2a dynamic lanes)
                 coin_key = canonical_coin_key(f.coin)
                 if coin_key in self._coin_lane:
@@ -11853,15 +11837,12 @@ class LiveCopyCore:
         # A resting missed-entry limit the leader no longer supports is withdrawn, and any fill it got is owned by
         # the ledger, BEFORE this fill is classified: the leader's close must find that position. The cancel and the
         # fill read are network calls, so they are made before the send lock; only the ledger update is under it.
-        converge = str(fill.source or "").upper() == "CONVERGE"
-        # a convergence close is not a leader fill: it must not stamp the leader's side with the local clock (that
-        # would refuse the leader's next real entry) nor withdraw limits
-        withdrawn = [] if converge else self.sender.cancel_resting_entries_against(fill)
+        withdrawn = self.sender.cancel_resting_entries_against(fill)
         withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn) if withdrawn else None
         # only fills that can reach the exchange pay for the mid/exposure reads (a locally blocked fill keeps only
         # the cached leader-equity read that sizing needs)
         local_block = self.intent_builder.blocked_locally(fill, entry_block_reason)
-        self._prewarm_with_parity(fill, local_block, converge)
+        self._prewarm_with_parity(fill, local_block)
         stamp_fill(fill, "prewarm_done_ms")
         with self._send_lock:
             stamp_fill(fill, "lock_acquired_ms")
@@ -11874,17 +11855,6 @@ class LiveCopyCore:
                     fill.leader_wallet, fill.coin, fill.side)
             except Exception:
                 _lc = ""
-            if converge:
-                _sl = self.ledger.sleeve(fill.leader_wallet, fill.coin)
-                _want = (fill.raw or {})
-                if (_lc != "EXIT" or str(_sl.get("position_id") or "") != str(_want.get("position_id") or "")
-                        or fnum(_sl.get("signed_size")) * fnum(_want.get("sleeve_size")) <= 0):
-                    self.audit.append_reconciliation(
-                        "CONVERGE_CLOSE", "CONVERGE_CLOSE_DROPPED_SLEEVE_CHANGED", leader_wallet=fill.leader_wallet,
-                        coin=fill.coin, leader_fill_id=fill.leader_fill_id, action="NO_SEND",
-                        notes=(f"queued for position {_want.get('position_id')} size {_want.get('sleeve_size')}; now "
-                               f"{_sl.get('position_id')} size {_sl.get('signed_size')} ({_lc}): never opened or added to"))
-                    return False, "CONVERGE_CLOSE_DROPPED_SLEEVE_CHANGED", None
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
             if _is_exit_or_reduce:
                 # Always re-attempt exits across session restarts. Track in processed so the
@@ -11905,7 +11875,7 @@ class LiveCopyCore:
             with prof("send_lock:intent_build"):
                 intents = self.intent_builder.build_all(fill)  # build order: flip closes precede replacement entries
             intent = intents[-1]
-            if not converge and self._defer_unreadable_truth(fill, intent, merged_ids):
+            if self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
             for _built in intents:
                 self.intents_by_id[_built.intent_id] = _built
@@ -12542,115 +12512,6 @@ class LiveCopyCore:
         self._copy_thread.start()
         if os.getenv("HL_LIVE_HTTP_KEEPALIVE", "1") != "0" and not bval(os.getenv("HL_LIVE_DISABLE_NETWORK_REFRESH"), False):
             _XNET.start_keepalive(sorted({HL_INFO_URL, HL_LEADER_INFO_URL}), fnum(os.getenv("HL_LIVE_HTTP_KEEPALIVE_SEC"), 20.0))
-
-    # ---- convergence: no leader exit is ever lost ------------------------------------------------------------------
-    def converge_once(self) -> Dict[str, Any]:
-        """Close every engine sleeve whose leader is now flat or on the other side (run 5: 2,523 leader exits were
-        dropped while sending was off and 20 sleeves sat on leaders that had already left). Only while armed; the
-        leader's CURRENT position on the leader network is the truth, read twice at least
-        HL_LIVE_CONVERGE_CONFIRM_SEC (20 s) apart before acting; an unreadable leader is never acted on. The close is
-        an ordinary leader-close copy through the send queue, so every gate (ownership, pending exit, reduce-only)
-        applies. One close per sleeve per HL_LIVE_CONVERGE_RETRY_SEC (120 s)."""
-        out: Dict[str, Any] = {"at_ms": utc_now_ms(), "checked": 0, "candidates": 0, "queued": 0, "unreadable": 0}
-        if not self.cfg.master_switch_now() or self.sender.sender_key_invalid:
-            out["status"] = "SENDING_OFF"
-            self._converge_last = out
-            return out
-        with self._send_lock:
-            sleeves = [(w, c, fnum(r.get("signed_size")), str(r.get("position_id") or ""))
-                       for w, m in (self.ledger.data.get("by_wallet") or {}).items() if isinstance(m, dict)
-                       for c, r in m.items() if isinstance(r, dict) and abs(fnum(r.get("signed_size"))) > POSITION_EPSILON]
-        by_wallet: Dict[str, List[Tuple[str, float, str]]] = {}
-        for w, c, size, pid in sleeves:
-            by_wallet.setdefault(w, []).append((c, size, pid))
-        now = utc_now_ms()
-        confirm_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CONVERGE_CONFIRM_SEC"), 20.0)) * 1000)
-        retry_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CONVERGE_RETRY_SEC"), 120.0)) * 1000)
-        seen_now: set = set()
-        for wallet, rows in by_wallet.items():
-            dexes = sorted({c.split(":", 1)[0].lower() if ":" in c else "" for c, _s, _p in rows})
-            exp = _XNET.master_exposure(wallet, dexes, fetcher=LEADER_FETCHER, info_url=HL_LEADER_INFO_URL,
-                                        timeout=HTTP_TIMEOUT_SEC)
-            if not exp.get("ok"):
-                out["unreadable"] += 1
-                continue
-            leader_net: Dict[str, float] = {}
-            for k, v in (exp.get("by_coin") or {}).items():
-                leader_net[canonical_coin_key(k)] = leader_net.get(canonical_coin_key(k), 0.0) + fnum((v or {}).get("net"))
-            for coin, size, pid in rows:
-                out["checked"] += 1
-                lead = leader_net.get(canonical_coin_key(coin), 0.0)
-                if abs(lead) > POSITION_EPSILON and lead * size > 0:
-                    continue  # the leader still holds this side
-                key = (wallet, canonical_coin_key(coin), pid)
-                seen_now.add(key)
-                out["candidates"] += 1
-                first = self._converge_seen.setdefault(key, now)
-                px = follower_mid(coin)
-                if px <= 0:
-                    continue
-                # dust (under the minimum order value) the exchange may refuse even reduce-only: retry it rarely
-                wait_ms = max(retry_ms, 1_800_000) if abs(size) * px < self.cfg.min_notional() else retry_ms
-                tries = self._converge_tries.get(key, 0)
-                if tries >= 3:  # three closes did not take: the exchange or a gate refuses it; every 30 min from now
-                    wait_ms = max(wait_ms, 1_800_000)
-                if now - first < confirm_ms or now - self._converge_sent.get(key, 0) < wait_ms:
-                    continue
-                with self._queued_lock:
-                    if key in self._converge_queued:  # the last close is still waiting on a worker: never queue twice
-                        out["still_queued"] = out.get("still_queued", 0) + 1
-                        continue
-                reason = "LEADER_FLAT" if abs(lead) <= POSITION_EPSILON else "LEADER_OPPOSITE_SIDE"
-                close_side = "SELL" if size > 0 else "BUY"
-                fill = LeaderFill(f"converge:{wallet}:{canonical_coin_key(coin)}:{now}", wallet, coin, close_side, px,
-                                  abs(size), now, "CONVERGE", 0,
-                                  {"dir": "Close Long" if size > 0 else "Close Short", "converge_reason": reason,
-                                   "leader_net_now": lead, "position_id": pid, "sleeve_size": size})
-                self.audit.append_reconciliation(
-                    "CONVERGE_CLOSE", f"CONVERGE_{reason}", leader_wallet=wallet, coin=coin,
-                    action="CLOSE_ENGINE_SLEEVE_REDUCE_ONLY", leader_fill_id=fill.leader_fill_id,
-                    notes=(f"leader position now {lead}; engine sleeve {size} (position {pid}); confirmed over "
-                           f"{(now - first) / 1000:.0f}s; queued as a leader close (all exit gates apply)"))
-                self._converge_sent[key] = now
-                self._converge_tries[key] = self._converge_tries.get(key, 0) + 1
-                if self.async_dispatch:
-                    with self._queued_lock:
-                        self._converge_queued.add(key)
-                    if not self._dispatch_fill(fill):
-                        with self._queued_lock:
-                            self._converge_queued.discard(key)
-                else:
-                    self._process_leader_fill(fill, None, self._entry_sends_blocked_reason)
-                out["queued"] += 1
-        for key in [k for k in self._converge_seen if k not in seen_now]:
-            self._converge_seen.pop(key, None)  # the leader is back on our side (or the sleeve closed): start over
-            self._converge_tries.pop(key, None)
-        out["status"] = "CONVERGE_CHECKED"
-        self._converge_last = out
-        return out
-
-    def start_convergence_thread(self, interval_sec: float) -> None:
-        if getattr(self, "_converge_thread", None) is not None:
-            return
-        interval = max(1.0, float(interval_sec))
-
-        def loop() -> None:
-            was_on = False
-            while not self._hot_stop_event.is_set():
-                on = False
-                try:
-                    on = self.cfg.master_switch_now()
-                    if on:
-                        self.converge_once()
-                except Exception as exc:
-                    log_error("converge_thread", exc)
-                # just armed: check again soon, so exits missed while off are confirmed and closed promptly
-                wait = min(interval, 5.0) if on and not was_on else interval
-                was_on = on
-                if self._hot_stop_event.wait(wait):
-                    break
-        self._converge_thread = threading.Thread(target=loop, daemon=True, name="HLCoreConverge")
-        self._converge_thread.start()
 
     def poll_wallets(self) -> List[str]:
         """Leaders the REST backstop reads this cycle. Default (HL_LIVE_POLL_ALL_ACTIVE, on) is every
@@ -14987,8 +14848,6 @@ def main() -> None:
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
-        if args.loop and bval(os.getenv("HL_LIVE_CONVERGE_THREAD", "1"), True):
-            core.start_convergence_thread(fnum(os.getenv("HL_LIVE_CONVERGE_INTERVAL_SEC"), 30.0))
         try:
             next_main_at = 0.0
             next_copy_poll_at = 0.0

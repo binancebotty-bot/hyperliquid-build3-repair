@@ -1,0 +1,125 @@
+"""Static invariant: every exchange order starts with a leader fill or an owned-close retry."""
+import ast
+from pathlib import Path
+import unittest
+
+
+CORE = Path(__file__).with_name("HL_Live_Copy_Service_Core.py")
+
+
+class SendProvenance(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = ast.parse(CORE.read_text(encoding="utf-8-sig"))
+        cls.methods = {}
+        cls.calls = []
+        cls.threads = []
+
+        class Scan(ast.NodeVisitor):
+            owner = ""
+            method = ""
+
+            def visit_ClassDef(self, node):
+                previous = self.owner
+                self.owner = node.name
+                self.generic_visit(node)
+                self.owner = previous
+
+            def visit_FunctionDef(self, node):
+                previous = self.method
+                self.method = node.name
+                cls.methods[(self.owner, node.name)] = node
+                self.generic_visit(node)
+                self.method = previous
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Call(self, node):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                    node.func.id if isinstance(node.func, ast.Name) else "")
+                if name in {"order", "_place_order", "send_if_allowed", "_send_real",
+                            "_queue_exit_recovery_if_needed", "_entry_add_rate_limit_recovery"}:
+                    cls.calls.append((name, self.owner, self.method, node.lineno))
+                if name == "Thread":
+                    target = next((kw.value for kw in node.keywords if kw.arg == "target"), None)
+                    if isinstance(target, ast.Attribute):
+                        target = target.attr
+                    elif isinstance(target, ast.Name):
+                        target = target.id
+                    else:
+                        target = ""
+                    cls.threads.append((target, self.owner, self.method, node.lineno))
+                self.generic_visit(node)
+
+        Scan().visit(cls.tree)
+
+    def test_wire_order_has_one_gated_entry_point(self):
+        source = CORE.read_text(encoding="utf-8-sig")
+        self.assertNotIn("HL_LIVE_CONVERGE", source)
+        self.assertNotIn("CONVERGE", source)
+        orders = [(owner, method) for name, owner, method, _ in self.calls if name == "order"]
+        self.assertEqual(orders, [("SenderGateway", "_place_order")])
+        places = {(owner, method) for name, owner, method, _ in self.calls if name == "_place_order"}
+        self.assertEqual(places, {
+            ("SenderGateway", "send_if_allowed"),
+            ("SenderGateway", "_queue_exit_recovery_if_needed"),
+            ("SenderGateway", "_entry_add_rate_limit_recovery"),
+        })
+        for helper in ("_queue_exit_recovery_if_needed", "_entry_add_rate_limit_recovery"):
+            callers = [method for name, _owner, method, _line in self.calls if name == helper]
+            self.assertTrue(callers)
+            self.assertEqual(set(callers), {"send_if_allowed"})
+        close_recovery = self.methods[("SenderGateway", "_queue_exit_recovery_if_needed")]
+        close_fields = {n.attr for n in ast.walk(close_recovery) if isinstance(n, ast.Attribute)}
+        self.assertTrue({"ledger", "sleeve", "leader_wallet", "coin", "position_id"} <= close_fields)
+        real_entries = {(owner, method) for name, owner, method, _ in self.calls
+                        if name == "_send_real" and owner == "SenderGateway"}
+        self.assertEqual(real_entries, {
+            ("SenderGateway", "send_if_allowed"),
+            ("SenderGateway", "guard_standing_closes"),
+        })
+        standing = self.methods[("SenderGateway", "guard_standing_closes")]
+        standing_fields = {n.attr for n in ast.walk(standing) if isinstance(n, ast.Attribute)}
+        self.assertTrue({"_standing_closes", "_send_real", "leader_fill_id"} <= standing_fields)
+
+    def test_all_sender_entries_are_fills_or_durable_owned_close_retries(self):
+        entries = [(owner, method) for name, owner, method, _ in self.calls if name == "send_if_allowed"]
+        self.assertEqual(set(entries), {
+            ("LiveCopyCore", "_process_leader_fill_inner"),
+            ("LiveCopyCore", "_retry_close_recovery_rows"),
+        })
+        retry = self.methods[("LiveCopyCore", "_retry_close_recovery_rows")]
+        names = {n.id for n in ast.walk(retry) if isinstance(n, ast.Name)} | {
+            n.attr for n in ast.walk(retry) if isinstance(n, ast.Attribute)}
+        strings = {n.value for n in ast.walk(retry) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        self.assertTrue({"send_attempt_recovery_rows", "_intent_from_send_attempt"} <= names)
+        self.assertTrue({"EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED",
+                         "EXIT_RECOVERY_PENDING_SDK_RETRY"} <= strings)
+
+    def test_send_off_leader_exit_is_not_queued_as_an_owed_close(self):
+        sender = self.methods[("SenderGateway", "send_if_allowed")]
+        off_lines = [n.lineno for n in ast.walk(sender) if isinstance(n, ast.Return) and any(
+            isinstance(p, ast.Constant) and p.value == "MASTER_REAL_ORDERS_OFF" for p in ast.walk(n))]
+        off_line = min(off_lines)
+        real_line = next(line for name, owner, method, line in self.calls
+                         if name == "_send_real" and owner == "SenderGateway" and method == "send_if_allowed")
+        self.assertLess(off_line, real_line)
+
+    def test_background_threads_cannot_create_a_non_fill_send_path(self):
+        targets = {target for target, _owner, _method, _line in self.threads}
+        self.assertFalse(any("converge" in target.lower() for target in targets))
+        worker = self.methods[("LiveCopyCore", "_hot_send_loop_inner")]
+        worker_calls = {n.attr for n in ast.walk(worker) if isinstance(n, ast.Attribute)}
+        self.assertTrue({"_drain_priority", "_plan_batch", "_run_plan"} <= worker_calls)
+        plan = self.methods[("LiveCopyCore", "_run_plan")]
+        self.assertIn("_process_leader_fill", {n.attr for n in ast.walk(plan) if isinstance(n, ast.Attribute)})
+        deferred = self.methods[("LiveCopyCore", "_deferred_loop")]
+        self.assertIn("_dispatch_fill", {n.attr for n in ast.walk(deferred) if isinstance(n, ast.Attribute)})
+        self.assertTrue({"_hot_send_loop", "_lane", "_deferred_loop"} <= targets)
+        retry_cycle = self.methods[("LiveCopyCore", "run_cycle")]
+        cycle_calls = {n.attr for n in ast.walk(retry_cycle) if isinstance(n, ast.Attribute)}
+        self.assertIn("_retry_close_recovery_rows", cycle_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

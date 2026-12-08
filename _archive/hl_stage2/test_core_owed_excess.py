@@ -89,11 +89,11 @@ gw, led, st = world({A: 12.0, D: -2.0}, 0.0)
 r = send(gw, "SELL", 12)
 check("READABLE_FLAT_SHARED_SENDS_NOTHING", r[1] == 0.0 and r[2], str(r))
 
-# 7) converge residual through the gateway: a sole residual 2 with the exchange flat is held, and the repair clears it
+# 7) a residual with the exchange flat is held, and the repair clears it
 gw, led, st = world({A: 2.0}, 0.0)
 r = send(gw, "SELL", 2)
-rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "converge residual")
-check("CONVERGE_RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
+rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "residual")
+check("RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
 
 # 8) shared coin but the LEDGER does not match the EXCHANGE: exchange +10, ledger sum -8 (our 12, other -20).
 #    Boss 30 Nov 12:38Z ruling (4): a mismatch only alerts. The owned 12 goes out NOT reduce-only, and the exchange ends at -2.

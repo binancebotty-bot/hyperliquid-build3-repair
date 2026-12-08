@@ -78,6 +78,10 @@ def plan(size, ledger_may_lag, sleeve=0.0):
 
 
 class LagOwnedCapTests(unittest.TestCase):
+    def test_sleeve_lookup_requires_a_ledger(self):
+        with self.assertRaisesRegex(RuntimeError, "_sleeve_now requires a ledger"):
+            core.SenderGateway._sleeve_now(SimpleNamespace(ledger=None), make_exit_intent(1.0))
+
     def test_lagging_zero_sleeve_does_not_drop_fill_proven_close(self):
         self.assertEqual(plan(1.0, ledger_may_lag=True)[1], 1.0)
 
