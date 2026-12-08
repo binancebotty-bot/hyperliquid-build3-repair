@@ -92,6 +92,7 @@ def plan(side, size, ex, lag, mode="ON", min_ok=lambda s: True, intent_size=None
         c.LIVE_FILLS_CSV = fills_path
         try:
             me = SimpleNamespace(ledger=Ledger(0, 0), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: "ON"))
+            me._reduce_only_for_intent = lambda i: True
             me._fresh_exchange_net = lambda coin: ex
             me._floor_wire_size = lambda s, d: round(s, d)
             me._sleeve_now = lambda i: 1.0
