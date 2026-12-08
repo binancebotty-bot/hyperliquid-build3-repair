@@ -119,8 +119,10 @@ def test_off_and_close_only_buttons_confirm_before_posting(tmp_path, monkeypatch
 
 def test_invalid_send_mode_fails_closed_and_missing_mode_is_off(tmp_path, monkeypatch):
     ui, _ = _setup(tmp_path, monkeypatch)
-    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "OFF"
-    assert ui._send_mode({"auto_send_enabled": True}) == "OFF"
+    # Triage C (2026-12-08): the UI shows an invalid stored value as UNKNOWN by design (HL_Copy_App_SSOT._send_mode
+    # docstring). The sending decision is the core's, which maps invalid to OFF (test_send_switch_rows SW01).
+    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "UNKNOWN"
+    assert ui._send_mode({"auto_send_enabled": True}) == "UNKNOWN"  # missing value: UNKNOWN by design (Triage C)
 
 def test_on_requires_confirmed_post(tmp_path, monkeypatch):
     ui, TestClient = _setup(tmp_path, monkeypatch)
