@@ -192,3 +192,18 @@ This integration is based on the tests branch engine at `717de075cf5e6d2b4f5e95f
 - Interpreter and command: `C:/Users/wigmore/.hermes/hermes-agent/venv/Scripts/python.exe -m pytest -q _archive/hl_stage2/test_matrix_ord.py`; exit **0**, `3 passed in 0.48s`.
 - Environment: scratch-local `HERMES_HOME`, `TMPDIR`, `TEMP`, `TMP`, and `HL_LIVE_AUDIT_DIR`; `HL_LIVE_ENV_FILE` points to the absent scratch `absent.env`; `HL_LIVE_WS_ENABLED=0`; leader/follower network testnet. No live engine/network action.
 - The three passing tests comprise one focused ORD-009 classifier assertion and two explicit scope/prerequisite probes. They do **not** certify three new row behaviors; ORD-005 and ORD-010 remain uncertified.
+
+## RISK3 and PRICE3 dispositions (2026-12-08)
+
+These dispositions add no engine or test-code changes. No placeholder test files were copied. The entries below record only the scoped scratch reports; they do not claim tests beyond those stated.
+
+### RISK3
+
+- New behavior tests added: **0**. New-test results: **0 PASS / 0 FAIL / 0 SKIP** (no behavior test cases were collected or run).
+- **11 in-scope rows documented**: RISK-001/002/003/004/005/007/008/012/013/014/016. Their proof boundaries are the matrix execution requirement: UI/config value -> live_config.json -> running-engine decision-time enforcement -> order_intents reason -> exchange order/no-order observation. RISK-005 additionally requires a mainnet-follower run; RISK-012/013 have open policy decisions; RISK-014 requires stale/unknown-state decision-path proof; RISK-016 requires a SenderGateway/ledger behavior test and exchange observation. These are documented boundaries, not row-level PASS/FAIL verdicts. RISK-009 and RISK-010 are outside this RISK3 scope.
+- No test process, live engine, or exchange placement was run for RISK3.
+
+### PRICE3
+
+- Existing tests rerun: **PRICE-003 and PRICE-008; 2 passed, exit 0**. This is a rerun of existing tests, not new behavior coverage.
+- Four previously skipped rows remain **SKIPPED**: PRICE-001 (the record says validated-freshness mark does not reach apply_fixed_sleeve_event(); required timestamp/age, wire-price and independent-book/fill oracle is unavailable through the supplied Gateway fixture); PRICE-002 (legacy source reference requires re-derivation and no verified cache path was established through Gateway); PRICE-004 (no row threshold for “unacceptable” is specified, and realistic cases need a liquid book); PRICE-006 (requires an independent executable-price snapshot and exchange fill, with the record noting mainnet proof for meaningful adverse-diff evidence). No new behavior tests were executed for these rows; disposition skips are not coverage.
