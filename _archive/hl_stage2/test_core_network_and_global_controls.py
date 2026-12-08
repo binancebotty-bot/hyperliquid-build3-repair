@@ -439,8 +439,10 @@ def global_controls_tests() -> None:
     check("R3_STALE_MIDS_COUNT_AS_NONE", c.follower_mid("BTC") == 0.0)
     book["positions"] = [{"coin": "BTC", "szi": "10", "positionValue": "990"}]
     status, calls, _ = send({"marketable_bps": 10}, side="SELL", mid=0.0, sleeve=10.0)
+    # Close crossing rule (commit 72167888: close_base_bps = max(marketable_bps + 1, HL_LIVE_CLOSE_OFFSET_BPS=50)):
+    # a SELL close from base 100 rests 50 bps through the book = 99.5. Stale expectation 98.9 (10 bps) removed.
     check("R3_EXIT_PRICED_FROM_OWN_POSITION_WHEN_NO_MID",
-          len(calls) == 1 and calls[0]["reduce_only"] is False and abs(calls[0]["px"] - 98.9) < 0.01, f"{status} {calls}")
+          len(calls) == 1 and calls[0]["reduce_only"] is False and abs(calls[0]["px"] - 99.5) < 0.01, f"{status} {calls}")
     book["positions"] = []
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     status, calls, _ = send({}, side="SELL", mid=0.0, sleeve=10.0)
@@ -471,7 +473,8 @@ def global_controls_tests() -> None:
         check("F3_STALE_MID_BLOCKS_ENTRY_DECISION", d[0] == "SEND_BLOCKED_RISK" and "no fresh follower" in d[1], str(d))
         c.MIDS_FETCHER = mids_fetcher
         status, calls, _ = send({"marketable_bps": 20}, side="SELL", mid=120.0, sleeve=10.0)
-        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.8) < 1e-9, f"{status} {calls}")
+        # Close crossing rule (commit 72167888): base 100, offset max(20 + 1, 50) = 50 bps -> 99.5. Stale expectation 99.8 removed.
+        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.5) < 1e-9, f"{status} {calls}")
     finally:
         c.LEADER_NETWORK = saved_leader
         c.MIDS_FETCHER = mids_fetcher
