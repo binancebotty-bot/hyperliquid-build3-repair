@@ -59,6 +59,7 @@ def main() -> None:
                        "HL_LIVE_ENV_FILE": str(tmp / "none.env")})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     c.DAY_VOLUME_FETCHER = _LiquidEverything
     import HL_Copy_App_SSOT as ui
     from fastapi.testclient import TestClient
