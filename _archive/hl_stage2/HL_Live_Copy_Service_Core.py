@@ -7752,13 +7752,71 @@ class SenderGateway:
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
-        if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
-            diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
-            if diff_bps > close_diff_alert_bps(self.cfg.max_close_adverse_diff_pct()):
-                self.audit.append_reconciliation(
-                    "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
-                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
-                    notes=f"diff_vs_mid_bps={diff_bps:.2f}; limit={limit_px}; mid={follower_px}; alert only, not blocking")
+        # BOSS RULING (CLOSE tolerance): outside tolerance + in profit = SEND marketable; outside + loss = REST LIMIT at leader price (GTC) + alert (NOT IOC escalation)
+        close_tolerance_pct = self.cfg.max_close_adverse_diff_pct()
+        rest_gtc_at_leader = False
+        tolerance_rest = False
+        tolerance_alert_status = ""
+        if close_tolerance_pct > 0 and closing_now and follower_px > 0:
+            # Tolerance is measured as adverse diff between LEADER fill price and FOLLOWER mid (not limit_px which includes close offset)
+            leader_px = fnum(intent.fill.price, 0.0)
+            if leader_px > 0:
+                adverse_bps = ((leader_px - follower_px) / leader_px * 10000.0) if intent.copy_side == "SELL" else ((follower_px - leader_px) / leader_px * 10000.0)
+                alert_bps = close_diff_alert_bps(close_tolerance_pct)
+                if adverse_bps > alert_bps:
+                    # Outside tolerance: check if close is profitable at current mid vs sleeve entry_price
+                    profitable = False
+                    try:
+                        if self.ledger:
+                            sleeve = self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin))
+                            entry_price = fnum(sleeve.get("entry_price"), 0.0)
+                            if entry_price > 0:
+                                # SELL close = closing long: profitable if mid > entry
+                                # BUY close = closing short: profitable if mid < entry
+                                if intent.copy_side == "SELL":
+                                    profitable = follower_px > entry_price
+                                else:
+                                    profitable = follower_px < entry_price
+                    except Exception:
+                        profitable = False
+                    if not profitable:
+                        # Outside tolerance AND not profitable: rest GTC at leader price, do not send IOC
+                        # Double-rest prevention: check if this sleeve already has a tolerance rest
+                        with self._resting_lock:
+                            existing_rest = self._standing_closes.get(intent.sleeve_id)
+                            if existing_rest and existing_rest.get("oid"):
+                                # Already has a resting tolerance close; do not rest again, alert instead
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={intent.fill.price}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; duplicate rest prevented; existing oid={existing_rest.get('oid')}")
+                                # Continue to send marketable instead of resting again
+                            else:
+                                rest_gtc_at_leader = True
+                                tolerance_rest = True
+                                limit_px = intent.fill.price  # leader price
+                                gtc_px = limit_px
+                                rest_now = True
+                                tolerance_alert_status = "TOLERANCE_REST_AT_LEADER"
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; resting GTC at leader price")
+                    else:
+                        # Outside tolerance BUT profitable: alert only, send marketable (IOC)
+                        self.audit.append_reconciliation(
+                            "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_PROFITABLE",
+                            leader_wallet=intent.fill.leader_wallet,
+                            leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                            notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; profitable; sending marketable")
+                elif adverse_bps > 0:
+                    # Within tolerance but adverse: alert only
+                    self.audit.append_reconciliation(
+                        "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
+                        leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                        notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; within tolerance; alert only")
         wire_size = self._floor_wire_size(intent.copy_size, sz_dec)
         wire_notional = abs(wire_size * limit_px)
         cfg_min_for_uplift = DEFAULT_MIN_NOTIONAL
@@ -7957,9 +8015,33 @@ class SenderGateway:
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
-                return self._resting_entry_result(
-                    intent, sdk_coin, response, limit_px, wire_size, timing, missed,
-                    "price moved beyond tolerance before the copy")
+                if tolerance_rest:
+                    # Tolerance rest: register in _standing_closes (close path), not _resting_entries (missed-entry path)
+                    ok, status, oid, parsed_error = self._parse_hl_response(response)
+                    if ok and status == "ORDER_RESTING" and oid:
+                        with self._resting_lock:
+                            self._standing_closes[intent.sleeve_id] = {
+                                "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": wire_size,
+                                "side": intent.copy_side, "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+                                "position_id": intent.position_id, "limit_px": limit_px, "sz_dec": sz_dec,
+                                "placed_ms": utc_now_ms(),
+                                "reduce_only": bool(use_reduce_only), "sleeve_signed": self._sleeve_now(intent), "wallet": intent.fill.leader_wallet,
+                                "led_net": self.ledger.coin_net(canonical_coin_key(intent.fill.coin)) if self.ledger else 0.0,
+                                "sleeve_tol": 0.0,
+                            }
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    # Return tolerance-specific status for test assertion
+                    return False, "TOLERANCE_REST_AT_LEADER", {
+                        "exchange_response": response, "oid": oid, "limit_px": limit_px, "wire_size": wire_size,
+                        "copy_notional": abs(wire_size * limit_px), "exchange_called": True, "error": parsed_error, "timing": timing,
+                        "reject_category": "", "terminal_state": "TOLERANCE_REST_AT_LEADER",
+                        "operator_action": "MONITOR_TOLERANCE_REST", "order_type": "REAL_GTC_TOLERANCE_REST",
+                        "reduce_only_sent": use_reduce_only,
+                        "notes": f"close outside tolerance not profitable; rested GTC at leader price {limit_px}"}
+                else:
+                    return self._resting_entry_result(
+                        intent, sdk_coin, response, limit_px, wire_size, timing, missed,
+                        "price moved beyond tolerance before the copy")
             ok, status, oid, parsed_error = self._parse_hl_response(response)
             reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
             close_attempts = 1 if closing_now else 0
