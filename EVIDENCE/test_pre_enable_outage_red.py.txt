@@ -1,0 +1,8 @@
+test_fill_before_enable_is_still_pre_enable (__main__.PreEnableOutage.test_fill_before_enable_is_still_pre_enable) ... ok
+test_outage_fill_after_enable_is_not_pre_enable (__main__.PreEnableOutage.test_outage_fill_after_enable_is_not_pre_enable) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.002s
+
+OK
+exit=0

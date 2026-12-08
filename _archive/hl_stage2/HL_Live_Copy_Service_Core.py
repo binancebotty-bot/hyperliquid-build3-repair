@@ -11807,18 +11807,20 @@ class LiveCopyCore:
 
     def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
         """Catch-up: log enabled-wallet fills only; pre-enable history is silent but durably deduped."""
+        newly_accepted = False
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.accept_leader(fill.leader_fill_id)
+            newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id)
             self.dedupe.confirm_leader(fill.leader_fill_id)
             for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
                 self.dedupe.accept_leader(sid)
                 self.dedupe.confirm_leader(sid)
-        self.dedupe.accept_leader(fill.leader_fill_id)
-        self.audit.append_reconciliation(
-            "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
-            leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
-            terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
-            notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
+        newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id) or newly_accepted
+        if newly_accepted:
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
+                terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
+                notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
         self.dedupe.confirm_leader(fill.leader_fill_id)
         self._rows_for_closed_late_siblings(fill, why)
 
