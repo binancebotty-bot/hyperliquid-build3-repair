@@ -1090,7 +1090,9 @@ def classify_operator_action(status: str, reject_category: str = "", lifecycle: 
     return "REVIEW_REQUIRED"
 
 
-def classify_integrity_severity(terminal_state: str) -> str:
+def classify_integrity_severity(terminal_state: str, severity: str = "") -> str:
+    if str(severity or "").upper() == "CRITICAL":
+        return "RED"
     state = str(terminal_state or "").upper()
     if not state or state in {"ORDER_REJECTED_TERMINAL", "EXCHANGE_ERROR_TERMINAL", "SEND_STATUS_UNKNOWN"}:
         return "RED"
@@ -2598,7 +2600,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
     ]
     generic_terminal_rows = [
         r for r in active_terminal_rows
-        if classify_integrity_severity(str(r.get("terminal_state") or "")) == "RED"
+        if classify_integrity_severity(str(r.get("terminal_state") or ""), str(r.get("severity") or "")) == "RED"
         and str(r.get("terminal_state") or "") in {"ORDER_REJECTED_TERMINAL", "EXCHANGE_ERROR_TERMINAL", "SEND_STATUS_UNKNOWN", ""}
     ]
     audit_only_rejects = [
@@ -2617,7 +2619,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         if (r.get("event") == "OWNERSHIP_GATE" or str(r.get("status") or "").startswith("OWNERSHIP_GATE_"))
         and is_current_core_row(r)
     ]
-    terminal_severities = [classify_integrity_severity(str(r.get("terminal_state") or r.get("status") or "")) for r in active_terminal_rows]
+    terminal_severities = [classify_integrity_severity(str(r.get("terminal_state") or r.get("status") or ""), str(r.get("severity") or "")) for r in active_terminal_rows]
     close_rejects = [
         r for r in active_terminal_rows
         if str(r.get("terminal_state") or "").startswith("CLOSE_")
