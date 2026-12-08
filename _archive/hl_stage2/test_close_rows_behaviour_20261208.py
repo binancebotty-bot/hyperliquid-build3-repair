@@ -81,14 +81,31 @@ class CloseRowBehaviour(unittest.TestCase):
         record("CR_RO_03", ok is False)
         self.assertFalse(ok)
 
-    # CR-RO-04 (line 9): unreadable net -> owned size, NOT reduce-only. Targets the netting-retry helper only; the
-    # first-send path (_close_wire_plan) returns False here already. Retarget to _close_wire_plan to cover that path.
-    def test_CR_RO_04_unreadable_exchange_not_reduce_only(self):
-        s = make_self(exchange_net=10.0)
-        s._persisted_exchange_positions = lambda: ({}, "SNAPSHOT_UNAVAILABLE")
-        ok = s._reduce_only_on_wire(make_close("SELL", 12.0), 12.0)
-        record("CR_RO_04", ok is False)
-        self.assertFalse(ok)
+    # CR-RO-04 (line 9): unreadable net -> owned size, NOT reduce-only. Retargeted to the FIRST-SEND path
+    # (_close_wire_plan), not the netting-retry helper. Owned-size helper stubbed so only the reduce-only flag is tested.
+    def test_CR_RO_04_unreadable_net_first_send_not_reduce_only(self):
+        from types import SimpleNamespace as NS
+        me = NS(_sleeve_now=lambda *a: 1000.0, owed=NS(clear=lambda *a: None, get=lambda *a: None),
+                _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0,
+                _settle_owed_drain=lambda *a, **k: None, ledger=LedgerStub(10.0),
+                cfg=NS(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"),
+                _reduce_only_for_intent=lambda i: True,
+                _persisted_exchange_positions=lambda: ({}, "exchange snapshot unavailable"),
+                _fresh_exchange_net=lambda coin: None,
+                _floor_wire_size=lambda s, d: round(s, d),
+                _owe_close_excess=lambda *a: None,
+                _sole_sleeve_on_coin=lambda i: True,
+                _fill_proven_owned=lambda i: 10.0)
+        intent = core.Intent(
+            intent_id="intent-rows-04", fill=core.LeaderFill("f4", "leader", "PNUT", "SELL", 1.0, 10.0, 1, "T"),
+            copy_side="SELL", copy_size=10.0, copy_notional=10.0, wallet_mode="LIVE", copy_mode="fixed",
+            decision="EXIT_ALLOWED", reason="EXIT", sleeve_id="leader|PNUT", position_id="pos-04",
+            position_direction_before="LONG", wallet_position_before=10.0, coin_net_before=10.0,
+            reduce_only_intended=True, reduce_only_sent_planned=True, notes="lifecycle=EXIT")
+        os.environ["HL_LIVE_CLOSE_TO_TARGET"] = "1"
+        ro, size, _skip = core.SenderGateway._close_wire_plan(me, intent, 10.0, 2, lambda s: True, {}, False)
+        record("CR_RO_04", ro is False)
+        self.assertFalse(ro, f"unreadable net sent reduce-only: size={size}")
 
     # CR-RO-05: an entry is never reduce-only.
     def test_CR_RO_05_entry_never_reduce_only(self):

@@ -24,3 +24,18 @@ Judged against ops/BOSS_RULES_CHECKLIST.md line 9 and the 12-07 sleeve-cap rulin
 - CR_RO_01 FAIL, CR_RO_03 FAIL: engine sets reduce-only by netting (fault, line 9).
 - CR_RO_02, CR_RO_05 PASS.
 - CR_RO_04: targets the netting-retry helper only; first-send unreadable path covered by close_to_target UNREADABLE (passes at big sleeve). Retarget pending.
+
+## Update 10:55Z (round 2)
+- LEDGER_MAY_LAG: PROVEN HARNESS. With _fill_proven_owned stubbed to 10, returns (False, 10.0, ""), matching the expectation.
+- test_close_retry_consume_red: STALE FIXTURE SEAM. Retries are fed via send_attempt_recovery_rows, but the engine (since d8faea07) reads them from reconciliation.csv via iter_audit_history. With reconciliation=RETRIES all 3 pass.
+- test_core_standing_close_guard: 4 LAG_* failures are the same unstubbed owned-size helper (harness). With it stubbed, they pass.
+  REMAINING: REDUCE_ONLY_ROWS_ARE_LEFT_ALONE. Guard returns cancel (n=1) for an aged reduce-only standing row; test expects left alone. Test and guard contradict each other. NEEDS A RULING: should an aged reduce-only standing close be cancelled? Not called a fault.
+- CR_RO_04: retargeted to _close_wire_plan (first send). PASS: unreadable net gives reduce-only False.
+- CR_RO_01, CR_RO_03: FAIL, engine faults (netting sets reduce-only).
+
+## Any-age replay (ad532a1f)
+- test_core_missed_fills_any_age.py PASSES but proves nothing about the cap: it seeds the cursor at now-10d-2h, so the 10d-1h fill is after the cursor and no age cap applies. Its docstring "expected RED" is stale.
+- test_core_missed_fill_10d_no_cursor_20261208.py (new): cursor cleared. ON ad532a1f the 10d-1h, 8d and 2d fills are NOT replayed (only the 1h fill is). A_ANY_AGE FAIL.
+- Code: backstop start = cursor - overlap when a cursor exists (any age, no clamp); when cursor == 0 it is now - 24h - overlap (HL_LIVE_POLL_WINDOW_MS). The memory's HL_LIVE_POLL_MAX_CATCHUP_MS does NOT exist on ad532a1f (only mentioned in test docstring). A LEADER_HISTORY_GAP audit row is written for cursors older than 7d but does not replay.
+- AMBIGUITY: test_core_missed_fills_any_age D_PRE_START says pre-start history is silent by design. A cursor-0 wallet may be intended as "new, silent". Needs a ruling: does a missing cursor after an outage count as "new" or as "missed"?
+- Fix branches per coordinator: claude/missed-fills-replay-proof and claude/fix-c-stale-replay. Not checked out here.
