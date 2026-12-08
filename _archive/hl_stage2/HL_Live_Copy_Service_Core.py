@@ -1383,6 +1383,16 @@ def load_json(path: Path, default: Any) -> Any:
     return default
 
 
+def load_json_strict(path: Path, default: Any) -> Any:
+    """Load settings without hiding failures; only a missing file uses the default."""
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: {exc}") from exc
+
+
 _HEADER_OK: Dict[str, Tuple[Tuple[str, ...], int, int, int]] = {}  # path -> (columns checked, st_dev, st_ino, size after OUR last append): the header is read once per file, not per append
 
 
@@ -3238,14 +3248,14 @@ class ConfigManager:
             return "OFF"
         mtime = self._mtime()
         if mtime and mtime != self._switch_mtime:
-            fresh = load_json(self.config_path, None)
+            fresh = load_json_strict(self.config_path, None)
             if isinstance(fresh, dict):
                 self._switch_mtime = mtime
                 self._switch_mode = self._send_mode_of(fresh)
         return getattr(self, "_switch_mode", None) or self.send_mode
 
     def _load(self) -> Dict[str, Any]:
-        cfg = load_json(self.config_path, {})
+        cfg = load_json_strict(self.config_path, {})
         if not isinstance(cfg, dict):
             cfg = {}
         cfg.setdefault("wallets", {})
@@ -12763,6 +12773,7 @@ class LiveCopyCore:
             self.sender.cfg = self.cfg
         except Exception as exc:
             log_error("hot_config_reload", exc)
+            raise  # D2: a failed settings read is an engine fault; never continue on stale config
         if getattr(self, "dedupe", None) is not None:
             self.dedupe.set_enable_times({w: self.cfg.enabled_at_ms(w) for w in set(self.poll_wallets()) | set(self.wallets)})
         wallet_modes = self.cfg.wallet_mode_counts()

@@ -33,8 +33,11 @@ def main():
         check("missing mode + legacy env ON sends nothing", cm.master_real_orders_enabled is False, "send_mode=" + repr(cm.send_mode) + " enabled=" + repr(cm.master_real_orders_enabled))
         os.environ["HL_LIVE_AUTO_SEND_ENABLED"] = "1"
         cfg_file.write_text("{ this is not json", encoding="utf-8")
-        cm = C.ConfigManager(config_path=cfg_file)
-        check("corrupt config + legacy env ON sends nothing", cm.master_real_orders_enabled is False, "send_mode=" + repr(cm.send_mode) + " enabled=" + repr(cm.master_real_orders_enabled))
+        try:
+            C.ConfigManager(config_path=cfg_file)
+            check("corrupt config raises named settings fault", False, "no fault raised")
+        except RuntimeError as exc:
+            check("corrupt config raises named settings fault", "SETTINGS_UNREADABLE:" in str(exc), str(exc))
         os.environ.pop("HL_LIVE_AUTO_SEND_ENABLED", None)
         for want in ("OFF", "CLOSE", "ON"):
             cm = fresh({"global_controls": {"send_mode": want}, "wallets": wallets})
