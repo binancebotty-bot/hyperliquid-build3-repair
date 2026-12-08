@@ -24,7 +24,8 @@ def guard(row, sleeve=10.0, led_net=10.0, ex_net=10.0, age_ms=1000, cancel_ok=Tr
     rows.clear(); cancels = []
     row = dict(row, placed_ms=c.utc_now_ms() - age_ms)
     me = SimpleNamespace(_resting_lock=threading.RLock(), _standing_closes={"s1": row}, ledger=Ledger(sleeve, led_net), audit=Audit(),
-                         _standing_guard_ms=0, cfg=SimpleNamespace(send_mode_now=lambda: gmode))
+                         _standing_guard_ms=0, cfg=SimpleNamespace(send_mode_now=lambda: gmode,
+                                                                   master_switch_now=lambda: gmode == "ON"))
     me._fresh_exchange_net = lambda coin: ex_net
     me._exchange_client_for_coin = lambda coin: (object(), "BTC")
     me._cancel_order = lambda ex, sdk, oid: (cancels.append(oid), {"response": {"data": {"statuses": ["success" if cancel_ok else {"error": "boom"}]}}})[1]
@@ -68,8 +69,9 @@ check("FAILED_RECOVERY_CANCEL_DOES_NOT_BLOCK_CLOSE",
 
 n, can, _ = guard(base, gmode="CLOSE")
 check("HEADER_CLOSE_ONLY_DOES_NOT_CANCEL_A_STANDING_CLOSE", n == 0 and not can)
-n, can, left = guard(dict(base, reduce_only=True), age_ms=10 ** 9)
-check("REDUCE_ONLY_ROWS_ARE_STILL_CANCELLED_WHEN_STALE", n == 1 and can == ["7"] and "s1" not in left)
+n, can, left = guard(dict(base, reduce_only=True), age_ms=10 ** 9, gmode="CLOSE")
+check("REDUCE_ONLY_ROWS_ARE_LEFT_ALONE_WHEN_REPLACEMENT_SENDING_IS_OFF",
+      n == 0 and not can and "s1" in left)
 n, can, left = guard(dict(base, sleeve_signed=10.0, sleeve_tol=3.0), sleeve=7.0)
 check("SLEEVE_MAY_SHRINK_BY_THE_UNSEEN_PART_FILL", n == 0, str((n, can)))
 n, can, left = guard(dict(base, sleeve_signed=10.0, sleeve_tol=3.0), sleeve=5.0)

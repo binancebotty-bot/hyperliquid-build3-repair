@@ -5580,6 +5580,11 @@ class SenderGateway:
                             why = f"the follower's target moved (needs {need:.8g}, order {delta:.8g})"
                 if not why:
                     continue
+                # A legacy reduce-only close owns an obligation: do not remove it
+                # when the replacement sender is disabled.
+                if (why == "older than the maximum age" and row.get("reduce_only")
+                        and not self.cfg.master_switch_now()):
+                    continue
                 exchange, sdk_coin = self._exchange_client_for_coin(coin)
                 response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
                 statuses = (response or {}).get("response", {}).get("data", {}).get("statuses", []) if isinstance(response, dict) else []
