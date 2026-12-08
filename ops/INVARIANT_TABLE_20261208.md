@@ -103,3 +103,35 @@ Map covers the changed Core hunk groups and remaining runtime production files i
 - `cf973b6f0c73977b5c4d336369bc14c1f55e0031` findings remain **historical/scoped PASS** only for held-close and ORD-002 criteria; they are not full-surface acceptance.
 - `53c169940b4fe6613d4f12e377bb0a46bcb860e2` fail-open reservation findings at Core 5057–5058 and malformed-status handling at 6431–6433 are **superseded by the fixes present at c124** for those two points only. This does not supersede unrelated reds or confer a broad PASS.
 - **Verdict at c124: RETURN** for the M6/M7 candidate reds and owed-restart failure. Browser pill remains environment-blocked; reservation suites are candidate-only evidence.
+
+
+## 2026-12-08 addendum — lane returns, final-head ruling, and soak gate
+
+**Documentation basis:** winning docs branch base `c1651df3618acbccfa3fc7e2a438c06d1144e55c`; lane reviews, final-head review, and soak-gate prep dated 2026-12-08. These are recorded dispositions, not new tests or certification.
+
+### Lane verdicts — all RETURN
+
+| Reviewed lane tip | Finding | Disposition |
+|---|---|---|
+| M6 `a89a23c4175f696956e856fa176098a782fffd8f` | Production delta is comment-only; executable behavior is unchanged. The M6 cycle still FAILS: no `MISSED_ENTRY_LEADER_ALREADY_CLOSED` row for m39; Core cycle at 12858 and row writer at 11808–11824. | **RETURN** — production repair absent and named assertion unmet. |
+| Send-off restart `49c91f2b0bff7389777e2dfc50de672b3eb2b8c0` | Test-only fixture/expectation change: sleeve 0.5→0.8 and drain 0.3→0.6. Production defect unchanged; owed amount remains 0.5 vs expected 0.2. | **RETURN** — revised fixture does not fix production. |
+| H3 on/off `bbd337631986bdf31b1a314e4179088699c20150` | ENTRY send ON/OFF test only; no production change. Owed/held EXIT under OFF remains failing at 0.5 vs 0.2. | **RETURN** — test does not cover/fix the failing EXIT behavior. |
+
+### Final head `c124e82b` — RETURN under governing tolerance ruling
+
+Basis: reviewed head `c124e82b405f9b08d723c702159e759f67a5253e` against `ad532a1fa36990deac6a70be7687d5ea76af2e36`. Core is net +94 lines versus the base. Converge production code is gone/deleted; no convergence/mop-up path is claimed. This does not confer a broad PASS.
+
+**Governing coordinator tolerance ruling (applied as supplied):** enforce `max_close_adverse_diff_pct` on close branches; when adverse close difference is within tolerance, the close proceeds; outside tolerance, a close still in profit must send, otherwise use a resting LIMIT at the leader price and alert. Preserve the `pre_enable` cutoff from `enabled_at`, with engine-start fallback when no explicit enable time exists. Enforce the sleeve cap. Converge remains deleted (no convergence/mop-up production path). The `ops/BOSS_RULES_CHECKLIST.md` file is absent at the reviewed head, so it is not represented as present evidence; the supplied coordinator ruling governs.
+
+RETURN gaps: Core 7746–7753 is alert-only and lacks the profit-vs-loss branch and resting-limit branch required by the ruling. Missing tests include close profit split, leader-close resting-resolution, periodic alert when leader never closes, and `pre_enable` `enabled_at`/fallback. The final-head review also reports two missed-entry script failures with no baseline comparison; do not treat them as established new regressions or as a pass. The three lane RETURNs above retain their own exact findings.
+
+### Soak gate — NOT MET; deploy withheld
+
+- `trading_stack/_tools/soak_check.py:26` is pinned to prefix `ad532a1f`; the soak check therefore does not establish green/reviewed status for a different candidate.
+- The launcher is idempotent and does not back up files or stop/restart an already-running engine. Invocation alone is not a replacement deploy procedure.
+- Live Core PID 48712 was observed; repository HEAD was `ad532a1fa36990deac6a70be7687d5ea76af2e36`, and the on-disk Core blob matched that HEAD. The running process's loaded SHA and cwd were not independently proven. Do not equate disk/blob identity with loaded-code identity.
+- Required green-and-reviewed candidate gate is not established. Deployment is withheld pending that gate and an authorized backup/stop/restart and identity verification procedure.
+
+### Cross-references unchanged
+
+ENG-011 engine-red and RISK-010 `max_diff_pct` unenforced remain as previously recorded; this addendum does not alter those rows or their status.
