@@ -268,7 +268,7 @@ def main() -> None:
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
 
     # ---- S2: stale entries ------------------------------------------------------------------------------------
-    config(marketable_bps=20)
+    config(send_enabled=True, marketable_bps=20)   # Triage C: sends need send_mode ON; missing send_mode is OFF
     set_mid(100.1)   # 10 bps worse than the leader: inside tolerance
     led = c.ManualLedger(path=tmp / "s2.json")
     fresh = c.IntentBuilder(c.ConfigManager(), led).build(fill("BUY"))
@@ -316,11 +316,12 @@ def main() -> None:
     led = ledger(a=2.0)
     snapshot(2.0)
     g = gateway(FakeExchange(), led)
-    check("N2_SINGLE_LEADER_CLOSE_STAYS_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is True)
+    # Boss line 9 (checklist): closes are not reduce-only by label; the first send is never reduce-only (717de075).
+    check("N2_SINGLE_LEADER_CLOSE_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is False)
     led = ledger(a=447.0, b=-447.0)
     snapshot(447.0)   # records and exchange disagree: never open what the records don't explain
     g = gateway(FakeExchange(), led)
-    check("N3_RECORDS_DISAGREE_STAYS_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 447.0), 447.0) is True)
+    check("N3_RECORDS_DISAGREE_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 447.0), 447.0) is False)
     led = ledger(a=1.0, b=-3.0)
     snapshot(-2.0)
     g = gateway(FakeExchange(), led)
@@ -328,7 +329,7 @@ def main() -> None:
     led = ledger(a=2.0, b=-1.0)
     snapshot(1.0)
     g = gateway(FakeExchange(), led)
-    check("N5_PARTIAL_CLOSE_INSIDE_THE_NET_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 1.0), 1.0) is True)
+    check("N5_PARTIAL_CLOSE_INSIDE_THE_NET_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 1.0), 1.0) is False)
     check("N5_PARTIAL_CLOSE_PAST_THE_NET_NOT_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is False)
     led = ledger(a=1.0, b=-1.0)
     snapshot(0.0)
@@ -355,6 +356,7 @@ def main() -> None:
     check("N8_OPPOSITE_ENTRY_NEVER_SKIPPED", c.classify_send_lifecycle(it) == "ENTRY" and it.copy_side == "SELL"
           and "BLOCK" not in str(it.decision), f"{c.classify_send_lifecycle(it)} {it.decision}")
 
+    config(send_enabled=True)   # Triage C: the retry tests send for real through the fake exchange
     # a close rejected because the account moved first: once the records catch up it is resent without reduce-only
     led = ledger(a=447.0)
     snapshot(447.0)   # stale: B's opposite fill not seen yet by either view
