@@ -424,9 +424,16 @@ class ControlRowsTests(unittest.TestCase):
     # ORD-002 (checklist line 9): closes are NOT reduce-only by label. reduce-only only where the exchange requires it
     # or the size cannot be worked out, never set by intent. An EXIT intent alone must not produce reduce_only=True.
     def test_ORD002_close_not_reduce_only_by_label(self):
-        self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("EXIT", side="SELL", before=0.5)),
-                         "EXIT label forces reduce_only; checklist line 9 says closes are never reduce-only by intent")
-        self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("ENTRY")))
+        exit_i = _intent("EXIT", side="SELL", before=0.5)
+        fn = getattr(core.SenderGateway, "_reduce_only_on_wire", None)  # renamed on the fix batch
+        if fn is not None:
+            self.assertFalse(fn(exit_i, 1.0, False),
+                             "EXIT with no exchange requirement must not be reduce-only (checklist line 9)")
+            self.assertFalse(fn(_intent("ENTRY"), 1.0, False))
+        else:
+            self.assertFalse(core.SenderGateway._reduce_only_for_intent(exit_i),
+                             "EXIT label forces reduce_only; checklist line 9 says closes are never reduce-only by intent")
+            self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("ENTRY")))
 
     # ORD-008: exchange preflight rejects a zero wire size before the exchange call
     def test_ORD008_zero_wire_size_rejected_before_exchange(self):
