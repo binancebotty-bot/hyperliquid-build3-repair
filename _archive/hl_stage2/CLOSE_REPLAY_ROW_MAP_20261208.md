@@ -95,3 +95,11 @@ Matrix result is shown as found in the file, not re-verified.
 - ENG-015 (sign flip): partly covered by CR_RO_02 (flip with agreeing ledger is not reduce-only). PASS.
 - Standing close guard re-send (no matrix ID found): SG-RESEND-01. FAIL.
 Not covered here: PRICE-005, PRICE-008, B4-I22, B4-I11, B4-I04, ENG-002, ENG-003, ENG-009, RISK-004/006/014/015, SET-002/008, B4-I01/I02/I25/I26, UI rows (skipped by request).
+
+## Close-specific rows, round 3 (running tests)
+- B4-I22 (reduction not trapped by block/allow lists): test_close_rows_b4i22_price005_20261208.py. PASS (EXIT and REDUCE allowed while symbol blocked and illiquid; entry still blocked, control).
+- PRICE-005 (reduction never trapped by entry protection): same file. PASS (small reduction allowed under min notional; small entry still blocked, control).
+- B4-I11 (owned sleeve survival): test_owned_sleeve_survival_b4i11_20261208.py. PASS (sleeve written by a fill survives a new ManualLedger on the same file).
+- PRICE-008 (close adverse diff alert-only, never blocks): NOT RUN. The alert and non-blocking logic is inline in the send function (around line 7553); needs a full send harness. Code reading only.
+- ENG-009 (event-lineage persistence): NOT RUN. No lineage implementation found in HL_Live_Copy_Service_Core.py (grep 'lineage' has no hits). Needs a spec from the matrix row before a test can be written.
+- RISK-014 (stale/uncertain state containment): NOT RUN. The unreadable-exchange path is covered by close-plan tests, but containment as a row needs a defined oracle.
