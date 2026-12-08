@@ -29,28 +29,31 @@ def load(text):
     CFG.write_text(text, encoding="utf-8")
     try:
         cfg = c.ConfigManager(CFG)
-        return "OK", cfg
-    except RuntimeError as exc:
+    except RuntimeError as exc:  # pre-ruling behaviour: raise
         return ("FAULT", str(exc))
     except Exception as exc:
         return ("OTHER", "%s: %s" % (type(exc).__name__, exc))
+    # Boss ruling 8 Dec: the engine STARTS in closes-only degraded mode and NAMES the fault.
+    if getattr(cfg, "settings_fault", ""):
+        return ("DEGRADED", cfg.settings_fault)
+    return "OK", cfg
 
 
 # 1. A JSON string is valid JSON but not settings -> must be a named fault.
 kind, detail = load(json.dumps("not settings"))
-check("STRING_SETTINGS_RAISE_NAMED_FAULT", kind == "FAULT" and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
+check("STRING_SETTINGS_NAMED_FAULT", kind in {"FAULT","DEGRADED"} and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
 
 # 2. A bare number likewise.
 kind, detail = load("42")
-check("NUMBER_SETTINGS_RAISE_NAMED_FAULT", kind == "FAULT" and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
+check("NUMBER_SETTINGS_NAMED_FAULT", kind in {"FAULT","DEGRADED"} and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
 
 # 3. A JSON list likewise (lists are not settings either).
 kind, detail = load("[1,2,3]")
-check("LIST_SETTINGS_RAISE_NAMED_FAULT", kind == "FAULT" and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
+check("LIST_SETTINGS_NAMED_FAULT", kind in {"FAULT","DEGRADED"} and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
 
 # 4. Genuinely unparseable still raises (unchanged behaviour).
 kind, detail = load("{broken")
-check("UNPARSEABLE_STILL_RAISES", kind == "FAULT" and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
+check("UNPARSEABLE_STILL_NAMES_FAULT", kind in {"FAULT","DEGRADED"} and "SETTINGS_UNREADABLE" in str(detail), (kind, detail))
 
 # 5. Valid settings still load (fidelity: the fix must not block good configs).
 kind, detail = load(json.dumps({"auto_send_enabled": True, "global_controls": {"send_mode": "ON"}, "wallets": {}}))
