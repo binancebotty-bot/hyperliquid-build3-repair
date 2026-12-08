@@ -1,0 +1,134 @@
+"""Red-first close-tolerance coverage (testnet harness only).
+
+The fixture intentionally follows test_close_missing_follower_mid.gateway()/intent().
+It stubs _pre_exchange_asset_safety, _pre_send_ownership_gate, and
+_validate_final_wire_order permissively, and replaces _place_order with a recorder.
+Those gates are therefore NOT under test here. Tolerance behavior is exercised
+through send_if_allowed/_send_real, including the real close pricing/recovery path.
+
+The leader-close resting-resolution test is an explicit xfail until an existing
+leader-close resolution entry point can be driven from this fixture: this base
+has no discovered call matching the missed-entry resolver contract. Do not treat
+that xfail as coverage or silently skip it.
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_TMP = Path(tempfile.mkdtemp(prefix="close_tolerance_"))
+os.environ.update({
+    "HL_LIVE_AUDIT_DIR": str(_TMP / "audit"),
+    "HL_LIVE_ENV_FILE": "/nonexistent",
+    "HL_LIVE_WS_ENABLED": "0",
+    "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
+    "HL_LIVE_PREWARM_SYMBOL_META": "0",
+    "HL_LIVE_PREWARM_SDK_CLIENT": "0",
+    "HL_LIVE_HOT_SEND_WORKERS": "1",
+    "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0",
+    "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64,
+    "HL_LEADER_NETWORK": "testnet",
+    "HL_FOLLOWER_NETWORK": "testnet",
+})
+import HL_Live_Copy_Service_Core as c
+
+LEADER = "0x" + "a" * 40
+CALLS = []
+ENTRY_PX = 100.0
+FOLLOWER_MID = 90.0
+
+class FakeExchange:
+    def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        CALLS.append(dict(coin=coin, is_buy=is_buy, size=size, px=px, tif=tif, reduce_only=reduce_only))
+        # A marketable attempt fills; a recovery GTC is recorded by this seam too.
+        if str(tif).lower() == "gtc":
+            return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": "stand-1"}}]}}}
+        return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "close-1"}}]}}}
+
+    def cancel(self, coin, oid):
+        return {"status": "ok", "response": {"data": {"statuses": ["success"]}}}
+
+RESOLVED_BTC = {"ok": True, "sdk_coin": "BTC", "raw_coin": "BTC", "sz_decimals": 3,
+                "price_max_decimals": 2, "perp_dexs": [""], "sdk_order_compatible": True,
+                "min_order_value_usd": 10.0, "min_size": 0.001, "status": "OK"}
+
+def configure(tolerance_pct):
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {
+        "auto_send_enabled": True,
+        "global_controls": {"send_mode": "ON", "marketable_bps": 5,
+                            "max_close_adverse_diff_pct": tolerance_pct,
+                            "min_notional": 1, "max_order_notional_usd": 100000},
+        "wallets": {LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed",
+                             "fixed_notional": 1000, "enabled_at_ms": c.utc_now_ms() - 10000}},
+    })
+
+def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
+    configure(tolerance_pct)
+    led = c.ManualLedger(path=_TMP / ("ledger-%d.json" % len(CALLS)))
+    sleeve = led.sleeve(LEADER, "BTC")
+    sleeve["signed_size"] = held
+    # Explicit entry basis enables the profitable-close case.
+    sleeve["entry_price"] = entry
+    led._recompute_net(led.data)
+    gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    fake = FakeExchange()
+    gw._resolve_coin = lambda coin: dict(RESOLVED_BTC)
+    gw._get_exchange_client = lambda *a, **k: fake
+    gw._exchange_client_has_symbol = lambda *a, **k: True
+    gw._validate_final_wire_order = lambda *a, **k: (True, {})
+    gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+    gw._exchange_client_for_coin = lambda raw_coin: (fake, "BTC")
+    gw._pre_send_ownership_gate = lambda intent: (True, {})
+    gw._fresh_exchange_net = lambda coin: held
+    gw._place_order = lambda exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, *a, **k: (
+        CALLS.append(dict(coin=sdk_coin, is_buy=is_buy, size=size, px=limit_px, tif=tif,
+                          reduce_only=bool(reduce_only))) or
+        ({"status": "ok", "response": {"data": {"statuses": [
+            {"resting": {"oid": "stand-1"}} if str(tif).lower() == "gtc"
+            else {"filled": {"oid": "close-1"}}]}}})
+    )
+    gw.leader_reduced_since = lambda fill: 0
+    return gw
+
+def intent(size=1.0):
+    fill = c.LeaderFill("f-tol", LEADER, "BTC", "SELL", ENTRY_PX, size,
+                        c.utc_now_ms(), "TEST")
+    return c.Intent("i-tol", fill, "SELL", size, size * ENTRY_PX, "LIVE", "fixed",
+                    "EXIT_ALLOWED", "EXIT", "s-tol", "", "LONG", size, size,
+                    True, True, c.utc_now_ms(), "lifecycle=EXIT;")
+
+def send(mid, tolerance=1.0, held=1.0, entry=ENTRY_PX):
+    global FOLLOWER_MID
+    FOLLOWER_MID = mid
+    old = c.follower_mid
+    c.follower_mid = lambda coin: FOLLOWER_MID
+    try:
+        CALLS.clear()
+        gw = gateway(tolerance, held, entry)
+        result = gw.send_if_allowed(intent())
+        return gw, result
+    finally:
+        c.follower_mid = old
+
+def test_close_within_tolerance_sends_marketable():
+    gw, (ok, status) = send(99.5, tolerance=1.0)
+    assert ok and len(CALLS) == 1 and CALLS[0]["tif"] != "Gtc", (status, CALLS)
+
+def test_close_outside_tolerance_but_profitable_sends_marketable():
+    # Mid 90 is outside tolerance vs leader 100, but profitable over entry 80.
+    gw, (ok, status) = send(90.0, tolerance=1.0, entry=80.0)
+    assert ok and len(CALLS) == 1 and CALLS[0]["tif"] != "Gtc", (status, CALLS)
+
+def test_underwater_close_outside_tolerance_rests_and_reconciles():
+    gw, (ok, status) = send(90.0, tolerance=1.0, entry=100.0)
+    assert not ok and len(CALLS) == 1, (status, CALLS)
+    assert CALLS[0]["tif"].lower() == "gtc" and CALLS[0]["px"] == 100.0, (status, CALLS)
+    assert gw._standing_closes, "expected standing close registry _standing_closes"
+    # AuditLogWriter stores reconciliation via its configured audit path; status is the fallback assertion.
+    assert "TOLERANCE" in status.upper() or "RECOVERY" in status.upper(), status
+
+import pytest
+@pytest.mark.xfail(reason="No existing leader-close resting-resolution entry point could be exercised from this fixture on base; implementation lane must wire the missed-entry resolution path and replace this explicit failure with behavioral coverage.", strict=True)
+def test_standing_close_resolves_on_leader_close_partial_fill_is_owed():
+    pytest.fail("UNIMPLEMENTED TEST CONTRACT: drive the existing missed-entry leader-close resolver; cancel standing close; verify only filled quantity is removed and the sleeve-capped remainder is sent/resting")
