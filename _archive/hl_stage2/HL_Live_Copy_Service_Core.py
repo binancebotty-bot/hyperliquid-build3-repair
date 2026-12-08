@@ -5004,7 +5004,7 @@ class SenderGateway:
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
-                     cloid: Optional[str] = None) -> Any:
+                     cloid: Optional[str] = None, lifecycle: str = "ENTRY") -> Any:
         """The ONE physical exchange order call. Every order (IOC, IOC retry, rate-limit recovery,
         exit recovery) is serialised and paced here."""
         # Only the time slot is serialised (pacing, and a distinct signing nonce per order): the exchange calls of
@@ -5021,6 +5021,11 @@ class SenderGateway:
         sdk_cloid = _sdk_cloid(cloid) if cloid else None  # T1a: SDK Cloid so the order is findable after a crash
         if sdk_cloid is not None and _exchange_accepts_cloid(exchange):
             order_kwargs["cloid"] = sdk_cloid
+        send_mode = self.cfg.send_mode_now()
+        if send_mode == "OFF":
+            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+        if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
+            raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
         response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
         self._note_sender_key_rejection(response)
         return response
@@ -6319,7 +6324,7 @@ class SenderGateway:
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro)
+                                                  limit_px, "Gtc", _ro, lifecycle=classify_send_lifecycle(intent))
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             self._recovery_intent_ids.add(intent.intent_id)
             if ok and oid and status == "ORDER_RESTING":
@@ -6449,7 +6454,8 @@ class SenderGateway:
                 return already
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
-                                                  tif, False, timing, "entry_add_rate_limit_recovery_started_ms")
+                                                  tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
+                                                  lifecycle=lifecycle)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -7746,7 +7752,7 @@ class SenderGateway:
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid)
+                                         cloid=cloid, lifecycle=lifecycle)
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
@@ -7785,7 +7791,7 @@ class SenderGateway:
                 timing["close_ioc_retry_started_ms"] = utc_now_ms()
                 retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
                                                    retry_px, "Ioc", use_reduce_only, timing,
-                                                   "close_ioc_retry_exchange_started_ms")
+                                                   "close_ioc_retry_exchange_started_ms", lifecycle=lifecycle)
                 timing["close_ioc_retry_finished_ms"] = utc_now_ms()
                 response = retry_response
                 limit_px = retry_px
@@ -7814,7 +7820,7 @@ class SenderGateway:
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False)
+                                                           retry_px, "Ioc", False, lifecycle=lifecycle)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
                         if retry_ok:
@@ -7839,7 +7845,8 @@ class SenderGateway:
                                                                         intent.copy_side) is None:
                     gtc_px = rest_px
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
-                                                      "Gtc", False, timing, "missed_entry_limit_started_ms")
+                                                      "Gtc", False, timing, "missed_entry_limit_started_ms",
+                                                      lifecycle=lifecycle)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -7857,7 +7864,7 @@ class SenderGateway:
                         first_error = parsed_error
                         timing["netting_close_retry_started_ms"] = utc_now_ms()
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
-                                                     "Ioc", False)
+                                                     "Ioc", False, lifecycle=lifecycle)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
                         self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""

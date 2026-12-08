@@ -401,12 +401,18 @@ def main() -> None:
     check("P6_FILLED_STANDING_CLOSES_FORGOTTEN_EACH_CYCLE", g.prune_standing_closes() == 0 and not g._standing_closes)
     c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     led = ledger("p7", a_btc=2.0)
-    fake = FakeExchange([NO_MATCH])
+    class FlipOffExchange(FakeExchange):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+            response = super().order(coin, is_buy, size, px, tif, reduce_only)
+            config(send=False, marketable_bps=20)  # turn the switch off after the first IOC, before its retry
+            return response
+
+    config(send=True, marketable_bps=20)
+    fake = FlipOffExchange([NO_MATCH])
     g = gateway(fake, led)
-    time.sleep(0.02)
-    config(send=False, marketable_bps=20)   # switched off while the close was being sent
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P7_NO_STANDING_CLOSE_PLACED_AFTER_SENDING_IS_SWITCHED_OFF", [x["tif"] for x in fake.calls] == ["Ioc"], str(fake.calls))
+    check("P7_SWITCHED_OFF_BETWEEN_ATTEMPTS_BLOCKS_THE_CLOSE_RETRY",
+          [x["tif"] for x in fake.calls] == ["Ioc"], str(fake.calls))
 
     # ---- U: pending-exit guard is not "unclassified" ------------------------------------------------------------
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
