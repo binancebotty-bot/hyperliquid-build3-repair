@@ -5597,11 +5597,13 @@ class SenderGateway:
                 if not gone:
                     log_error("standing_close_guard_cancel", RuntimeError(json.dumps(response, default=str)[:300]))
                     continue  # still working: checked again next round
-                with self._resting_lock:
-                    live = self._standing_closes.get(sleeve_id)
-                    if live is not None and str(live.get("oid")) == str(row.get("oid")):
-                        self._standing_closes.pop(sleeve_id, None)
-                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                requeue_age_close = why == "older than the maximum age" and bool(row.get("reduce_only"))
+                if not requeue_age_close:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            self._standing_closes.pop(sleeve_id, None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                 cancelled += 1
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "STANDING_CLOSE_CANCELLED_BY_GUARD", leader_wallet=str(row.get("wallet") or ""), coin=coin,
@@ -5626,6 +5628,23 @@ class SenderGateway:
                     except Exception as exc:
                         log_error("standing_close_age_retry_size", exc)
                         size = 0.0
+                    retry_id = f"{row.get('intent_id') or row.get('oid')}:age-retry:{now}"
+                    retry_owed = bool(row.get("reduce_only"))
+                    retry_queued = not retry_owed
+                    if retry_owed and size > POSITION_EPSILON:
+                        try:
+                            retry_queued = self.owed.add(
+                                wallet, coin, side, size, retry_id, now, held=False)
+                        except Exception as exc:
+                            log_error("standing_close_age_retry_owed", exc)
+                        if not retry_queued:
+                            continue  # keep the cancelled row until its residual is durably queued
+                    if requeue_age_close:
+                        with self._resting_lock:
+                            live = self._standing_closes.get(sleeve_id)
+                            if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                                self._standing_closes.pop(sleeve_id, None)
+                                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                     price = fnum(row.get("limit_px"), 0.0)
                     mid = follower_mid(str(row.get("sdk_coin") or coin))
                     if mid > 0:
@@ -5633,7 +5652,6 @@ class SenderGateway:
                     elif price <= 0:
                         price = follower_position_mark(str(row.get("sdk_coin") or coin))
                     if side in {"BUY", "SELL"} and price > 0 and size > POSITION_EPSILON:
-                        retry_id = f"{row.get('intent_id') or row.get('oid')}:age-retry:{now}"
                         fill = LeaderFill(
                             str(row.get("leader_fill_id") or row.get("intent_id") or row.get("oid") or retry_id),
                             wallet, coin, side, price, size, now, "STANDING_CLOSE_AGE_RETRY")
@@ -5644,7 +5662,11 @@ class SenderGateway:
                             fnum(row.get("sleeve_signed"), size if side == "BUY" else -size),
                             fnum(row.get("led_net"), 0.0), True, False, now,
                             "lifecycle=EXIT; aged standing close repriced from the fresh follower mid")
-                        ok, status, result = self._send_real(retry_intent)
+                        if retry_queued:
+                            ok, status, result = self._send_real(
+                                retry_intent, {"owed_drain": size} if retry_owed else None)
+                        else:
+                            continue  # do not send an obligation the durable queue did not accept
                         if not ok and (not result.get("exchange_called") or status == "EXCHANGE_ERROR"):
                             self.audit.append_reconciliation(
                                 "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED", leader_wallet=wallet,
