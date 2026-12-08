@@ -3964,6 +3964,8 @@ class ManualLedger:
         delta = self.signed_delta(side, size)
         applied_delta = delta
         breach_reason = ""
+        if getattr(intent, "reduce_only_intended", False) and before * fnum(intent.wallet_position_before, 0.0) < -(POSITION_EPSILON ** 2):
+            breach_reason = "close fill contradicts the leader-side sleeve direction"
         # A real exchange fill is booked in full; a crossing remainder opens the new sleeve.
         applied_size = abs(applied_delta)
         breach_size = max(0.0, size - applied_size)
@@ -6059,10 +6061,9 @@ class SenderGateway:
             wallet = normalise_wallet(intent.fill.leader_wallet)
             key = canonical_coin_key(intent.fill.coin)
             sleeve = self._sleeve_now(intent)
-            if sleeve * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
-                return
-            amount = min(abs(fnum(intent.copy_size, 0.0)), abs(sleeve))
-            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(), held=True)
+            amount = abs(fnum(intent.copy_size, 0.0))
+            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(),
+                          sleeve_after=sleeve, held=True)
             log_error("close_held_no_ownership", RuntimeError(
                 f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={amount} "
                 f"intent={intent.intent_id}: {reason}"))
@@ -6838,7 +6839,12 @@ class SenderGateway:
         entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
         if not entry or not entry.get("held") or entry.get("side") != intent.copy_side:
             return 0.0
-        room = abs(self._sleeve_now(intent)) - new_size
+        held_sleeve = entry.get("sleeve_after")
+        current_sleeve = self._sleeve_now(intent)
+        # A later leader entry must never make an earlier unowned close actionable.
+        if held_sleeve is not None and abs(current_sleeve) > abs(float(held_sleeve)) + POSITION_EPSILON:
+            return 0.0
+        room = abs(current_sleeve) - new_size
         drain = self._floor_wire_size(round(min(float(entry["owed"]), max(0.0, room)), 10), sz_dec)
         if drain <= POSITION_EPSILON:
             return 0.0
@@ -11738,12 +11744,8 @@ class LiveCopyCore:
                 log_error("held_sibling_row", exc)
 
     def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
-        """Catch-up: a late entry the leader already closed again. One durable row; a fill older than its wallet's
-        enable time (or the engine start) is silent. Either way the id is confirmed, so a restart does not replay it."""
+        """Catch-up: every late entry the leader already closed gets one durable row before its id is confirmed."""
         self.dedupe.accept_leader(fill.leader_fill_id)
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.confirm_leader(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
-            return
         self.audit.append_reconciliation(
             "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
             leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
@@ -12866,7 +12868,7 @@ class LiveCopyCore:
             except Exception as exc:
                 _LIVE_INTEGRITY_WRITER.report_failure(exc)
             try:
-                summary.__dict__.update(self.state_writer.active_exit_guard_state(self.sender, utc_now_ms()))
+                summary.__dict__.update(ServiceStateWriter.active_exit_guard_state(self.sender, utc_now_ms()))
                 self.state_writer.write(summary, self.dedupe, self.cfg)
             except Exception as exc:  # a state json write must never end the cycle (or the process)
                 self.state_writer.report_failure(exc)

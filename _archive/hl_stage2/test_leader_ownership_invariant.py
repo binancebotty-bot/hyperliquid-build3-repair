@@ -36,37 +36,37 @@ class LeaderOwnershipInvariantTests(unittest.TestCase):
         sleeve["signed_size"] = signed_size
         self.ledger._recompute_net()
 
-    def test_leader_long_sell_fill_cannot_flip_sleeve_short(self):
+    def test_leader_long_sell_overshoot_ends_short_owned_by_leader(self):
+        """Zero-crossing = reduce + new open (ENG-015, core mechanic; ruling 12-08): the overshoot is booked as a short
+        for this leader, not flattened and not left in the account."""
         self.seed(1.0)
-        class Audit:
-            rows = []
-
-            def append_reconciliation(self, *args, **kwargs):
-                self.rows.append((args, kwargs))
-
-        audit = Audit()
-        result = core.CopyFillMatcher(self.ledger, audit)._book_copy_fill(
-            make_intent("SELL", 2.0), {"side": "SELL", "size": 2.0, "price": 100.0,
-                                        "copy_fill_id": "long-overclose"}
+        result = self.ledger.apply_copy_fill(
+            make_intent("SELL", 2.0), {"side": "SELL", "size": 2.0, "price": 100.0, "copy_fill_id": "long-overclose"}
         )
-        self.assertEqual(self.ledger.wallet_coin_position(LEADER, "BTC"), 0.0)
-        self.assertGreater(result.get("ownership_breach_size", 0.0), 0.0)
-        reloaded = core.ManualLedger(self.ledger.path)
-        breach = reloaded.data["ownership_breaches"][-1]
-        self.assertEqual(breach["fill_size"], 2.0)
-        self.assertEqual(breach["applied_size"], 1.0)
-        self.assertEqual(breach["breach_size"], 1.0)
-        self.assertEqual(audit.rows[-1][0][1], "OWNERSHIP_GATE_FILL_BOOKING_BREACH")
-        self.assertEqual(core.classify_integrity_severity("OWNERSHIP_GATE_FILL_BOOKING_BREACH"), "RED")
+        sleeve = self.ledger.sleeve(LEADER, "BTC")
+        self.assertEqual(self.ledger.wallet_coin_position(LEADER, "BTC"), -1.0)
+        self.assertEqual(sleeve["direction"], "SHORT")
+        self.assertEqual(sleeve["opened_by_intent_id"], "intent")
+        self.assertEqual(result["wallet_position_after"], -1.0)
+        self.assertNotIn("ownership_breaches", self.ledger.data)
 
-    def test_leader_short_buy_fill_cannot_flip_sleeve_long(self):
+    def test_leader_short_buy_overshoot_ends_long_owned_by_leader(self):
         leader = "0x" + "b" * 40
         self.seed(-1.0, leader)
-        result = self.ledger.apply_copy_fill(
+        self.ledger.apply_copy_fill(
             make_intent("BUY", 2.0, leader), {"side": "BUY", "size": 2.0, "price": 100.0, "copy_fill_id": "short-overclose"}
         )
-        self.assertEqual(self.ledger.wallet_coin_position(leader, "BTC"), 0.0)
-        self.assertGreater(result.get("ownership_breach_size", 0.0), 0.0)
+        self.assertEqual(self.ledger.wallet_coin_position(leader, "BTC"), 1.0)
+        self.assertEqual(self.ledger.sleeve(leader, "BTC")["direction"], "LONG")
+
+    def test_impossible_short_sleeve_with_leader_long_close_is_a_breach(self):
+        """Genuinely impossible state: our sleeve is SHORT while the fill says the leader was LONG and closing. The gate
+        must record a breach instead of silently booking it. (Expected RED until the engine books the breach.)"""
+        self.seed(-1.0)
+        result = self.ledger.apply_copy_fill(
+            make_intent("SELL", 1.0), {"side": "SELL", "size": 1.0, "price": 100.0, "copy_fill_id": "impossible"})
+        self.assertTrue(result.get("ownership_breach"), str(result))
+        self.assertTrue(self.ledger.data.get("ownership_breaches"))
 
     def test_leader_close_fill_is_booked_up_to_zero_without_being_blocked(self):
         self.seed(1.0)

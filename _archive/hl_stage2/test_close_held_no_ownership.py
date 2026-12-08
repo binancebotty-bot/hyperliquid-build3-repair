@@ -58,6 +58,14 @@ def run_checks():
     gw._pre_send_ownership_gate(close("SELL", 1.0, "h1"))
     e = gw.owed.get(LEADER, "BTC")
     check("HELD_CLOSE_NOT_HELD_TWICE", e is not None and abs(e["owed"] - 1.0) < 1e-9, str(e))
+    # A leader entry after the held close cannot make that old close actionable.
+    led.sleeve(LEADER, "BTC")["signed_size"] = 1.0
+    led._recompute_net(led.data)
+    timing = {}
+    plan = gw._close_wire_plan(close("SELL", 0.5, "entry-after-held"), 0.5, 2, OK, timing, False)
+    check("LATER_LEADER_ENTRY_CANNOT_ACTIVATE_OLD_HELD_CLOSE",
+          plan == (False, 0.5, "") and "owed_drain" not in timing,
+          f"plan={plan} timing={timing}")
     # H3: ownership appears (our sleeve 1.0, exchange 1.0); an owned close of 0.5 goes out with the held 0.5: 1.0 total
     gw, led = world({LEADER: 1.0}, 1.0)
     gw.owed = c.OwedCloseQueue(tmp / "h3.json")
