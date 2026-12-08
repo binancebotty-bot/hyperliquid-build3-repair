@@ -104,7 +104,10 @@ def main() -> int:
                 return "<server did not start>"
             out = subprocess.run(["node", "-e", NODE_PILL, f"{base}/live-copy"], capture_output=True, text=True,
                                  timeout=120, env=env, cwd=str(tmp))
-            return out.stdout.strip() or out.stderr.strip()
+            output = out.stdout.strip() or out.stderr.strip()
+            if "Cannot find module 'playwright'" in out.stdout + out.stderr:
+                return "<PILL_BROWSER_ENV_BLOCKED: Node cannot load the Playwright module>"
+            return output
         finally:
             server.terminate()
             try:
@@ -121,6 +124,9 @@ def main() -> int:
     ]
     for label, mode, engine, name, ok in cases:
         text = read_pill(mode, engine)
+        if text.startswith("<PILL_BROWSER_ENV_BLOCKED:"):
+            print(f"RESULT::PILL_BROWSER_ENV_BLOCKED | {text[1:-1]}", flush=True)
+            return 0
         print(f"  {label}: pill={text!r}", flush=True)
         check(name, ok(text), text)
     print(f"TOTAL={len(cases)} FAILED={len(FAILS)}", flush=True)

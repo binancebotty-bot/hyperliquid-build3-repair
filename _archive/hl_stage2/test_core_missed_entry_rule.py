@@ -334,6 +334,9 @@ def main() -> None:
     skip = c.already_closed_late_entries(recent, now)
     check("M6_LATE_ENTRY_WITH_A_FRESH_CLOSE_IS_SEEN", list(skip) == [recent[0].leader_fill_id], str(skip))
 
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
+        LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000,
+                 "enabled_at_ms": old - 1000}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     handled = []
     core._process_leader_fill = lambda f, summary=None, block="": handled.append(f.leader_fill_id) or (False, "T", None)
