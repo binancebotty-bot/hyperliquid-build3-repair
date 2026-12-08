@@ -92,6 +92,8 @@ class VirtualClock:
 def sender_gateway():
     gateway = RecordingSenderGateway.__new__(RecordingSenderGateway)
     gateway.slot_reservations = []
+    gateway.cfg = mock.Mock()
+    gateway.cfg.send_mode_now.return_value = "ON"
     gateway._exchange_order_lock = threading.Lock()
     object.__setattr__(gateway, "_last_exchange_order_ms", 0)
     gateway._exchange_rate_limit_cooldown_until_ms = 0
