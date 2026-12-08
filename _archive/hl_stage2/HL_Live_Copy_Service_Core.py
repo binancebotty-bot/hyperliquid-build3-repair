@@ -8522,13 +8522,17 @@ class SenderGateway:
             return None
         try:
             sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0)
+            before = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
             self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms(),
                                    cap=abs(sleeve))
         except Exception as exc:  # fail closed: a close that could not be held is not sent
             log_error("pending_close_add", exc)
             return None
         held = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
-        detail = (f"{reason}: close {size} held in pending balance {held} (not dropped); coin={sdk_coin}; "
+        added = held - before
+        dropped_excess = size - added
+        detail = (f"{reason}: close requested {size}; added={added}; held={held}; "
+                  f"dropped_excess={dropped_excess}; coin={sdk_coin}; "
                   f"intent_id={intent.intent_id}; leader_wallet={intent.fill.leader_wallet}")
         timing["pending_close_deferred"] = size
         try:
