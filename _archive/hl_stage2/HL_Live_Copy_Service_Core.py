@@ -7917,6 +7917,7 @@ class SenderGateway:
                 wire_size = uplift_size
                 wire_notional = abs(wire_size * limit_px)
         wire_size, _ = self._merge_pending_close(intent, wire_size, sz_dec, limit_px, timing, resolved)
+        wire_size = self._exit_min_notional_uplift(intent, wire_size, sz_dec, limit_px, timing, resolved)
         if wire_size <= 0:
             _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "rounds to zero at the lot size")
             if _held is not None:
@@ -8957,6 +8958,33 @@ class SenderGateway:
             "reject_category": "SIZE_OR_NOTIONAL_REJECTED", "terminal_state": "PENDING_CLOSE_DEFERRED",
             "operator_action": "HOLD_PENDING_CLOSE", "timing": timing, "limit_px": limit_px, "wire_size": 0.0,
         }
+
+    def _exit_min_notional_uplift(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
+                                  timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> float:
+        """EXIT/REDUCE only (8 Dec incident: ARB/ADA/ONDO/POL shorts left open after the leader closed, because each
+        partial close was below the $10 minimum and was held with nothing to release it). A reduce-only close below the
+        minimum notional is rounded UP to the minimum, so it is sent instead of parked. Reduce-only, so it can never open
+        exposure. Capped at the account position and our own sleeve, and the over-close is bounded by
+        HL_LIVE_EXIT_UPLIFT_MAX_ABS_USD. Otherwise the wire size is returned unchanged (the existing hold applies)."""
+        if not bool(intent.reduce_only_intended) or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return wire_size
+        if not (math.isfinite(limit_px) and limit_px > 0) or not (math.isfinite(wire_size) and wire_size > 0):
+            return wire_size
+        cfg_min = self._effective_symbol_min_notional(resolved or {})
+        if abs(wire_size * limit_px) >= cfg_min:
+            return wire_size
+        cap = self._pending_close_eligible(intent, wire_size)
+        if cap is None:
+            return wire_size  # ledger and exchange disagree, or no position: nothing to uplift against
+        dec = sz_dec if sz_dec is not None else 8
+        target = self._ceil_wire_size(cfg_min * 1.01 / limit_px, dec)
+        if target <= wire_size or target > abs(cap) + POSITION_EPSILON:
+            return wire_size  # a close that would have to exceed what we hold stays held
+        max_over_usd = max(0.0, fnum(os.getenv("HL_LIVE_EXIT_UPLIFT_MAX_ABS_USD"), 10.0))
+        if (target - wire_size) * limit_px > max_over_usd + 1e-9:
+            return wire_size
+        timing["exit_min_notional_uplift"] = f"{wire_size}->{target}"
+        return target
 
     def _merge_pending_close(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
                             timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
