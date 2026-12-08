@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import HL_Live_Copy_Service_Core as c
 
 R = []
+c.LIVE_FILLS_CSV = __import__('pathlib').Path('/nonexistent/fills.csv')  # TRIAGE 12-08: owned size = sleeve when no fill proof file
 def check(n, ok, d=""):
     R.append((n, bool(ok))); print(("PASS" if ok else "FAIL"), n, d); print("RESULT::%s_%s" % (n, "PASS" if ok else "FAIL"))
 
@@ -15,9 +16,10 @@ class Ledger:
 
 OWED = []
 
+# TRIAGE 12-08: sleeve stub 1000 (a 1.0 stub made the 12-07 sleeve cap clamp every size, not line 9)
 def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, lifecycle_exit=True, sz_dec=2, min_ok=None, env=None, lag=False, gmode="ON"):
     snap = ({"RESOLV": ex}, "") if readable else ({}, "exchange snapshot unavailable")
-    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
+    me = SimpleNamespace(_sleeve_now=lambda *a: 1000.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
     me._reduce_only_for_intent = lambda i: lifecycle_exit
     me._persisted_exchange_positions = lambda: snap
     me._fresh_exchange_net = lambda coin: (ex if readable else None)

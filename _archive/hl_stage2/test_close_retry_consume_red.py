@@ -84,7 +84,7 @@ def check(name, assertion):
 
 def flat_later_fill_appends_one_consumer_per_retry():
     sender = make_sender()
-    consume(sender)
+    consume(sender, reconciliation=RETRIES)  # TRIAGE 12-08: engine reads retries from reconciliation.csv (d8faea07)
     rows = [row for _args, row in sender.audit.rows if row.get("action") == "CLOSE_RETRY_CONSUMED"]
     assert len(rows) == len(RETRIES), f"expected one consumer row per retry, got {len(rows)}"
     assert {row.get("intent_id") for row in rows} == {"retry-1", "retry-2"}, rows
@@ -102,7 +102,7 @@ def nonflat_sleeve_appends_none():
 
 def second_run_appends_nothing():
     sender = make_sender()
-    consume(sender)
+    consume(sender, reconciliation=RETRIES)  # TRIAGE 12-08: same seam fix
     consumers = [{"action": "CLOSE_RETRY_CONSUMED", "terminal_state": "CLOSE_RETRY_CONSUMED",
                   "intent_id": retry["intent_id"]} for retry in RETRIES]
     consume(sender, reconciliation=consumers)
