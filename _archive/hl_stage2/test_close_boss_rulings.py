@@ -66,6 +66,48 @@ def run_checks():
     orig_alert, orig_fresh = c.log_error, None
     c.log_error = lambda name, exc=None, *a, **k: ALERTS.append(name)
     try:
+        # CR_RO_01: exchange netting alone never selects reduce-only.
+        gw = gateway(led_size=1.0, ex_net=1.0)
+        check("CR_RO_01_NETTING_DOES_NOT_SET_REDUCE_ONLY",
+              c.SenderGateway._reduce_only_on_wire(intent("EXIT", "SELL", 1.0), 1.0) is False)
+        check("EXCHANGE_REQUIRED_CLOSE_RETRY_MAY_USE_REDUCE_ONLY",
+              c.SenderGateway._reduce_only_on_wire(intent("EXIT", "SELL", 1.0), 1.0, True) is True)
+
+        # CR_RO_03: local sizing conditions do not set reduce-only; missing ownership blocks the send.
+        gw = gateway(led_size=1.0, ex_net=1.0)
+        close = intent("EXIT", "SELL", 1.0)
+        check("CR_RO_03_NO_SIZE_DECIMALS_NOT_REDUCE_ONLY",
+              gw._close_wire_plan(close, 1.0, None) == (False, 1.0, ""))
+        check("CR_RO_03_DUST_NOT_REDUCE_ONLY",
+              gw._close_wire_plan(close, 1.0, 3, timing={"dust_close_below_min_notional": "1<10"})
+              == (False, 1.0, ""))
+        os.environ["HL_LIVE_CLOSE_TO_TARGET"] = "0"
+        try:
+            check("CR_RO_03_CLOSE_TO_TARGET_OFF_NOT_REDUCE_ONLY",
+                  gw._close_wire_plan(close, 1.0, 3) == (False, 1.0, ""))
+        finally:
+            os.environ.pop("HL_LIVE_CLOSE_TO_TARGET", None)
+        no_ledger = gateway(led_size=1.0, ex_net=1.0)
+        no_ledger.ledger = None
+        no_ledger_result = no_ledger._close_wire_plan(close, 1.0, 3)
+        check("CR_RO_03_NO_LEDGER_SENDS_NOTHING_AND_ALERTS",
+              no_ledger_result == (False, 0.0, "no ownership record; close not sent")
+              and "close_no_ownership_record" in ALERTS)
+        ALERTS.clear()
+        no_owned_fill = gateway(led_size=0.0, ex_net=1.0)
+        no_owned_result = no_owned_fill._close_wire_plan(close, 1.0, 3)
+        check("NO_OWNERSHIP_RECORD_SENDS_NOTHING_AND_ALERTS",
+              no_owned_result == (False, 0.0, "no ownership record; close not sent")
+              and "close_no_ownership_record" in ALERTS)
+
+        # Unreadable net is re-read once, then the owned size is still sent without reduce-only.
+        unreadable = gateway(led_size=1.0, ex_net=1.0)
+        reads = []
+        unreadable._fresh_exchange_net = lambda coin: (reads.append(coin), None)[1]
+        plan = unreadable._close_wire_plan(close, 1.0, 3)
+        check("UNREADABLE_NET_REREAD_ONCE_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY",
+              plan == (False, 1.0, "") and len(reads) == 2, f"plan={plan} reads={reads}")
+
         # (2) close crosses zero with another sleeve on the coin (line 18 does not apply): long 1.0 for us, short 0.5 for
         # the other leader, so the ledger net 0.5 agrees with the exchange 0.5. We sell 1.0: the owned size goes out, not
         # reduce-only, and the net flips to short 0.5 as the ledger expects.

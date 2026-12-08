@@ -5277,7 +5277,7 @@ class SenderGateway:
             "limit_price": limit_px,
             "copy_size": wire_size,
             "copy_notional": abs(wire_size * limit_px),
-            "reduce_only_sent": str(bool(intent.reduce_only_intended)),
+            "reduce_only_sent": "False",
             "sleeve_id": intent.sleeve_id,
             "position_id": intent.position_id,
             "wallet_position_before": intent.wallet_position_before,
@@ -6031,7 +6031,8 @@ class SenderGateway:
         }
 
     def _hold_close_no_ownership(self, intent: Intent, reason: str) -> None:
-        """Hold an owned close refused before sending, for the existing owed-close consumer."""
+        """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a close with no ownership record sends nothing, alerts, and is HELD in the
+        owed queue (once per intent) to be re-sent when ownership appears."""
         if classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"} and not intent.reduce_only_intended:
             return
         try:
@@ -6096,7 +6097,7 @@ class SenderGateway:
                 "manual ledger and exchange account net have opposite signs",
                 manual_net, exchange_net,
             )
-        if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
+        if lifecycle in {"REDUCE", "EXIT"}:
             # never close into a position the engine's own sleeves don't explain (another bot's or a person's,
             # e.g. the mainnet leftovers): the exchange holding MORE than the sleeves' sum, or the other way
             if unexplained:
@@ -6113,7 +6114,7 @@ class SenderGateway:
             # For EXIT/REDUCE: ownership is unambiguous — the leader_wallet identifies the
             # sleeve to close. Fall through to the wallet-sleeve existence check below.
             pass
-        if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
+        if lifecycle in {"REDUCE", "EXIT"}:
             wallet = normalise_wallet(intent.fill.leader_wallet)
             sleeve = next((s for w, s in sleeves if w == wallet), None)
             wallet_pos = fnum((sleeve or {}).get("signed_size"), 0.0)
@@ -6344,7 +6345,7 @@ class SenderGateway:
         remainder: Optional[float] = None,
         sz_dec: Optional[int] = None,
     ) -> None:
-        if not self.ledger or not intent.reduce_only_intended or self._exit_recovery_exists(intent):
+        if not self.ledger or classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"} or self._exit_recovery_exists(intent):
             return
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
@@ -6664,35 +6665,9 @@ class SenderGateway:
         )
 
     @staticmethod
-    def _reduce_only_for_intent(intent: Intent) -> bool:
-        """Single source of truth for the reduce-only flag on a real order.
-
-        EXIT/REDUCE closes (or any intent explicitly flagged reduce_only_intended)
-        MUST be sent reduce-only so the exchange can never flip the position through
-        flat. ENTRY/ADD opens are never reduce-only.
-        """
-        return classify_send_lifecycle(intent) in {"REDUCE", "EXIT"} or bool(intent.reduce_only_intended)
-
-    def _reduce_only_on_wire(self, intent: Intent, size: float) -> bool:
-        """Boss (F3, 2026-10-09): leaders net on the one shared account, like the exchange does. A leader's close is
-        sent reduce-only when it fits inside the account's net position in the closing direction. When other
-        leaders' opposite sleeves have netted the account down (or across flat), the close is sent WITHOUT
-        reduce-only, sized to this leader's own sleeve, so the account moves to the new sum of the sleeves. That
-        is only done when the ledger's net equals the exchange's net; otherwise it stays reduce-only (it can never
-        open a position the records don't explain) and the mismatch is reported as usual."""
-        if not self._reduce_only_for_intent(intent):
-            return False
-        if not self.ledger or not bval(os.getenv("HL_LIVE_NETTING_AWARE_REDUCE_ONLY"), True):
-            return True
-        key = canonical_coin_key(intent.fill.coin)
-        delta = ManualLedger.signed_delta(intent.copy_side, abs(size or intent.copy_size))
-        exchange, reason = self._persisted_exchange_positions()
-        if reason:
-            return True
-        ex_net, led_net = fnum(exchange.get(key), 0.0), self.ledger.coin_net(key)
-        if ex_net * delta < 0 and abs(delta) <= abs(ex_net) + POSITION_EPSILON:
-            return True
-        return abs(ex_net - led_net) > max(POSITION_EPSILON, 0.001 * abs(delta))
+    def _reduce_only_on_wire(intent: Intent, size: float, exchange_required: bool = False) -> bool:
+        """Reduce-only is reserved for an exchange-required retry of a close."""
+        return bool(exchange_required and classify_send_lifecycle(intent) in {"REDUCE", "EXIT"} and size)
 
     def _fresh_exchange_net(self, coin: str) -> Optional[float]:
         """The follower account's net position in one coin from a fresh read (scope DEXs plus the coin's own DEX), or
@@ -6736,32 +6711,30 @@ class SenderGateway:
 
     def _close_wire_plan(self, intent: Intent, size: float, sz_dec: Optional[int], min_notional_ok: Any = None,
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
-        """Boss (2026-10-11): a follower close is not reduce-only by default, because the follower may need to move its
-        exposure the other way to follow the leader. Returns (reduce_only, size, skip_reason).
-        The close is sized to this leader's own sleeve (Boss 2026-12-07: sleeve cap only): it never exceeds our own opened
-        quantity, whatever other leaders hold. CLOSE ONLY (a wallet's mode and the header
+        """A follower close is not reduce-only unless the exchange explicitly requires it on a retry.
+        Returns (reduce_only, size, skip_reason). The close sends this leader's fill-proven owned size, never the
+        exchange net, and never exceeds its opened quantity, whatever other leaders hold. CLOSE ONLY (a wallet's mode and the header
         control alike) applies to the LEADER side: only leader closes are followed, never entries or adds. It does not
         limit the follower account, so every sleeve can close out even when that raises the follower's exposure (Boss,
-        12 Oct). Reduce-only only where the exchange requires it (a dust close of the whole account position, or a trimmed
-        order under the minimum) and where the size cannot be worked out (account unreadable, HL_LIVE_CLOSE_TO_TARGET off).
-        When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
+        12 Oct). A readable flat exchange net sends nothing; an unreadable net is read once more before the owned size
+        is sent without reduce-only."""
+        if classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"}:
+            return False, size, ""
+        if not self.ledger:
+            log_error("close_no_ownership_record", RuntimeError(
+                f"close held; no ownership record for {intent.fill.leader_wallet} {intent.fill.coin}"))
+            return False, 0.0, "no ownership record; close not sent"
+        owned = abs(SenderGateway._fill_proven_owned(self, intent))
+        if owned <= POSITION_EPSILON:
+            log_error("close_no_ownership_record", RuntimeError(
+                f"close held; no owned fill record for {intent.fill.leader_wallet} {intent.fill.coin}"))
+            return False, 0.0, "no ownership record; close not sent"
+        size = min(abs(size), owned)
         timing = timing if timing is not None else {}
-        if not self._reduce_only_for_intent(intent):
+        if (sz_dec is None or timing.get("dust_close_below_min_notional")
+                or not bval(os.getenv("HL_LIVE_CLOSE_TO_TARGET"), True)):
             planned = self._cap_close_wire_size(intent, size, sz_dec)
-            return False, planned, "" if planned > 0 else "no owned close capacity remains"
-        if ledger_may_lag:
-            size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
-        else:
-            size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
-        if sz_dec is None:
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
-            return True, planned, "" if planned > 0 else "no owned close capacity remains"
-        if timing.get("dust_close_below_min_notional"):  # the exchange only takes a sub-minimum order reduce-only
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
-            return True, planned, "" if planned > 0 else "no owned close capacity remains"
-        if not self.ledger or not bval(os.getenv("HL_LIVE_CLOSE_TO_TARGET"), True):
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
-            return True, planned, "" if planned > 0 else "no owned close capacity remains"
+            return self._reduce_only_on_wire(intent, planned), planned, "" if planned > 0 else "no owned close capacity remains"
         key = canonical_coin_key(intent.fill.coin)
         delta = ManualLedger.signed_delta(intent.copy_side, abs(size))
         ex_net, led_net = self._fresh_exchange_net(intent.fill.coin), self.ledger.coin_net(key)
@@ -7402,7 +7375,7 @@ class SenderGateway:
         # cannot each submit a full-sleeve close before copy-poll catches up. A
         # reduce-only order already cannot flip the position; this also prevents the
         # redundant duplicate close attempts (rejects/noise) seen in the incident.
-        is_exit_like = lifecycle in {"REDUCE", "EXIT"} or self._reduce_only_for_intent(intent)
+        is_exit_like = classify_send_lifecycle(intent) in {"REDUCE", "EXIT"}
         reserved_exit = False
         if is_exit_like:
             with self._pending_exit_lock:
@@ -8875,9 +8848,9 @@ class SenderGateway:
         # Gate B: min notional â€" applies to ENTRY, ADD, and EXIT
         wire_notional = abs(wire_size * limit_px)
         cfg_min = self._effective_symbol_min_notional(resolved)
-        dust_close = (bool(intent.reduce_only_intended) and "lifecycle=EXIT" in str(intent.notes or "")
+        dust_close = ("lifecycle=EXIT" in str(intent.notes or "")
                       and bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True)
-                      and self._reduce_only_for_intent(intent)  # sent reduce-only (see _close_wire_plan): never a sub-minimum order that could open
+                      and classify_send_lifecycle(intent) in {"REDUCE", "EXIT"}
                       and self._closes_whole_account_position(intent, wire_size))
         if wire_notional < cfg_min and dust_close:
             timing["dust_close_below_min_notional"] = f"{wire_notional:.4f}<{cfg_min:.2f}"
@@ -9152,8 +9125,8 @@ class SenderGateway:
             "copy_size": result.get("wire_size", intent.copy_size),
             "copy_notional": result.get("copy_notional", intent.copy_notional),
             # Record the ACTUAL reduce-only flag sent to the exchange (from _send_real),
-            # falling back to the intent's intent when the result predates this field.
-            "reduce_only_sent": str(bool(result.get("reduce_only_sent", intent.reduce_only_intended))),
+            # old result shapes default to the ruling's non-reduce-only close behavior.
+            "reduce_only_sent": str(bool(result.get("reduce_only_sent", False))),
             "sleeve_id": intent.sleeve_id,
             "position_id": intent.position_id,
             "wallet_position_before": intent.wallet_position_before,
@@ -10034,7 +10007,7 @@ class CopyFillMatcher:
         reason = str(intent.reason or "").upper()
         if reason in {"ENTRY", "ADD", "EXIT"}:
             return reason
-        return "EXIT" if intent.reduce_only_intended else "ENTRY"
+        return classify_send_lifecycle(intent)
 
     @staticmethod
     def _terminal_for_lifecycle(lifecycle: str) -> str:
@@ -11468,7 +11441,7 @@ class LiveCopyCore:
                 "leader_fill_id": fill.leader_fill_id, "leader_wallet": fill.leader_wallet,
                 "leader_fill_timestamp_ms": fill.timestamp_ms, "coin": fill.coin, "side": intent.copy_side,
                 "order_type": "REAL_IOC", "limit_price": fill.price, "copy_size": intent.copy_size,
-                "copy_notional": intent.copy_notional, "reduce_only_sent": str(intent.reduce_only_intended),
+                "copy_notional": intent.copy_notional, "reduce_only_sent": "False",
                 "sleeve_id": intent.sleeve_id, "position_id": intent.position_id,
                 "wallet_position_before": intent.wallet_position_before, "coin_net_before": intent.coin_net_before,
                 "status": send_status, "terminal_state": terminal_state, "exchange_order_id": "",
@@ -14040,8 +14013,10 @@ def run_self_test() -> None:
             {_ro_open.intent_id: _ro_open})
         _ro_exit = _ro_b.build(LeaderFill("rowire-exit", wallet_a, "ZWIRE", "BUY", 2.4, 100.0, _ro_now + 1000, "TEST"))
         _ro_entry = _ro_b.build(LeaderFill("rowire-entry", wallet_a, "ZNEW", "BUY", 2.0, 100.0, _ro_now + 2000, "TEST"))
-        _check("reduce-only helper: EXIT intent -> True", SenderGateway._reduce_only_for_intent(_ro_exit) is True)
-        _check("reduce-only helper: ENTRY intent -> False", SenderGateway._reduce_only_for_intent(_ro_entry) is False)
+        _check("reduce-only rule: EXIT intent -> False absent exchange requirement",
+               SenderGateway._reduce_only_on_wire(_ro_exit, _ro_exit.copy_size) is False)
+        _check("reduce-only rule: ENTRY intent -> False",
+               SenderGateway._reduce_only_on_wire(_ro_entry, _ro_entry.copy_size) is False)
         _check("requirement#3: EXIT lifecycle not in ENTRY/ADD (entry retry/recovery gated out)",
                classify_send_lifecycle(_ro_exit) not in {"ENTRY", "ADD"})
         _check("requirement#5/6: ENTRY keeps fixed-notional sizing (not full-sleeve)",
@@ -14052,6 +14027,8 @@ def run_self_test() -> None:
         # Wire-level proof: real _send_real passes the reduce_only kwarg to exchange.order.
         _ro_fake = _FakeExchange()
         _ro_gw = SenderGateway(ConfigManager(), AuditLogWriter())
+        _ro_gw.ledger = _ro_l
+        _ro_gw._fresh_exchange_net = lambda coin: -50.0
         _ro_gw._resolve_coin = lambda coin: dict(_RO_RESOLVED)  # type: ignore[assignment]
         _ro_gw._get_exchange_client = lambda *a, **k: _ro_fake   # type: ignore[assignment]
         _ro_gw._exchange_client_has_symbol = lambda *a, **k: True  # type: ignore[assignment]
@@ -14062,11 +14039,11 @@ def run_self_test() -> None:
         globals()["HLAccount"], globals()["HLExchange"] = object, object
         try:
             _ro_send_ok, _ro_send_status, _ro_send_result = _ro_gw._send_real(_ro_exit)
-            _check("wire: EXIT real send passes reduce_only=True to exchange.order",
-                   len(_ro_fake.calls) == 1 and _ro_fake.calls[-1]["reduce_only"] is True, str(_ro_fake.calls))
-            _check("mock contract: accepted reduce-only order with withdrawable=0 (reported by the mock, not read from production)",
+            _check("wire: EXIT real send passes reduce_only=False to exchange.order",
+                   len(_ro_fake.calls) == 1 and _ro_fake.calls[-1]["reduce_only"] is False, str(_ro_fake.calls))
+            _check("mock contract: accepted close with withdrawable=0 (reported by the mock, not read from production)",
                    _ro_send_ok is True and _ro_send_status == "ORDER_FILLED" and _ro_fake.withdrawable == 0.0
-                   and len(_ro_fake.calls) == 1 and _ro_fake.calls[-1]["reduce_only"] is True,
+                   and len(_ro_fake.calls) == 1 and _ro_fake.calls[-1]["reduce_only"] is False,
                    "accepted=%s status=%s; mock withdrawable=%s" % (_ro_send_ok, _ro_send_status, _ro_fake.withdrawable))
             _ro_gw._send_real(_ro_entry)
             _check("wire: ENTRY real send passes reduce_only=False to exchange.order",
@@ -14077,7 +14054,7 @@ def run_self_test() -> None:
 
         # Burst guard + attempt-row recording: open a short sleeve, fire 3 leader BUY
         # close fills in one cycle, prove exactly one full-sleeve close is sent
-        # (reduce_only_sent=True) and the rest are blocked PENDING_EXIT_GUARD_ACTIVE.
+        # (reduce_only_sent=False) and the rest are blocked PENDING_EXIT_GUARD_ACTIVE.
         atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
         atomic_write_json(SERVICE_STATE_FILE, {})
         _core_g = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
@@ -14090,7 +14067,7 @@ def run_self_test() -> None:
                str(_core_g.ledger.wallet_coin_position(wallet_a, "ZGUARD")))
 
         def _g_send(intent: Any, timing: Any = None) -> Tuple[bool, str, Dict[str, Any]]:
-            ro = _core_g.sender._reduce_only_for_intent(intent)
+            ro = _core_g.sender._reduce_only_on_wire(intent, intent.copy_size)
             return True, "ORDER_FILLED", {
                 "exchange_response": {"response": {"data": {"statuses": [{"filled": {"oid": "zg-oid"}}]}}},
                 "oid": "zg-oid", "limit_px": intent.fill.price, "wire_size": intent.copy_size,
@@ -14110,8 +14087,8 @@ def run_self_test() -> None:
         _g_recon_after = sum(1 for r in read_csv_rows(RECONCILIATION_CSV) if r.get("terminal_state") == "PENDING_EXIT_GUARD_ACTIVE")
         _check("guard: exactly one real close sent for the burst (others guarded)",
                len(_g_rows) - _g_send_before == 1, f"delta={len(_g_rows) - _g_send_before}")
-        _check("recording: first close send_attempt row records reduce_only_sent=True",
-               _g_rows[-1].get("reduce_only_sent") == "True", str(_g_rows[-1].get("reduce_only_sent")))
+        _check("recording: first close send_attempt row records reduce_only_sent=False",
+               _g_rows[-1].get("reduce_only_sent") == "False", str(_g_rows[-1].get("reduce_only_sent")))
         # run 5: a leader's run of closes in one coin is merged into that one close; otherwise the guard blocks them
         _g_merged = any("merged_leader_fills=3:" in str(r.get("notes") or "") for r in read_csv_rows(ORDER_INTENTS_CSV)
                         if r.get("coin") == "ZGUARD")

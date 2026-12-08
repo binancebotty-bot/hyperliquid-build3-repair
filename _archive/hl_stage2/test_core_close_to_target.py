@@ -18,7 +18,6 @@ OWED = []
 def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, lifecycle_exit=True, sz_dec=2, min_ok=None, env=None, lag=False, gmode="ON"):
     snap = ({"RESOLV": ex}, "") if readable else ({}, "exchange snapshot unavailable")
     me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
-    me._reduce_only_for_intent = lambda i: lifecycle_exit
     me._persisted_exchange_positions = lambda: snap
     me._fresh_exchange_net = lambda coin: (ex if readable else None)
     me._floor_wire_size = lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d
@@ -95,7 +94,6 @@ check("NO_OWNERSHIP_RECORD_CLOSE_ALERTS_FOR_RECONCILIATION",
 # unreadable net: the close path re-reads the exchange exactly once, then sends the owned size (not reduce-only)
 reads = []
 me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(10.0), cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
-me._reduce_only_for_intent = lambda i: True
 me._persisted_exchange_positions = lambda: ({}, "exchange snapshot unavailable")
 def _unreadable_once(coin):
     reads.append(coin)

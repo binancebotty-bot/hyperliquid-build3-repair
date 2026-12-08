@@ -25,7 +25,6 @@ def make_world(sleeve=1.0, exchange_net=5.0):
         owed=core.OwedCloseQueue(),
         _fresh_exchange_net=lambda coin: exchange_net,
         _sleeve_now=lambda intent: sleeve,
-        _reduce_only_for_intent=core.SenderGateway._reduce_only_for_intent,
         _floor_wire_size=core.SenderGateway._floor_wire_size,
     )
     g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
