@@ -49,6 +49,7 @@ def main() -> None:
     import exchange_truth as X
     import HL_Live_Copy_Service_Core as c
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
+    c._FOLLOWER_DEX_NAMES["names"] = {"", "xyz", "abc"}  # abc: the leader's new market exists on the follower network
     import HL_Copy_App_SSOT as ui
     ui.LIVE_COPY_CONFIG_FILE = c.LIVE_CONFIG_FILE
     c.USER_WALLET = FOLLOWER

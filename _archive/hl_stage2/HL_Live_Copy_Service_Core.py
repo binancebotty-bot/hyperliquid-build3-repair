@@ -242,6 +242,8 @@ def follower_dex_scope() -> List[str]:
     Testnet lists hundreds of DEXes; reading all of them every few seconds cannot keep prices fresh,
     so the rest are covered by the slow full sweep, which adds any DEX the follower holds."""
     known = _follower_dex_names()
+    if known is None:
+        return []
     names = {n.strip().lower() for n in str(os.getenv("HL_FOLLOWER_DEXES") or "").split(",") if n.strip()}
     learned = set(_LEARNED_DEXES)
     if known is not None:  # a learned DEX the follower network does not have cannot hold a position there: leave it out
