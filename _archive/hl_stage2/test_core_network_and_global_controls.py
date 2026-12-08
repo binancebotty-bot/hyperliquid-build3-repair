@@ -322,7 +322,7 @@ def global_controls_tests() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             self.calls.append({"coin": coin, "size": size, "px": px, "reduce_only": reduce_only})
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
                 {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
@@ -331,7 +331,7 @@ def global_controls_tests() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def send(gc, side="BUY", mid=93.0, sleeve=0.0):
-        config(**gc)
+        config(_armed=True, **gc)  # Triage C: sends need sending armed (send_mode ON); missing send_mode is OFF
         led = c.ManualLedger(path=tmp / f"send{seq[0]}.json")
         if sleeve:
             led.sleeve(LEADER, "BTC")["signed_size"] = sleeve
@@ -371,7 +371,8 @@ def global_controls_tests() -> None:
     check("G13_CLOSE_DIFF_ALERT_DOES_NOT_BLOCK_CLOSE",
           len(calls) == 1, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
-    check("G13_CLOSE_WITHIN_DIFF_SENT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
+    # Triage C: checklist line 9 - closes are not reduce-only unless the exchange requires it; expectation was stale
+    check("G13_CLOSE_WITHIN_DIFF_SENT_NOT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 50}, side="SELL", mid=100.0, sleeve=10.0)
     check("G13_ZERO_CLOSE_DIFF_IS_OFF", len(calls) == 1, f"{status} {calls}")
 
@@ -439,15 +440,17 @@ def global_controls_tests() -> None:
     check("R3_STALE_MIDS_COUNT_AS_NONE", c.follower_mid("BTC") == 0.0)
     book["positions"] = [{"coin": "BTC", "szi": "10", "positionValue": "990"}]
     status, calls, _ = send({"marketable_bps": 10}, side="SELL", mid=0.0, sleeve=10.0)
+    # Close crossing rule (commit 72167888: close_base_bps = max(marketable_bps + 1, HL_LIVE_CLOSE_OFFSET_BPS=50)):
+    # a SELL close from base 100 rests 50 bps through the book = 99.5. Stale expectation 98.9 (10 bps) removed.
     check("R3_EXIT_PRICED_FROM_OWN_POSITION_WHEN_NO_MID",
-          len(calls) == 1 and calls[0]["reduce_only"] is True and abs(calls[0]["px"] - 98.9) < 0.01, f"{status} {calls}")
+          len(calls) == 1 and calls[0]["reduce_only"] is False and abs(calls[0]["px"] - 99.5) < 0.01, f"{status} {calls}")
     book["positions"] = []
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     status, calls, _ = send({}, side="SELL", mid=0.0, sleeve=10.0)
     # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price): an EXIT with
     # no follower price at all is sent reduce-only at the leader's price and is never refused as unpriced.
     check("R3_EXIT_WITH_NO_PRICE_AT_ALL_IS_SENT_AT_LEADER_PRICE", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
-          and len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
+          and len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     c.MIDS_FETCHER = mids_fetcher
 
     # F (OD-01, Boss ruling 2026-10-09): entries are priced from a FRESH follower-market mid on any network
@@ -471,7 +474,8 @@ def global_controls_tests() -> None:
         check("F3_STALE_MID_BLOCKS_ENTRY_DECISION", d[0] == "SEND_BLOCKED_RISK" and "no fresh follower" in d[1], str(d))
         c.MIDS_FETCHER = mids_fetcher
         status, calls, _ = send({"marketable_bps": 20}, side="SELL", mid=120.0, sleeve=10.0)
-        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.8) < 1e-9, f"{status} {calls}")
+        # Close crossing rule (commit 72167888): base 100, offset max(20 + 1, 50) = 50 bps -> 99.5. Stale expectation 99.8 removed.
+        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.5) < 1e-9, f"{status} {calls}")
     finally:
         c.LEADER_NETWORK = saved_leader
         c.MIDS_FETCHER = mids_fetcher

@@ -86,6 +86,10 @@ class AddHoldPendingCloseTest(unittest.TestCase):
 
     def test_h2_reduction_is_not_held(self):
         sender, rows = self.sender()
+        # TRIAGE 12-08: the fixture's standing BUY close (close-oid-9, 10) is an in-flight duplicate of this same BUY exit.
+        # The pending-exit guard correctly refuses a duplicate close. H2 tests only that a reduction is not HELD by the add
+        # rule, so clear the in-flight close first.
+        sender._standing_closes = {}
         with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "1"}):
             result = sender.send_if_allowed(make_intent(side="BUY", lifecycle="EXIT"))
         self.assertEqual(result, (True, "MOCK_ORDER_SENT"))

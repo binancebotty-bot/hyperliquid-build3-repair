@@ -137,6 +137,10 @@ def main() -> None:
     # margin mode refused by the exchange: an ENTRY must be refused (MARGIN_MODE_UNSET); a CLOSE still goes
     fake_bad = FakeExchange(raise_on_leverage=True)
     gb = gateway(fake_bad, c.ManualLedger(path=tmp / "l3.json"))
+    # TRIAGE 12-08: the close needs an owned sleeve and a readable exchange position to close. Without them the close is
+    # refused as CLOSE_AT_TARGET (flat), which is not a margin failure, so L3 never exercised the margin rule for closes.
+    gb.ledger.sleeve(A, "BTC")["signed_size"] = 1.0
+    gb._fresh_exchange_net = lambda coin: 1.0
     ent_ok, ent_status, _ = send_real(gb, mk_intent("ENTRY_ALLOWED", "ENTRY"))
     cl_ok, cl_status, _ = send_real(gb, mk_intent("EXIT_ALLOWED", "EXIT", "SELL", 1.0, 1.0))
     check("L3_MARGIN_MODE_FAILURE_BLOCKS_ENTRY_NOT_CLOSE",
