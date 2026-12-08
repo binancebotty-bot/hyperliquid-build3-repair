@@ -38,7 +38,7 @@ class FakeExchange:
         CALLS.append(dict(coin=coin, is_buy=is_buy, size=size, px=px, tif=tif, reduce_only=reduce_only))
         # A marketable attempt fills; a recovery GTC is recorded by this seam too.
         if str(tif).lower() == "gtc":
-            return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": "stand-1"}}]}}}
+            return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": "1001"}}]}}}
         return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "close-1"}}]}}}
 
     def cancel(self, coin, oid):
@@ -80,7 +80,7 @@ def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
         CALLS.append(dict(coin=sdk_coin, is_buy=is_buy, size=size, px=limit_px, tif=tif,
                           reduce_only=bool(reduce_only))) or
         ({"status": "ok", "response": {"data": {"statuses": [
-            {"resting": {"oid": "stand-1"}} if str(tif).lower() == "gtc"
+            {"resting": {"oid": "1001"}} if str(tif).lower() == "gtc"
             else {"filled": {"oid": "close-1"}}]}}})
     )
     gw.leader_reduced_since = lambda fill: 0
@@ -125,7 +125,7 @@ def test_underwater_close_outside_tolerance_rests_and_reconciles():
 
 def _seed_standing_close(gw, *, placed_ms=None):
     gw._standing_closes["s-tol"] = {
-        "oid": "stand-1", "sdk_coin": "BTC", "side": "SELL", "size": 1.0,
+        "oid": "1001", "sdk_coin": "BTC", "side": "SELL", "size": 1.0,
         "placed_ms": c.utc_now_ms() if placed_ms is None else placed_ms,
         "wallet": LEADER, "coin": "BTC", "intent_id": "i-tol",
     }
@@ -138,15 +138,28 @@ def test_standing_close_resolves_on_leader_close_partial_fill_is_owed(monkeypatc
     fake.cancel = lambda coin, oid: (calls.append((coin, oid)) or cancel(coin, oid))
     _seed_standing_close(gw)
 
-    wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
-    assert calls == [("BTC", "stand-1")]
+    original_post_many = c._XNET.post_many
+    try:
+        c._XNET.post_many = lambda *args, **kwargs: [{
+            "ok": True, "data": {"order": {"order": {"origSz": "1.0", "sz": "1.0"}}}
+        }]
+        wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
+    finally:
+        c._XNET.post_many = original_post_many
+    assert calls == [("BTC", 1001)]
     assert "s-tol" not in gw._standing_closes
     assert result is None
     assert wire_size == 1.0
 
     _seed_standing_close(gw)
-    gw._standing_filled_size = lambda oid, size: 0.4
-    wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
+    original_post_many = c._XNET.post_many
+    try:
+        c._XNET.post_many = lambda *args, **kwargs: [{
+            "ok": True, "data": {"order": {"order": {"origSz": "1.0", "sz": "0.6"}}}
+        }]
+        wire_size, result = gw._withdraw_standing_close(fake, intent(), 1.0, 3, {})
+    finally:
+        c._XNET.post_many = original_post_many
     assert result is None
     assert wire_size == 0.6
     assert "s-tol" not in gw._standing_closes
@@ -166,7 +179,7 @@ def test_stale_standing_close_escalates_once_and_remains_reserved(monkeypatch):
     rows = [row for row in after_second[before:]
             if row.get("event") == "CLOSE_FAULT"
             and row.get("status") == "MANUAL_REVIEW"
-            and row.get("exchange_order_id") == "stand-1"]
+            and row.get("exchange_order_id") == "1001"]
     assert len(rows) == 1, rows
     assert "s-tol" in gw._standing_closes
     assert len(after_second) == len(after_first)

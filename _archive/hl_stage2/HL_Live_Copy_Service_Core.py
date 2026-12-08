@@ -7818,12 +7818,6 @@ class SenderGateway:
                             leader_wallet=intent.fill.leader_wallet,
                             leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                             notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; profitable; sending marketable")
-                elif adverse_bps > 0:
-                    # Within tolerance but adverse: alert only
-                    self.audit.append_reconciliation(
-                        "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
-                        leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
-                        notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; within tolerance; alert only")
         wire_size = self._floor_wire_size(intent.copy_size, sz_dec)
         wire_notional = abs(wire_size * limit_px)
         cfg_min_for_uplift = DEFAULT_MIN_NOTIONAL
