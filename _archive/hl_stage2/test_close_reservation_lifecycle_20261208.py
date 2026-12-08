@@ -71,3 +71,91 @@ def test_new_ledger_sees_unexpired_reservation(tmp_path):
     restarted = c.ManualLedger(path=path)
 
     assert restarted.reserve_close(SLEEVE, "after-restart", SIZE, SIZE) == SIZE / 2
+
+
+def _reservation_sender(ledger, send, order_status=None):
+    from types import SimpleNamespace
+
+    owner = SimpleNamespace(ledger=ledger, _close_reservation_order_status=order_status)
+    return c._settles_close_reservation(send)(owner, SimpleNamespace(intent_id="intent"))
+
+
+def test_send_exception_before_exchange_releases_reservation(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+
+    def send(_self, _intent, _timing):
+        raise RuntimeError("pre-exchange failure")
+
+    try:
+        _reservation_sender(ledger, send)
+    except RuntimeError as exc:
+        assert str(exc) == "pre-exchange failure"
+    else:
+        raise AssertionError("send exception was swallowed")
+
+    assert "intent" not in ledger._close_reserved()
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
+
+
+def test_unknown_with_order_absent_releases_reservation(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {"state": "absent", "filled_size": 0.0})
+
+    assert "intent" not in ledger._close_reserved()
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
+
+
+def test_unknown_with_open_order_keeps_reservation(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
+    _reservation_sender(ledger, lambda *_: (False, "EXCHANGE_ERROR", result), lambda _oid: {"state": "open", "filled_size": 0.0})
+
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
+
+
+def test_unknown_filled_order_keeps_only_filled_size(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
+    _reservation_sender(
+        ledger,
+        lambda *_: (False, "ORDER_UNKNOWN", result),
+        lambda _oid: {"state": "filled", "filled_size": SIZE / 2},
+    )
+
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE / 2
+
+
+def test_unknown_status_read_failure_keeps_reservation(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
+
+    def failed_status(_oid):
+        raise RuntimeError("status read failed")
+
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), failed_status)
+
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
+
+
+def test_dead_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    fill = c.LeaderFill("open", "wallet", "BTC", "BUY", 100.0, SIZE, c.utc_now_ms(), "TEST", raw={"dir": "Open Long"})
+    opening = c.Intent(
+        intent_id="opening", fill=fill, copy_side="BUY", copy_size=SIZE, copy_notional=100.0 * SIZE,
+        wallet_mode="LIVE", copy_mode="proportional", decision="ENTRY_ALLOWED", reason="test",
+        sleeve_id=SLEEVE, position_id="", position_direction_before="LONG", wallet_position_before=SIZE,
+        coin_net_before=SIZE, reduce_only_intended=False, reduce_only_sent_planned=False,
+    )
+    ledger.apply_copy_fill(opening, {"side": "BUY", "size": SIZE, "price": 100.0, "copy_fill_id": "open-copy"})
+    assert ledger.sleeve("wallet", "BTC")["signed_size"] == SIZE
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {"state": "absent", "filled_size": 0.0})
+
+    assert ledger.reserve_close(SLEEVE, "real-close", SIZE, SIZE) == SIZE

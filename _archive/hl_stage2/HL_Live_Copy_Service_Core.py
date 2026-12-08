@@ -5043,18 +5043,39 @@ class PendingCloseLedger:
 
 
 def _settles_close_reservation(send: Callable) -> Callable:
-    """Release a close reservation once the exchange answer proves what can no longer fill. Unknown keeps it."""
+    """Settle reservations only when the exchange can no longer fill the close."""
     def wrapper(self, intent, timing=None):
-        ok, status, result = send(self, intent, timing)
-        settle = getattr(getattr(self, "ledger", None), "settle_close", None)
-        if settle is not None:
-            if not result.get("exchange_called") or status == "ORDER_REJECTED":
+        result = None
+        status = ""
+        try:
+            ok, status, result = send(self, intent, timing)
+            return ok, status, result
+        finally:
+            settle = getattr(getattr(self, "ledger", None), "settle_close", None)
+            if settle is None:
+                pass
+            elif not isinstance(result, dict) or not result.get("exchange_called") or status == "ORDER_REJECTED":
                 settle(intent.intent_id, final_size=0.0)
-            elif status == "ORDER_FILLED" and SenderGateway._filled_size(result.get("exchange_response")) > 0:
-                settle(intent.intent_id, final_size=SenderGateway._filled_size(result.get("exchange_response")))
-            elif status == "ORDER_RESTING":  # the standing-close record counts it from here
+            elif status == "ORDER_FILLED":
+                filled = SenderGateway._filled_size(result.get("exchange_response"))
+                if filled > 0:
+                    settle(intent.intent_id, final_size=filled)
+            elif status == "ORDER_RESTING":
                 settle(intent.intent_id, final_size=0.0)
-        return ok, status, result
+            elif status in {"EXCHANGE_ERROR", "ORDER_UNKNOWN"}:
+                oid = str(result.get("oid") or "").strip()
+                status_reader = getattr(self, "_close_reservation_order_status", None)
+                if oid and callable(status_reader):
+                    try:
+                        order_status = status_reader(oid)
+                        if order_status.get("state") in {"absent", "filled"}:
+                            filled = max(
+                                fnum(order_status.get("filled_size")),
+                                SenderGateway._filled_size(result.get("exchange_response")),
+                            )
+                            settle(intent.intent_id, final_size=max(0.0, filled))
+                    except Exception as exc:
+                        log_error("close_reservation_status", exc)
     return wrapper
 
 
@@ -6396,6 +6417,36 @@ class SenderGateway:
             return abs(fnum(first["filled"].get("totalSz"), 0.0)) if isinstance(first, dict) and "filled" in first else 0.0
         except Exception:
             return 0.0
+
+    def _close_reservation_order_status(self, oid: str) -> Dict[str, Any]:
+        """Read an ambiguous close order; unreadable status raises so its reservation stays held."""
+        response = _XNET.post_many(
+            OPEN_ORDERS_FETCHER,
+            [{"type": "orderStatus", "user": USER_WALLET, "oid": int(oid)}],
+            HL_INFO_URL,
+            HTTP_TIMEOUT_SEC,
+        )[0]
+        if not isinstance(response, dict) or not response.get("ok"):
+            raise RuntimeError("close order status response was not successful")
+        order = ((response.get("data") or {}).get("order") or {}).get("order")
+        if not isinstance(order, dict):
+            return {"state": "absent", "filled_size": 0.0}
+        order_state = str(order.get("status") or "").strip().lower()
+        if order_state in {"unknownoid", "unknown oid"}:
+            return {"state": "absent", "filled_size": 0.0}
+        if order_state in {"open", "resting"}:
+            orig_size = abs(fnum(order.get("origSz"), 0.0))
+            remaining = abs(fnum(order.get("sz"), 0.0))
+            return {"state": "open", "filled_size": max(0.0, orig_size - remaining)}
+        if order_state in {"filled", "canceled", "cancelled", "triggered", "margin canceled"}:
+            if order.get("origSz") is None or order.get("sz") is None:
+                raise RuntimeError("close order status lacks fill-size fields")
+            orig_size = abs(fnum(order.get("origSz"), 0.0))
+            remaining = abs(fnum(order.get("sz"), 0.0))
+            filled = max(0.0, orig_size - remaining)
+            return {"state": "filled" if order_state == "filled" else "absent", "filled_size": filled}
+        raise RuntimeError(f"unrecognized close order status: {order_state or 'missing'}")
+
 
     def _queue_exit_recovery_if_needed(
         self,
