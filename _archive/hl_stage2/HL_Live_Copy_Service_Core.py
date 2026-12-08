@@ -4903,7 +4903,7 @@ class PendingCloseLedger:
     def _save(self) -> None:
         atomic_write_json(self.path, self._data)
 
-    def add(self, wallet: Any, coin: Any, side: str, amount: float, now_ms: int) -> None:
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, now_ms: int, cap: Optional[float] = None) -> None:
         with self._lock:
             k = self._key(wallet, coin)
             e = self._data.get(k)
@@ -4912,7 +4912,8 @@ class PendingCloseLedger:
             if not e:
                 e = {"side": side, "balance": 0.0, "created_ms": int(now_ms)}
                 self._data[k] = e
-            e["balance"] = round(float(e["balance"]) + float(amount), 10)
+            total = float(e["balance"]) + float(amount)
+            e["balance"] = round(min(total, abs(float(cap))) if cap is not None else total, 10)
             self._save()
 
     def balance(self, wallet: Any, coin: Any) -> float:
@@ -8520,7 +8521,9 @@ class SenderGateway:
         if self._pending_close_eligible(intent, size, hold_only=True) is None:
             return None
         try:
-            self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms())
+            sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0)
+            self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms(),
+                                   cap=abs(sleeve))
         except Exception as exc:  # fail closed: a close that could not be held is not sent
             log_error("pending_close_add", exc)
             return None
