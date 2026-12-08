@@ -7722,6 +7722,12 @@ class SenderGateway:
                 base_px = min(follower_px, missed["desired_px"]) if intent.copy_side == "BUY" else max(follower_px, missed["desired_px"])
             else:  # moved too far: no chase, rest a limit at the leader's price
                 base_px, mult = missed["desired_px"], 1.0
+                self.audit.append_reconciliation(
+                    "MISSED_ENTRY_TOLERANCE_ALERT", "OPEN_ADD_LIMIT_AT_LEADER_PRICE",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"out_of_tolerance; leader_px={missed['leader_px']}; limit={missed['desired_px']}; "
+                          f"adverse_bps={missed['adverse_bps']:.2f}; market_px={missed['market_px']}")
         rest_now = missed is not None and not missed["take"]
         if rest_now:
             already = self._already_resting_block(intent, timing)
