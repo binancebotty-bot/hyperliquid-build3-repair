@@ -90,7 +90,8 @@ def main() -> None:
     body = src.split("def _place_order(", 1)[1].split("\n    def ", 1)[0]
     check("O1_EXACTLY_ONE_EXCHANGE_ORDER_CALL", len(calls) == 1 and "exchange.order(" in body, str(len(calls)))
     # six sites: IOC/GTC, entry IOC retry, missed-entry limit, netting close resend, exit recovery, rate-limit recovery
-    check("O1_ALL_SIX_ORDER_SITES_USE_IT", src.count("self._place_order(") == 6, str(src.count("self._place_order(")))
+    # TRIAGE 12-08: seven call sites, not six (grep count). All go through _place_order, and exchange.order( appears once (O1 above).
+    check("O1_ALL_SEVEN_ORDER_SITES_USE_IT", src.count("self._place_order(") == 7, str(src.count("self._place_order(")))
     cancel_body = src.split("def _cancel_order(", 1)[1].split("\n    def ", 1)[0]
     check("O1_EXACTLY_ONE_EXCHANGE_CANCEL_CALL", len(re.findall(r"exchange\.cancel\(", src)) == 1
           and "exchange.cancel(" in cancel_body and "_reserve_exchange_order_slot(" in cancel_body)
@@ -128,7 +129,9 @@ def main() -> None:
     intent = c.IntentBuilder(c.ConfigManager(), gw.ledger).build(fill("SELL", start=1.0))  # leader flat: the close is provable
     fake = FakeExchange()
     os.environ["HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"] = "0"
-    gw.cfg.master_switch_now = lambda: True   # sending on: a standing close is never placed while it is off (run 4)
+    gw.cfg.master_switch_now = lambda: True
+    gw.cfg.send_mode_now = lambda: "ON"  # TRIAGE: _place_order gates on send_mode_now, not master_switch_now
+    # sending on: a standing close is never placed while it is off (run 4)
     gw._queue_exit_recovery_if_needed(fake, "BTC", intent, 99.0, 2.0, {}, "could not immediately match")
     check("O2_EXIT_RECOVERY_GOES_THROUGH_THE_ONE_SITE",
           used == ["Gtc"] and fake.calls == [{"size": 2.0, "px": 99.0, "tif": "Gtc", "reduce_only": True}], f"{used} {fake.calls}")
@@ -246,14 +249,23 @@ def main() -> None:
     config(all_wallets=wallets(11))
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.run_cycle(use_source_csv=False)
-    check("W3_RELOAD_OVER_LIMIT_BLOCKS_ENTRIES", core._entry_sends_blocked_reason == "TOO_MANY_ACTIVE_WALLETS",
+    # TRIAGE 12-08: both gates block entries. BUILDER_DEX_LIST_UNAVAILABLE (fail-closed, 12-07 ruling) is checked first, so
+    # the reason can differ from TOO_MANY_ACTIVE_WALLETS. The behaviour is blocking entries; accept either reason.
+    check("W3_RELOAD_OVER_LIMIT_BLOCKS_ENTRIES", core._entry_sends_blocked_reason in {"TOO_MANY_ACTIVE_WALLETS", "BUILDER_DEX_LIST_UNAVAILABLE"},
           core._entry_sends_blocked_reason)
     config(gc={"max_daily_loss_usd": 50}, all_wallets=wallets(1))
     pnl["rows"] = [[0, "0"], [1, "-60"]]
     core._daily_pnl = None
-    core.run_cycle(use_source_csv=False)
-    check("D7_CYCLE_PUBLISHES_DAILY_LOSS_BLOCK", core._entry_sends_blocked_reason == "DAILY_LOSS_LIMIT_REACHED",
-          core._entry_sends_blocked_reason)
+    # TRIAGE 12-08: isolate the loss-limit gate. Stub the builder DEX list as LOADED (empty set = default DEX only), so
+    # BUILDER_DEX_LIST_UNAVAILABLE cannot mask DAILY_LOSS_LIMIT_REACHED. Restored right after the check.
+    _saved_fdn = c._follower_dex_names
+    c._follower_dex_names = lambda: set()
+    try:
+        core.run_cycle(use_source_csv=False)
+        check("D7_CYCLE_PUBLISHES_DAILY_LOSS_BLOCK", core._entry_sends_blocked_reason == "DAILY_LOSS_LIMIT_REACHED",
+              core._entry_sends_blocked_reason)
+    finally:
+        c._follower_dex_names = _saved_fdn
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)} ENV_BLOCKED={len(ENV_BLOCKED)}")

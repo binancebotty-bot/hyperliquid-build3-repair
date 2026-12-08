@@ -95,7 +95,7 @@ def main() -> None:
         def __init__(self, replies=None):
             self.calls, self.replies = [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -309,7 +309,7 @@ def main() -> None:
             super().__init__(replies)
             self.cancels, self.cancel_reply = [], cancel_reply
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             if tif["limit"]["tif"] == "Gtc" and not self.replies:   # a fresh order id per standing close
                 self.calls.append({"px": px, "tif": "Gtc", "buy": is_buy, "size": size, "reduce_only": reduce_only})
                 next_oid[0] += 1
@@ -407,7 +407,7 @@ def main() -> None:
     c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     led = ledger("p7", a_btc=2.0)
     class FlipOffExchange(FakeExchange):
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             response = super().order(coin, is_buy, size, px, tif, reduce_only)
             config(send=False, marketable_bps=20)  # turn the switch off after the first IOC, before its retry
             return response
@@ -487,7 +487,7 @@ def main() -> None:
     core.stop()
 
     # ---- O: one resting entry limit per leader, coin and side ---------------------------------------------------
-    config(marketable_bps=20)
+    config(send=True, marketable_bps=20)   # sending armed (send_mode ON); missing send_mode is OFF (fail closed)
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK
     try:

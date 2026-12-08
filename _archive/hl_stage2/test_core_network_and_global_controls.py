@@ -321,7 +321,7 @@ def global_controls_tests() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             self.calls.append({"coin": coin, "size": size, "px": px, "reduce_only": reduce_only})
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
                 {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
