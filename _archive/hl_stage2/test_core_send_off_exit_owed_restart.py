@@ -19,7 +19,7 @@ def test_send_off_exit_survives_cursor_advance_and_restart():
         queue = c.OwedCloseQueue(owed_path)
         sender = c.SenderGateway.__new__(c.SenderGateway)
         sender.owed = queue
-        sender._sleeve_now = lambda _intent: 0.5
+        sender._sleeve_now = lambda _intent: 0.8
         intent = SimpleNamespace(
             fill=SimpleNamespace(leader_wallet=wallet, coin="BTC", timestamp_ms=fill_ms),
             intent_id="exit-off-1", copy_side="SELL", copy_size=0.8,
@@ -37,13 +37,14 @@ def test_send_off_exit_survives_cursor_advance_and_restart():
         entry = restarted.get(wallet, "BTC")
         assert saved_cursor > fill_ms + c.LEADER_POLL_OVERLAP_MS
         assert entry["owed"] == 0.8 and entry["held"] is True
+        assert entry["owed"] <= abs(sender._sleeve_now(intent))
 
         # The existing close consumer re-sends only what remains inside the owned sleeve.
         sender.owed = restarted
         sender._floor_wire_size = lambda size, _decimals: size
         timing = {}
         drain = c.SenderGateway._held_resend(sender, intent, 0.2, None, timing)
-        assert drain == 0.3
+        assert drain == 0.6
         assert drain <= abs(sender._sleeve_now(intent)) - 0.2
         c.SenderGateway._settle_owed_drain(sender, intent, timing, drain)
         assert restarted.get(wallet, "BTC")["owed"] == 0.2
