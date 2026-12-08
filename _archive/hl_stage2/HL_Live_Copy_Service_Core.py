@@ -269,16 +269,24 @@ _DAY_NOTIONAL_THREAD: Optional[threading.Thread] = None
 
 
 def _fetch_day_notional_vals() -> Dict[str, float]:
-    """One read of 24h notional per coin. Runs only on the refresher thread, or through the test seam."""
+    """One read of 24h notional per coin across the default and learned perp DEXes."""
     if DAY_VOLUME_FETCHER is not None:
         return DAY_VOLUME_FETCHER() or {}
-    r = requests.post(HL_INFO_URL, json={"type": "metaAndAssetCtxs"}, timeout=HTTP_TIMEOUT_SEC)
-    body = r.json() if r.status_code == 200 else None
-    if not isinstance(body, list) or len(body) != 2:
-        raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
-    names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
-    return {canonical_coin_key(n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
-            for n, ctx in zip(names, body[1] or [])}
+    vals: Dict[str, float] = {}
+    for dex in [""] + sorted(_LEARNED_DEXES):
+        payload = {"type": "metaAndAssetCtxs"}
+        if dex:
+            payload["dex"] = dex
+        r = requests.post(HL_INFO_URL, json=payload, timeout=HTTP_TIMEOUT_SEC)
+        body = r.json() if r.status_code == 200 else None
+        if not isinstance(body, list) or len(body) != 2:
+            raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
+        names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
+        prefix = (dex + ":") if dex else ""
+        # Builder-dex universes already carry the dex prefix (live: "xyz:NVDA"); never double it.
+        vals.update({canonical_coin_key(n if ":" in n else prefix + n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
+                     for n, ctx in zip(names, body[1] or [])})
+    return vals
 
 
 def _day_notional_refresher() -> None:
