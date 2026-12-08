@@ -11744,12 +11744,8 @@ class LiveCopyCore:
                 log_error("held_sibling_row", exc)
 
     def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
-        """Catch-up: a late entry the leader already closed again. One durable row; a fill older than its wallet's
-        enable time (or the engine start) is silent. Either way the id is confirmed, so a restart does not replay it."""
+        """Catch-up: every late entry the leader already closed gets one durable row before its id is confirmed."""
         self.dedupe.accept_leader(fill.leader_fill_id)
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.confirm_leader(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
-            return
         self.audit.append_reconciliation(
             "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
             leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
@@ -12872,7 +12868,7 @@ class LiveCopyCore:
             except Exception as exc:
                 _LIVE_INTEGRITY_WRITER.report_failure(exc)
             try:
-                summary.__dict__.update(self.state_writer.active_exit_guard_state(self.sender, utc_now_ms()))
+                summary.__dict__.update(ServiceStateWriter.active_exit_guard_state(self.sender, utc_now_ms()))
                 self.state_writer.write(summary, self.dedupe, self.cfg)
             except Exception as exc:  # a state json write must never end the cycle (or the process)
                 self.state_writer.report_failure(exc)
