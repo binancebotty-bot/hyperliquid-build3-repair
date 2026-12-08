@@ -125,6 +125,37 @@ def test_underwater_close_outside_tolerance_rests_and_reconciles():
     # AuditLogWriter stores reconciliation via its configured audit path; status is the fallback assertion.
     assert "TOLERANCE" in status.upper() or "RECOVERY" in status.upper(), status
 
+def test_duplicate_rest_is_not_placed_twice():
+    gw = gateway(tolerance_pct=1.0, held=2.0, entry=100.0)
+    old = c.follower_mid
+    c.follower_mid = lambda coin: 90.0
+    CALLS.clear()
+    try:
+        first_ok, first_status = gw.send_if_allowed(intent())
+        assert not first_ok and len(CALLS) == 1, (first_status, CALLS)
+        assert CALLS[0]["tif"].lower() == "gtc" and CALLS[0]["px"] == 100.0, (first_status, CALLS)
+        assert gw._standing_closes.get("s-tol"), gw._standing_closes
+        original_oid = gw._standing_closes["s-tol"]["oid"]
+        assert original_oid == "1001", gw._standing_closes
+        # Keep the real rest live when the second close tries to withdraw it.
+        exchange, _ = gw._exchange_client_for_coin("BTC")
+        exchange.cancel = lambda coin, oid: {"status": "error", "response": {"data": {"statuses": [{"error": "cancel unavailable"}]}}}
+
+        audit_path = c.RECONCILIATION_CSV
+        before = len(c.read_csv_rows(audit_path))
+        calls_before = len(CALLS)
+        second_ok, second_reason = gw.send_if_allowed(intent(size=1.5))
+        assert len(CALLS) == calls_before, (second_reason, CALLS)
+        assert second_ok is False and second_reason == "TOLERANCE_REST_ALREADY_ACTIVE", (second_ok, second_reason)
+        rows = c.read_csv_rows(audit_path)[before:]
+        duplicate_rows = [row for row in rows if row.get("event") == "CLOSE_TOLERANCE"
+                          and row.get("status") == "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST"]
+        assert len(duplicate_rows) == 1, rows
+        sleeve_rows = [row for sleeve, row in gw._standing_closes.items() if sleeve == "s-tol"]
+        assert len(sleeve_rows) == 1 and sleeve_rows[0].get("oid") == original_oid, gw._standing_closes
+    finally:
+        c.follower_mid = old
+
 def _seed_standing_close(gw, *, placed_ms=None):
     gw._standing_closes["s-tol"] = {
         "oid": "1001", "sdk_coin": "BTC", "side": "SELL", "size": 1.0,
