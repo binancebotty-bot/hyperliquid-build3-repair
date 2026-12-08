@@ -11813,7 +11813,6 @@ class LiveCopyCore:
             for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
                 self.dedupe.accept_leader(sid)
                 self.dedupe.confirm_leader(sid)
-            return
         self.dedupe.accept_leader(fill.leader_fill_id)
         self.audit.append_reconciliation(
             "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
@@ -12797,7 +12796,7 @@ class LiveCopyCore:
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
-                            action='INFORMATIONAL_UNBOUNDED_REPLAY', terminal_state='LEADER_HISTORY_GAP',
+                            action='MANUAL_REVIEW_UNBOUNDED_REPLAY', terminal_state='LEADER_HISTORY_GAP',
                             notes=f'durable cursor {_cursor} is old; unbounded replay from {_start} is being performed')
                     _jobs.append((w, _start))
                 _results: Dict[str, Tuple[List[LeaderFill], str]] = {}
