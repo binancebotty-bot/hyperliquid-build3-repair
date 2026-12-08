@@ -14,7 +14,6 @@ Design contract:
   no send_attempt rows, leader_sends_attempted remains zero.
 - No live_positions.json and no would_send_orders.csv.
 
-This file is intentionally independent of the legacy HL_Live_Copy_Service.py flow.
 It is safe to compile and run --self-test without network or orders.
 """
 from __future__ import annotations

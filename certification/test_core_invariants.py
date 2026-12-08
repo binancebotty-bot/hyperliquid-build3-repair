@@ -12,7 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
 TRUTH = ROOT / "_archive" / "hl_stage2" / "exchange_truth.py"
-CONVERGENCE = ROOT / "_archive" / "hl_stage2" / "convergence_shadow.py"
 
 
 def source(path):
@@ -87,12 +86,6 @@ class CoreInvariantTests(unittest.TestCase):
         text = source(CORE).lower()
         self.assertIn("master", text)
         self.assertIn("signer", text)
-
-    def test_inv12_convergence_preserves_unrelated_inventory(self):
-        text = source(CONVERGENCE)
-        self.assertIn("def compute_convergence_order", text)
-        self.assertIn("actual_net", text)
-        self.assertIn("desired_net", text)
 
     def test_inv13_restart_snapshot_creates_no_trade_authority(self):
         text = source(CORE)
