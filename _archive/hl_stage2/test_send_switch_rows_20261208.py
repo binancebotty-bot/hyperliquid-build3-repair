@@ -345,5 +345,90 @@ class LedgerHarnessTests(unittest.TestCase):
         self.assertEqual(self.ledger.data.get("by_coin_net", {}).get("PLTR"), None,
                          "no ledger row may be created for an unowned coin")
 
+class ControlRowsTests(unittest.TestCase):
+    """RISK global controls, ORD sizing/preflight/reduce-only rows."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _cfg(self, gc):
+        path = _write_cfg(self.dir / "live_config.json", "ON", extra_gc=gc)
+        return core.ConfigManager(path)
+
+    def _builder(self, gc):
+        b = object.__new__(core.IntentBuilder)
+        b.cfg = self._cfg(gc)
+        return b
+
+    # RISK-001/002/003: caps parse; 0/blank = disabled; a saved value is read by a fresh config read (cycle reload)
+    def test_RISK001_003_caps_parse_and_fresh_read(self):
+        cfg = self._cfg({"max_total_live_exposure_usd": 0, "max_asset_directional_exposure_usd": "",
+                         "max_wallet_exposure_usd": 250})
+        self.assertEqual(cfg.max_total_exposure(), 0.0)
+        self.assertEqual(cfg.max_asset_directional_exposure(), 0.0)
+        self.assertEqual(cfg.max_wallet_exposure(WALLET), 250.0)
+        path = self.dir / "live_config.json"
+        cfg2 = _write_cfg(path, "ON", extra_gc={"max_total_live_exposure_usd": 900})
+        self.assertEqual(core.ConfigManager(cfg2).max_total_exposure(), 900.0)
+
+    # RISK-005: marketable slippage stored as bps and read back
+    def test_RISK005_marketable_bps_read(self):
+        cfg = self._cfg({"marketable_bps": 50})
+        self.assertEqual(cfg.marketable_bps(), 50.0)
+
+    # RISK-007: allowlist, empty = all allowed; entries only
+    def test_RISK007_allowlist(self):
+        self.assertTrue(self._cfg({"symbol_allowlist": []}).is_symbol_allowed("PNUT")[0])
+        self.assertFalse(self._cfg({"symbol_allowlist": ["BTC"]}).is_symbol_allowed("PNUT")[0])
+
+    # RISK-008: blocklist blocks new entries; a sleeve that is open can still be reduced
+    def test_RISK008_blocklist_blocks_entry_not_exit(self):
+        b = self._builder({"symbol_blocklist": ["PNUT"], "min_24h_notional_usd": 0})
+        fill = core.LeaderFill("bl-1", WALLET, "PNUT", "BUY", 100.0, 0.5, core.utc_now_ms(), "TEST")
+        entry, _ = b._decision(WALLET, fill, "ENTRY", 50.0, 0.0)
+        exit_, _ = b._decision(WALLET, fill, "EXIT", 50.0, 1.0)
+        self.assertEqual(entry, "SYMBOL_UNAVAILABLE")
+        self.assertEqual(exit_, "EXIT_ALLOWED")
+
+    # RISK-016: manual order cap env must exist in the core (matrix row not yet implemented)
+    def test_RISK016_manual_order_cap_present(self):
+        self.assertIn("HL_LIVE_MAX_MANUAL_ORDER_NOTIONAL_USD", CORE_SRC,
+                      "manual order notional cap is not in the core at this commit")
+
+    # ORD-007: per-run send limit and wallet restriction must exist in the core (not found at this commit)
+    def test_ORD007_per_run_send_limit_present(self):
+        self.assertIn("HL_LIVE_AUTO_SEND_MAX_PER_RUN", CORE_SRC,
+                      "HL_LIVE_AUTO_SEND_MAX_PER_RUN not in the core at this commit")
+
+    # ORD-003: below the minimum notional an entry is not sent; an exit is not stopped by it here
+    def test_ORD003_below_min_notional_entry_not_sent(self):
+        b = self._builder({"min_24h_notional_usd": 0, "min_notional": 10})
+        fill = core.LeaderFill("min-1", WALLET, "PNUT", "BUY", 100.0, 0.01, core.utc_now_ms(), "TEST")
+        entry, _ = b._decision(WALLET, fill, "ENTRY", 1.0, 0.0)
+        self.assertEqual(entry, "BELOW_MIN_NOTIONAL")
+
+    # ORD-004: size rounds DOWN to szDecimals; a size that rounds to zero is not an order
+    def test_ORD004_size_floor_and_zero(self):
+        floor = core.SenderGateway._floor_wire_size
+        self.assertAlmostEqual(floor(1.2345, 2), 1.23, places=9)
+        self.assertEqual(floor(0.004, 2), 0.0)
+
+    # ORD-002: reductions are reduce-only; entries never are
+    def test_ORD002_reduce_only_flag_by_lifecycle(self):
+        self.assertTrue(core.SenderGateway._reduce_only_for_intent(_intent("EXIT", side="SELL", before=0.5)))
+        self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("ENTRY")))
+
+    # ORD-008: exchange preflight rejects a zero wire size before the exchange call
+    def test_ORD008_zero_wire_size_rejected_before_exchange(self):
+        gw = core.SenderGateway(self._cfg({}), audit=mock.MagicMock(), ledger=None)
+        ok, info = gw._pre_exchange_asset_safety(_intent("ENTRY"), {"raw_coin": "PNUT", "sdk_coin": "PNUT"},
+                                                 limit_px=100.0, wire_size=0.0)
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
