@@ -48,6 +48,7 @@ def main() -> None:
     import requests
     import exchange_truth as X
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     import HL_Copy_App_SSOT as ui
     ui.LIVE_COPY_CONFIG_FILE = c.LIVE_CONFIG_FILE
     c.USER_WALLET = FOLLOWER
@@ -179,6 +180,7 @@ def main() -> None:
         held = book["held"].get(payload.get("dex", ""))
         return {"assetPositions": [{"position": held}] if held else [], "marginSummary": {"accountValue": "0"}}
     c.EXPOSURE_FETCHER = sweep_fetch
+    c._FOLLOWER_DEX_NAMES["names"] = {d["name"].lower() for d in TESTNET_DEXES + [{"name": "xyz"}] if d}  # builder list known: S7 pins the sweep gate
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"}, "wallets": {
         LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 12}}})
     os.environ.pop("HL_LIVE_MOCK_SEND", None)

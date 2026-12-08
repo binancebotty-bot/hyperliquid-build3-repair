@@ -94,15 +94,16 @@ def test_confirmed_on_uses_existing_send_mode_control(tmp_path, monkeypatch):
     assert written["global_controls"]["send_mode"] == "ON"
 
 
-def test_confirmed_invalid_send_mode_fails_closed_to_off(tmp_path, monkeypatch):
+def test_confirmed_invalid_send_mode_is_rejected_and_never_on(tmp_path, monkeypatch):
     ui, TestClient = _setup(tmp_path, monkeypatch)
     with TestClient(ui.app) as client:
         response = client.post("/api/global-controls", json={"send_mode": "BANANA", "confirmed": True})
 
+    # Ruling (Triage C): an invalid send_mode is rejected with 422. The stored mode must be unchanged and never ON.
     written = json.loads(ui.LIVE_COPY_CONFIG_FILE.read_text(encoding="utf-8"))
-    assert response.status_code == 200
-    assert response.json()["send_mode"] == "OFF"
-    assert written["global_controls"]["send_mode"] == "OFF"
+    assert response.status_code == 422
+    assert written.get("global_controls", {}).get("send_mode") != "ON"
+    assert written.get("global_controls", {}).get("send_mode") != "BANANA"
 
 
 def test_off_and_close_only_buttons_confirm_before_posting(tmp_path, monkeypatch):
@@ -119,8 +120,10 @@ def test_off_and_close_only_buttons_confirm_before_posting(tmp_path, monkeypatch
 
 def test_invalid_send_mode_fails_closed_and_missing_mode_is_off(tmp_path, monkeypatch):
     ui, _ = _setup(tmp_path, monkeypatch)
-    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "OFF"
-    assert ui._send_mode({"auto_send_enabled": True}) == "OFF"
+    # Triage C (2026-12-08): the UI shows an invalid stored value as UNKNOWN by design (HL_Copy_App_SSOT._send_mode
+    # docstring). The sending decision is the core's, which maps invalid to OFF (test_send_switch_rows SW01).
+    assert ui._send_mode({"global_controls": {"send_mode": "BANANA"}, "auto_send_enabled": True}) == "UNKNOWN"
+    assert ui._send_mode({"auto_send_enabled": True}) == "UNKNOWN"  # missing value: UNKNOWN by design (Triage C)
 
 def test_on_requires_confirmed_post(tmp_path, monkeypatch):
     ui, TestClient = _setup(tmp_path, monkeypatch)

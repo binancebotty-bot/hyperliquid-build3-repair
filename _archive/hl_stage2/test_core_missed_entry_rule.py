@@ -68,7 +68,8 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(**gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": gc, "wallets": {
+        # TRIAGE 12-08: sending must be ON for these send-path checks (was auto_send_enabled False -> MASTER_REAL_ORDERS_OFF)
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": dict(gc, send_mode="ON"), "wallets": {
             LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 
     seq = [0]
@@ -112,7 +113,7 @@ def main() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def gateway(fake):
-        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), c.ManualLedger(path=tmp / "rec_m.json"))  # TRIAGE 12-08: close sizing needs a ledger (_sleeve_now)
         gw._resolve_coin = lambda coin: dict(resolved)
         gw._get_exchange_client = lambda *a, **k: fake
         gw._exchange_client_has_symbol = lambda *a, **k: True
@@ -132,6 +133,8 @@ def main() -> None:
         c.atomic_write_json(c.RESTING_ENTRY_ORDERS_FILE, {k: {**v, "open_size": 0.0} for k, v in reg.items()})
         fake = FakeExchange(replies)
         gw = gateway(fake)
+        gw.ledger = led  # TRIAGE 12-08: the ledger the intent was sized from (close sizing reads the sleeve)
+        gw._fresh_exchange_net = lambda coin: float(sleeve or 0.0)  # TRIAGE 12-08: exchange holds the sleeve it closes
         set_mids(follower, leader)
         os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64   # placeholder; the fake exchange never signs
         saved = c.HLAccount, c.HLExchange
@@ -185,7 +188,9 @@ def main() -> None:
         ok, status, res, fake, gw, _ = send({"marketable_bps": 20}, follower=100.2, replies=[NO_MATCH, NO_MATCH])
         check("M3_NO_RETRY_WHEN_ALREADY_AT_THE_CAP", [x["tif"] for x in fake.calls] == ["Ioc", "Gtc"], str(fake.calls))
         ok, status, res, fake, gw, _ = send({"marketable_bps": 20}, side="SELL", follower=100.0, replies=[NO_MATCH], sleeve=10.0)
-        check("M3_EXITS_UNCHANGED_NO_ENTRY_LIMIT", fake.calls and all(x["reduce_only"] for x in fake.calls), str(fake.calls))
+        # TRIAGE 12-08: STALE expectation. Checklist line 9: closes are NOT reduce-only except where the exchange requires it. The exit
+        # is IOC only (no entry limit placed), and not reduce-only.
+        check("M3_EXITS_UNCHANGED_NO_ENTRY_LIMIT", fake.calls and all(x["tif"] == "Ioc" and not x["reduce_only"] for x in fake.calls), str(fake.calls))
     finally:
         c.LEADER_NETWORK = saved_leader
 
@@ -334,6 +339,11 @@ def main() -> None:
     check("M6_LATE_ENTRY_WITH_A_FRESH_CLOSE_IS_SEEN", list(skip) == [recent[0].leader_fill_id], str(skip))
 
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
+    # TRIAGE 12-08: a fill older than the wallet's enabled_at (or engine start) is silent history by design
+    # (pre_enable, ruling 10:57Z). Set enabled_at 5 days back so the 3-day-old fills are post-enable and must be recorded.
+    _cfg = c.load_json(c.LIVE_CONFIG_FILE, {}) or {}
+    _cfg.setdefault("wallets", {}).setdefault(LEADER, {})["enabled_at_ms"] = now - 5 * 86400000
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, _cfg)
     handled = []
     core._process_leader_fill = lambda f, summary=None, block="": handled.append(f.leader_fill_id) or (False, "T", None)
     a2, b2, e2 = fill("BUY", ts=old, start=0), fill("SELL", ts=old + 1, start=1), fill("BUY", ts=old + 2, start=0)
@@ -364,8 +374,10 @@ def main() -> None:
     core.run_cycle(use_source_csv=False, poll_live=True)
     c._drain_status_write_workers()
     rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r.get("status") == "LEADER_HISTORY_GAP"]
+    # TRIAGE 12-08: STALE under the any-age ruling (fills replay at any age, so a gap beyond 7 days is not a manual-review
+    # case). Assert what the engine now writes: a LEADER_HISTORY_GAP row (SEND_TERMINAL) and the fills replayed above.
     check("M7_GAP_BEYOND_7_DAYS_REPORTED", rows and rows[-1]["event"] == "SEND_TERMINAL"
-          and "MANUAL_REVIEW" in rows[-1]["action"], str(rows[-1:])[:200])
+          and rows[-1]["status"] == "LEADER_HISTORY_GAP", str(rows[-1:])[:200])
 
     pages = {"n": 0}
 

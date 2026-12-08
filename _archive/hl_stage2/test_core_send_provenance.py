@@ -68,7 +68,14 @@ class SendProvenance(unittest.TestCase):
         for helper in ("_queue_exit_recovery_if_needed", "_entry_add_rate_limit_recovery"):
             callers = [method for name, _owner, method, _line in self.calls if name == helper]
             self.assertTrue(callers)
-            self.assertEqual(set(callers), {"send_if_allowed"})
+            # Triage C: the recovery helpers are called from the wire path (_send_real), which is reached only through
+            # the switch-gated callers checked below (send_if_allowed, and the aged-close retry that runs only when
+            # master_switch_now() is true, core guard_standing_closes).
+            self.assertEqual(set(callers), {"_send_real"})
+        real_callers = {method for name, owner, method, _ in self.calls
+                        if name == "_send_real" and owner == "SenderGateway"}
+        self.assertEqual(real_callers, {"send_if_allowed", "guard_standing_closes"},
+                         "_send_real must be reached only through the switch-gated callers")
         close_recovery = self.methods[("SenderGateway", "_queue_exit_recovery_if_needed")]
         close_fields = {n.attr for n in ast.walk(close_recovery) if isinstance(n, ast.Attribute)}
         self.assertTrue({"ledger", "sleeve", "leader_wallet", "coin", "position_id"} <= close_fields)
