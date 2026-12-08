@@ -35,7 +35,8 @@ def run(script, *args, expect_env=True):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PYTHON')} if expect_env else dict(os.environ)
     env['HL_LIVE_ENV_FILE'] = '/nonexistent'  # never load a real .env with keys
     proc = subprocess.run([sys.executable, '-u', str(CERT / script), *[str(a) for a in args]],
-                          capture_output=True, text=True, env=env, cwd=str(CERT), timeout=600)
+                          capture_output=True, text=True, env=env, cwd=str(CERT), timeout=600,
+                          stdin=subprocess.DEVNULL)
     lines = [ln for ln in (proc.stdout or '').splitlines() if ln.strip()]
     return proc.returncode, lines
 
