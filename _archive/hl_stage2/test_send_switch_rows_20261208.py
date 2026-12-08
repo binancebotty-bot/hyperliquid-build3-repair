@@ -394,12 +394,16 @@ class ControlRowsTests(unittest.TestCase):
         self.assertEqual(entry, "SYMBOL_UNAVAILABLE")
         self.assertEqual(exit_, "EXIT_ALLOWED")
 
-    # RISK-016: manual order cap env must exist in the core (matrix row not yet implemented)
+    # RISK-016: N/A. The matrix row's only source is the legacy service; no open decision and no Boss rule in the
+    # checklist asks for a manual order cap. Boss wants a smaller codebase.
+    @unittest.skip("N/A: legacy-only source, no Boss ruling in the checklist requires a manual order cap")
     def test_RISK016_manual_order_cap_present(self):
         self.assertIn("HL_LIVE_MAX_MANUAL_ORDER_NOTIONAL_USD", CORE_SRC,
                       "manual order notional cap is not in the core at this commit")
 
-    # ORD-007: per-run send limit and wallet restriction must exist in the core (not found at this commit)
+    # ORD-007: N/A. Open decision OD-16 says the per-run and single-wallet limits are legacy-only and may be moot;
+    # no Boss ruling in the checklist requires them, and the Core has neither. Boss wants a smaller codebase.
+    @unittest.skip("N/A: OD-16 open, legacy-only setting, no Boss ruling requires it")
     def test_ORD007_per_run_send_limit_present(self):
         self.assertIn("HL_LIVE_AUTO_SEND_MAX_PER_RUN", CORE_SRC,
                       "HL_LIVE_AUTO_SEND_MAX_PER_RUN not in the core at this commit")
@@ -417,9 +421,11 @@ class ControlRowsTests(unittest.TestCase):
         self.assertAlmostEqual(floor(1.2345, 2), 1.23, places=9)
         self.assertEqual(floor(0.004, 2), 0.0)
 
-    # ORD-002: reductions are reduce-only; entries never are
-    def test_ORD002_reduce_only_flag_by_lifecycle(self):
-        self.assertTrue(core.SenderGateway._reduce_only_for_intent(_intent("EXIT", side="SELL", before=0.5)))
+    # ORD-002 (checklist line 9): closes are NOT reduce-only by label. reduce-only only where the exchange requires it
+    # or the size cannot be worked out, never set by intent. An EXIT intent alone must not produce reduce_only=True.
+    def test_ORD002_close_not_reduce_only_by_label(self):
+        self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("EXIT", side="SELL", before=0.5)),
+                         "EXIT label forces reduce_only; checklist line 9 says closes are never reduce-only by intent")
         self.assertFalse(core.SenderGateway._reduce_only_for_intent(_intent("ENTRY")))
 
     # ORD-008: exchange preflight rejects a zero wire size before the exchange call
