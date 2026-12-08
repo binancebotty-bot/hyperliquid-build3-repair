@@ -6747,20 +6747,20 @@ class SenderGateway:
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         timing = timing if timing is not None else {}
         if not self._reduce_only_for_intent(intent):
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
             size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         if sz_dec is None:
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if timing.get("dust_close_below_min_notional"):  # the exchange only takes a sub-minimum order reduce-only
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if not self.ledger or not bval(os.getenv("HL_LIVE_CLOSE_TO_TARGET"), True):
-            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return True, planned, "" if planned > 0 else "no owned close capacity remains"
         key = canonical_coin_key(intent.fill.coin)
         delta = ManualLedger.signed_delta(intent.copy_side, abs(size))
@@ -6770,7 +6770,7 @@ class SenderGateway:
             # size, NOT reduce-only. Still unreadable after the re-read: the owned size goes out, not reduce-only.
             ex_net = self._fresh_exchange_net(intent.fill.coin)
             if ex_net is None:
-                planned = self._cap_close_wire_size(intent, size, sz_dec)
+                planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
@@ -6781,7 +6781,8 @@ class SenderGateway:
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
             if lag_owned <= 0:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
-            planned = self._cap_close_wire_size(intent, lag_owned, sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, lag_owned, sz_dec,
+                                                          SenderGateway._fill_proven_owned(self, intent))
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
         # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. A readable flat net sends nothing.
@@ -6797,16 +6798,15 @@ class SenderGateway:
             log_error("close_ledger_exchange_mismatch", RuntimeError(
                 f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized, not reduce-only"))
         drain = self._held_resend(intent, new_size, sz_dec, timing)
-        planned = self._cap_close_wire_size(intent, round(new_size + drain, 10), sz_dec)
+        planned = SenderGateway._cap_close_wire_size(self, intent, round(new_size + drain, 10), sz_dec)
         if planned <= 0:
             return False, 0.0, "no owned close capacity remains"
         return False, planned, ""
 
-    def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int]) -> float:
+    def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], owned: Optional[float] = None) -> float:
         """Cap the wire size at sleeve ownership; the pending-exit guard serializes sends."""
-        current = abs(float(self._sleeve_now(intent)))
-        with self._resting_lock:
-            standing = self._standing_closes.get(intent.sleeve_id) or {}
+        current = abs(float(self._sleeve_now(intent) if owned is None else owned))
+        standing = getattr(self, "_standing_closes", {}).get(getattr(intent, "sleeve_id", "")) or {}  # atomic dict read
         resting = (abs(fnum(standing.get("size"), 0.0))
                    if str(standing.get("side") or "").upper() == intent.copy_side.upper() else 0.0)
         capped = min(abs(size), max(0.0, current - resting))
