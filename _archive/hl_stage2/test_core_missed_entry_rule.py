@@ -339,6 +339,11 @@ def main() -> None:
     check("M6_LATE_ENTRY_WITH_A_FRESH_CLOSE_IS_SEEN", list(skip) == [recent[0].leader_fill_id], str(skip))
 
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
+    # TRIAGE 12-08: a fill older than the wallet's enabled_at (or engine start) is silent history by design
+    # (pre_enable, ruling 10:57Z). Set enabled_at 5 days back so the 3-day-old fills are post-enable and must be recorded.
+    _cfg = c.load_json(c.LIVE_CONFIG_FILE, {}) or {}
+    _cfg.setdefault("wallets", {}).setdefault(LEADER, {})["enabled_at_ms"] = now - 5 * 86400000
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, _cfg)
     handled = []
     core._process_leader_fill = lambda f, summary=None, block="": handled.append(f.leader_fill_id) or (False, "T", None)
     a2, b2, e2 = fill("BUY", ts=old, start=0), fill("SELL", ts=old + 1, start=1), fill("BUY", ts=old + 2, start=0)

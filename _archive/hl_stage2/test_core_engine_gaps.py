@@ -256,9 +256,16 @@ def main() -> None:
     config(gc={"max_daily_loss_usd": 50}, all_wallets=wallets(1))
     pnl["rows"] = [[0, "0"], [1, "-60"]]
     core._daily_pnl = None
-    core.run_cycle(use_source_csv=False)
-    check("D7_CYCLE_PUBLISHES_DAILY_LOSS_BLOCK", core._entry_sends_blocked_reason == "DAILY_LOSS_LIMIT_REACHED",
-          core._entry_sends_blocked_reason)
+    # TRIAGE 12-08: isolate the loss-limit gate. Stub the builder DEX list as LOADED (empty set = default DEX only), so
+    # BUILDER_DEX_LIST_UNAVAILABLE cannot mask DAILY_LOSS_LIMIT_REACHED. Restored right after the check.
+    _saved_fdn = c._follower_dex_names
+    c._follower_dex_names = lambda: set()
+    try:
+        core.run_cycle(use_source_csv=False)
+        check("D7_CYCLE_PUBLISHES_DAILY_LOSS_BLOCK", core._entry_sends_blocked_reason == "DAILY_LOSS_LIMIT_REACHED",
+              core._entry_sends_blocked_reason)
+    finally:
+        c._follower_dex_names = _saved_fdn
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)} ENV_BLOCKED={len(ENV_BLOCKED)}")
