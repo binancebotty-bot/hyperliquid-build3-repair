@@ -59,6 +59,7 @@ def main() -> None:
                        "HL_LIVE_ENV_FILE": str(tmp / "none.env")})
     import requests
     import HL_Live_Copy_Service_Core as c
+    c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix="gl_")) / "engine-global.lock"  # test-only: isolate from the live machine-wide engine lock
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     c.DAY_VOLUME_FETCHER = _LiquidEverything
     import HL_Copy_App_SSOT as ui
@@ -237,8 +238,12 @@ def main() -> None:
     c.atomic_write_json(run_dir / "live_config.json", {"auto_send_enabled": False, "wallets": wallets(11)})
     env = {k: v for k, v in os.environ.items() if not k.startswith("HL_")}
     env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env")})
-    r = subprocess.run([sys.executable, "HL_Live_Copy_Service_Core.py", "--once"], cwd=str(HERE), env=env,
-                       capture_output=True, text=True, timeout=180)
+    # test-only: the child gets a temp machine-wide lock path so the live engine lock is never touched
+    child = ("import sys, tempfile; from pathlib import Path; sys.argv=['HL_Live_Copy_Service_Core.py','--once']; "
+             "import HL_Live_Copy_Service_Core as c; "
+             "c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix='gl_')) / 'engine-global.lock'; c.main()")
+    r = subprocess.run([sys.executable, "-c", child], cwd=str(HERE), env=env,
+                       capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
     w2_ok = r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr
     if not w2_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in r.stderr:
         # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
