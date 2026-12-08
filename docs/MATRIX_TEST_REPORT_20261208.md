@@ -172,3 +172,23 @@ E       assert (False)
 FAILED _archive\\hl_stage2\\test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice
 1 failed, 7 passed in 2.98s
 ```
+
+## ORD matrix integration - tests branch on 717de075 (2026-12-08)
+
+This integration is based on the tests branch engine at `717de075cf5e6d2b4f5e95f0e60a23bf33501feb`; the supplied upstream branch tip at integration start was `034040ca8dbe2555a999a8a53cb985d107420920`. The newest integration-head `cf973b6f` ORD-002 PASS is separate and is not evidence for this baseline: ORD-002 fails on the `717de075` tests branch. No engine files were edited. The existing ENG, RISK, B4-I, and four-close entries above are retained unchanged.
+
+| Row ID | Test | Status | Evidence / limit |
+|---|---|---|---|
+| ORD-003 | `test_send_switch_rows_20261208.py::ControlRowsTests::test_ORD003_below_min_notional_entry_not_sent` | ALREADY COVERED (PASS) | Existing focused pytest and unittest reports show this test passes; not recertified as a newly added behavior here. |
+| ORD-004 | `test_send_switch_rows_20261208.py::ControlRowsTests::test_ORD004_size_floor_and_zero` | ALREADY COVERED (PASS) | Existing focused pytest and unittest reports show this test passes; not recertified as a newly added behavior here. |
+| ORD-005 | `test_matrix_ord.py::test_ORD005_execution_identity_requires_real_send_gate_harness` | SKIPPED (not behavior-certified) | Presence/prerequisite probe only; current fixtures do not establish ambiguous accepted-but-unacknowledged submission and no-resubmit behavior. |
+| ORD-007 | `test_send_switch_rows_20261208.py::ControlRowsTests::test_ORD007_per_run_send_limit_present` | ALREADY COVERED (SKIPPED upstream) | Upstream skip: `N/A: OD-16 open, legacy-only setting, no Boss ruling requires it`. |
+| ORD-009 | `test_matrix_ord.py::test_ORD009_signer_rejection_classifier_is_terminal` | FOCUSED CLASSIFIER PROBE PASS (not full row certification) | Asserts definite rejection classifies as `SENDER_KEY_NOT_VALID`; does not prove boot-time userRole validation, alerts/audit, or send-stop integration. |
+| ORD-010 | `test_matrix_ord.py::test_ORD010_missed_entry_threshold_logic_exists` | SKIPPED (not behavior-certified) | Presence/prerequisite probe only; no end-to-end delayed-entry routing or exit-age immunity assertion. |
+
+### ORD integrated execution evidence
+
+- Integrated artifact: `_archive/hl_stage2/test_matrix_ord.py` copied from `C:/Users/wigmore/.hermes/cache/scratch/matrix-out2/ord2/test_matrix_ord.py`; no same-name conflict existed.
+- Interpreter and command: `C:/Users/wigmore/.hermes/hermes-agent/venv/Scripts/python.exe -m pytest -q _archive/hl_stage2/test_matrix_ord.py`; exit **0**, `3 passed in 0.48s`.
+- Environment: scratch-local `HERMES_HOME`, `TMPDIR`, `TEMP`, `TMP`, and `HL_LIVE_AUDIT_DIR`; `HL_LIVE_ENV_FILE` points to the absent scratch `absent.env`; `HL_LIVE_WS_ENABLED=0`; leader/follower network testnet. No live engine/network action.
+- The three passing tests comprise one focused ORD-009 classifier assertion and two explicit scope/prerequisite probes. They do **not** certify three new row behaviors; ORD-005 and ORD-010 remain uncertified.
