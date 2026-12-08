@@ -6061,10 +6061,9 @@ class SenderGateway:
             wallet = normalise_wallet(intent.fill.leader_wallet)
             key = canonical_coin_key(intent.fill.coin)
             sleeve = self._sleeve_now(intent)
-            if sleeve * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
-                return
-            amount = min(abs(fnum(intent.copy_size, 0.0)), abs(sleeve))
-            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(), held=True)
+            amount = abs(fnum(intent.copy_size, 0.0))
+            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(),
+                          sleeve_after=sleeve, held=True)
             log_error("close_held_no_ownership", RuntimeError(
                 f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={amount} "
                 f"intent={intent.intent_id}: {reason}"))
@@ -6840,7 +6839,12 @@ class SenderGateway:
         entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
         if not entry or not entry.get("held") or entry.get("side") != intent.copy_side:
             return 0.0
-        room = abs(self._sleeve_now(intent)) - new_size
+        held_sleeve = entry.get("sleeve_after")
+        current_sleeve = self._sleeve_now(intent)
+        # A later leader entry must never make an earlier unowned close actionable.
+        if held_sleeve is not None and abs(current_sleeve) > abs(float(held_sleeve)) + POSITION_EPSILON:
+            return 0.0
+        room = abs(current_sleeve) - new_size
         drain = self._floor_wire_size(round(min(float(entry["owed"]), max(0.0, room)), 10), sz_dec)
         if drain <= POSITION_EPSILON:
             return 0.0
