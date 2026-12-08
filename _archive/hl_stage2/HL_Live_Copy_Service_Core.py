@@ -3964,7 +3964,7 @@ class ManualLedger:
         delta = self.signed_delta(side, size)
         applied_delta = delta
         breach_reason = ""
-        if intent.reduce_only_intended and before * fnum(intent.wallet_position_before, 0.0) < -(POSITION_EPSILON ** 2):
+        if getattr(intent, "reduce_only_intended", False) and before * fnum(intent.wallet_position_before, 0.0) < -(POSITION_EPSILON ** 2):
             breach_reason = "close fill contradicts the leader-side sleeve direction"
         # A real exchange fill is booked in full; a crossing remainder opens the new sleeve.
         applied_size = abs(applied_delta)
