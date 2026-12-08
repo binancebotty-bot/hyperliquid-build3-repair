@@ -6993,7 +6993,10 @@ class SenderGateway:
                 if entry:
                     owed = float(entry["owed"])
                     if entry.get("held") and entry.get("sleeve_after") is not None:
-                        remaining = max(0.0, min(owed, abs(self._sleeve_now(intent))) - sent)
+                        sleeve_now = self._sleeve_now(intent)
+                        if abs(sleeve_now) <= POSITION_EPSILON:
+                            return
+                        remaining = max(0.0, min(owed, abs(sleeve_now)) - sent)
                         sent = owed - remaining
                     self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, sent)
         except Exception as exc:
