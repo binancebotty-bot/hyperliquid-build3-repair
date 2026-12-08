@@ -7376,11 +7376,12 @@ class SenderGateway:
         last_alert = self.__dict__.setdefault("_close_fault_last_alert_ms", {})
         repeat_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC"), 1800.0)) * 1000)
         fresh = 0
+        emitted = False
         for row in self._close_fault_rows():
             oid = str(row.get("oid") or "")
             now = utc_now_ms()
             previous = int(fnum(last_alert.get(oid, row.get("last_alert_ms", 0)), 0))
-            repeated = oid in done
+            repeated = oid in done or previous > 0
             if repeated and (repeat_ms <= 0 or now - previous < repeat_ms):
                 continue
             done.add(oid)
@@ -7397,6 +7398,10 @@ class SenderGateway:
                 action="CRITICAL_CLOSE_RESTING_TOO_LONG", reject_category="CLOSE_FAULT", terminal_state="MANUAL_REVIEW",
                 notes=(f"severity=CRITICAL; close oid={oid} {row.get('side')} {row.get('size')} "
                        f"{'repeat alert; ' if repeated else ''}resting {rested_sec:.0f}s; adds on this coin are blocked"))
+            emitted = True
+        if emitted:
+            with self._resting_lock:
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
         return fresh
 
     def _close_fault_block(self, intent: Intent) -> str:

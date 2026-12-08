@@ -66,7 +66,9 @@ def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
     # Explicit entry basis enables the profitable-close case.
     sleeve["entry_price"] = entry
     led._recompute_net(led.data)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
+    assert gw._standing_closes == {}
     fake = FakeExchange()
     gw._resolve_coin = lambda coin: dict(RESOLVED_BTC)
     gw._get_exchange_client = lambda *a, **k: fake
@@ -237,6 +239,8 @@ def test_standing_close_alert_does_not_repeat_after_5_minutes(monkeypatch):
     gw._close_fault_last_alert_ms = {"1001": c.utc_now_ms() - 300_000}
     assert _repeat_alert_rows(gw, monkeypatch) == []
 
+    assert "s-tol" in gw._standing_closes
+
 def test_standing_close_alert_repeats_again_after_another_31_minutes(monkeypatch):
     monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
     monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
@@ -248,3 +252,31 @@ def test_standing_close_alert_repeats_again_after_another_31_minutes(monkeypatch
     gw._close_fault_last_alert_ms["1001"] = c.utc_now_ms() - 1_860_000
     assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
     assert "s-tol" in gw._standing_closes
+
+
+def test_standing_close_alert_timestamp_survives_restart(monkeypatch):
+    monkeypatch.setenv("HL_LIVE_CLOSE_FAULT_SEC", "120")
+    monkeypatch.setenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC", "1800")
+    gw = gateway(held=1.0)
+    _seed_standing_close(gw, placed_ms=c.utc_now_ms() - 2_000_000)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, dict(gw._standing_closes))
+    assert len(_repeat_alert_rows(gw, monkeypatch)) == 1
+    assert "s-tol" in gw._standing_closes
+    saved = c.load_json(c.STANDING_CLOSES_FILE, {})
+    assert saved["s-tol"].get("last_alert_ms"), saved
+
+    fresh_seed = gateway(held=1.0)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    fresh = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), fresh_seed.ledger)
+    assert fresh._standing_closes["s-tol"].get("last_alert_ms") == saved["s-tol"]["last_alert_ms"]
+    assert _repeat_alert_rows(fresh, monkeypatch) == []
+    assert "s-tol" in fresh._standing_closes
+
+    saved["s-tol"]["last_alert_ms"] = c.utc_now_ms() - 1_860_000
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    stale_seed = gateway(held=1.0)
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, saved)
+    stale = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), stale_seed.ledger)
+    assert len(_repeat_alert_rows(stale, monkeypatch)) == 1
+    assert "s-tol" in stale._standing_closes
+
