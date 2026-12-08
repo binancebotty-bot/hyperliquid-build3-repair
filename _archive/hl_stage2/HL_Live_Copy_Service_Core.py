@@ -4818,14 +4818,20 @@ class OwedCloseQueue:
         self.path = Path(path) if path else OWED_CLOSES_FILE
         self._lock = threading.Lock()
         raw = load_json(self.path, {})
-        self._data: Dict[str, Dict[str, Any]] = raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            raw = {}
+        self._cleared_intent_ids = set(str(i) for i in raw.pop("__cleared_intent_ids__", []))
+        self._data: Dict[str, Dict[str, Any]] = raw
 
     @staticmethod
     def _key(wallet: Any, coin: Any) -> str:
         return "%s|%s" % (normalise_wallet(wallet), canonical_coin_key(coin))
 
     def _save(self) -> None:
-        atomic_write_json(self.path, self._data)
+        data = dict(self._data)
+        if self._cleared_intent_ids:
+            data["__cleared_intent_ids__"] = sorted(self._cleared_intent_ids)
+        atomic_write_json(self.path, data)
 
     def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int,
             sleeve_after: Optional[float] = None, held: bool = False) -> bool:
@@ -4833,6 +4839,8 @@ class OwedCloseQueue:
             return False
         k = self._key(wallet, coin)
         with self._lock:
+            if str(intent_id) in self._cleared_intent_ids:
+                return False  # a replay cannot resurrect an already-cleared close
             e = self._data.get(k)
             if e and e.get("side") != side:
                 raise ValueError("owed close on %s is %s; refusing %s" % (k, e.get("side"), side))
@@ -4870,7 +4878,11 @@ class OwedCloseQueue:
 
     def clear(self, wallet: Any, coin: Any) -> None:
         with self._lock:
-            if self._data.pop(self._key(wallet, coin), None) is not None:
+            k = self._key(wallet, coin)
+            entry = self._data.pop(k, None)
+            if entry is not None:
+                if entry.get("held"):
+                    self._cleared_intent_ids.update(str(i) for i in entry.get("intent_ids", []))
                 self._save()
 
     def stuck(self, now_ms: int, after_ms: int = OWED_STUCK_MS) -> List[Tuple[str, Dict[str, Any]]]:
