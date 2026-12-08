@@ -1,3 +1,4 @@
+import math
 """Closes send the fill-proven owned size, not clamped to the exchange net (Boss 18 Nov 13:10Z, ops/BOSS_RULES_CHECKLIST.md
 line 9). Boss 30 Nov 12:38Z: a close may cross zero, is NOT reduce-only, and writes no owed queue; dust and switch-off stay reduce-only. Run (from _archive/hl_stage2): HL_LIVE_ENV_FILE=/nonexistent python -u test_core_close_to_target.py"""
 import os, sys, math
@@ -77,7 +78,7 @@ check("LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 
 
 # ---- gateway ownership pins (Boss line 9): no ownership record sends nothing and alerts; unreadable net re-read once ----
 def _gate_me():
-    me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(0.0))
+    me = SimpleNamespace(_floor_wire_size=lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d, _sleeve_now=lambda *a: 1000.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(0.0))
     me._audit_proof_block_reason = lambda: ""
     me._persisted_exchange_positions = lambda: ({"RESOLV": 0.0}, "")
     me._manual_sleeves_for_coin = lambda key: []          # no ownership record for this coin/wallet
@@ -96,7 +97,7 @@ check("NO_OWNERSHIP_RECORD_CLOSE_ALERTS_FOR_RECONCILIATION",
 
 # unreadable net: the close path re-reads the exchange exactly once, then sends the owned size (not reduce-only)
 reads = []
-me = SimpleNamespace(_sleeve_now=lambda *a: 1.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(10.0), cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
+me = SimpleNamespace(_floor_wire_size=lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d, _sleeve_now=lambda *a: 1000.0, owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(10.0), cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"))
 me._reduce_only_for_intent = lambda i: True
 me._persisted_exchange_positions = lambda: ({}, "exchange snapshot unavailable")
 def _unreadable_once(coin):
