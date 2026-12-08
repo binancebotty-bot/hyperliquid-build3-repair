@@ -376,6 +376,24 @@ def global_controls_tests() -> None:
     status, calls, _ = send({"marketable_bps": 50}, side="SELL", mid=100.0, sleeve=10.0)
     check("G13_ZERO_CLOSE_DIFF_IS_OFF", len(calls) == 1, f"{status} {calls}")
 
+    # A positive threshold changes the engine alert, not close permission.
+    before_alerts = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                     if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    alert_status, alert_calls, _ = send({"marketable_bps": 50, "max_close_adverse_diff_pct": 0.2},
+                                        side="SELL", mid=100.0, sleeve=10.0)
+    alert_rows = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                  if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    no_alert_status, no_alert_calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.0},
+                                               side="SELL", mid=100.0, sleeve=10.0)
+    after_rows = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                  if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    check("G13_CLOSE_THRESHOLD_CHANGES_ALERT", len(alert_rows) > len(before_alerts)
+          and len(after_rows) == len(alert_rows)
+          and len(alert_calls) == 1 and len(no_alert_calls) == 1
+          and alert_status != "SEND_NOT_ATTEMPTED_RISK_BLOCKED"
+          and no_alert_status != "SEND_NOT_ATTEMPTED_RISK_BLOCKED",
+          f"alerts={len(alert_rows)}->{len(after_rows)} calls={len(alert_calls)}/{len(no_alert_calls)}")
+
     # ---- review fixes (PR #4 independent review) --------------------------------------------
     # R1: limits are checked at the follower price the order fills at, not the leader price
     set_mid(300.0)                      # testnet book 3x mainnet: $1000 of leader-priced units is $3000 here
