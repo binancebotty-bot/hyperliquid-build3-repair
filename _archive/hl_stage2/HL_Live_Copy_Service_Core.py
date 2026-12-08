@@ -3958,15 +3958,34 @@ class ManualLedger:
         before = fnum(sleeve.get("signed_size"), 0.0)
         before_abs = abs(before)
         delta = self.signed_delta(side, size)
-        after = before + delta
+        applied_delta = delta
+        breach_reason = ""
+        # A reducing fill belongs to this leader's sleeve only up to flat.
+        if before * delta < 0 and abs(delta) > abs(before) + POSITION_EPSILON:
+            applied_delta = -before
+            breach_reason = "LEADER_SLEEVE_CROSS_ZERO"
+        # Use only an already cached fresh exchange snapshot. Never fetch in this booking path.
+        cached_exchange_net = copy_fill.get("cached_exchange_net")
+        if cached_exchange_net is not None:
+            cached_exchange_net = fnum(cached_exchange_net, float("nan"))
+            if not math.isfinite(cached_exchange_net):
+                cached_exchange_net = None
+        applied_size = abs(applied_delta)
+        breach_size = max(0.0, size - applied_size)
+        after = before + applied_delta
         if abs(after) <= POSITION_EPSILON:
             after = 0.0
+        if cached_exchange_net is not None:
+            expected_exchange_net = cached_exchange_net + delta
+            expected_ledger_net = self.coin_net(coin) + applied_delta
+            if abs(expected_ledger_net - expected_exchange_net) > POSITION_EPSILON:
+                breach_reason = breach_reason or "CACHED_EXCHANGE_NET_MISMATCH"
         old_avg = fnum(sleeve.get("avg_entry_px"), 0.0)
         crossed_through_zero = before * after < 0
         # Avg price update: only recompute when adding to same direction or opening from flat.
-        if before == 0.0 or before * delta > 0:
+        if before == 0.0 or before * applied_delta > 0:
             new_abs = abs(after)
-            avg = ((old_avg * before_abs) + (price * abs(delta))) / new_abs if new_abs > POSITION_EPSILON else 0.0
+            avg = ((old_avg * before_abs) + (price * abs(applied_delta))) / new_abs if new_abs > POSITION_EPSILON else 0.0
         elif crossed_through_zero:
             avg = price
         else:
@@ -3998,6 +4017,16 @@ class ManualLedger:
         })
         applied = [x for x in (sleeve.get("applied_copy_fill_ids") or []) if x != fill_id]
         sleeve["applied_copy_fill_ids"] = (applied + [fill_id])[-200:]  # saved with the position: crash-recovery proof
+        if breach_reason:
+            breaches = self.data.setdefault("ownership_breaches", [])
+            breaches.append({
+                "created_at": utc_now_iso(), "copy_fill_id": fill_id,
+                "leader_wallet": wallet, "coin": canonical_coin_key(coin),
+                "reason": breach_reason, "fill_size": size,
+                "applied_size": applied_size, "breach_size": breach_size,
+                "cached_exchange_net": cached_exchange_net,
+            })
+            del breaches[:-200]
         self._recompute_net(self.data)
         self.save(touched_sleeves=[(wallet, coin)])
         return {
@@ -4006,6 +4035,9 @@ class ManualLedger:
             "wallet_position_after": after,
             "coin_net_after": self.coin_net(coin),
             "ledger_action": "UPDATED" if direction != "FLAT" else "CLOSED",
+            "ownership_breach": bool(breach_reason),
+            "ownership_breach_reason": breach_reason,
+            "ownership_breach_size": breach_size,
         }
 
     def has_applied_copy_fill(self, copy_fill_id: str) -> bool:
@@ -4405,6 +4437,16 @@ class IntentBuilder:
         self._exposure, self._exposure_ms, self._exposure_pending = exp, now, []
         self._exposure_gen += 1
         return exp
+
+    def cached_exchange_net(self, coin: str) -> Optional[float]:
+        """Return a fresh exposure-cache net without triggering an exchange read."""
+        now = utc_now_ms()
+        ttl_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_EXPOSURE_CACHE_TTL_SEC"), 2.0)) * 1000)
+        if self._exposure is None or not self._exposure.get("ok") or now - self._exposure_ms > ttl_ms:
+            return None
+        key = canonical_coin_key(coin)
+        return sum(fnum(value.get("net")) for name, value in (self._exposure.get("by_coin") or {}).items()
+                   if canonical_coin_key(name) == key)
 
     def prewarm(self, fill: "LeaderFill", local_block: bool = False) -> None:
         """Outside the send lock: refresh the exchange reads build() needs (fresh follower mid, follower exposure,
@@ -5652,6 +5694,7 @@ class SenderGateway:
             if isinstance(r, dict) and r.get("ok") and isinstance(r.get("data"), list):
                 read_ok.add(dex)
                 open_oids |= {str(o.get("oid", "")) for o in r["data"] if isinstance(o, dict)}
+        released_guards = []
         with self._resting_lock:
             for sleeve_id, row in rows.items():
                 text = str(row.get("coin") or "")
@@ -5665,10 +5708,25 @@ class SenderGateway:
                     if (not live["exchange_open_confirmed"]
                             and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
                         self._standing_closes.pop(sleeve_id, None)
+                        released_guards.append((sleeve_id, str(row.get("intent_id") or "")))
                 else:
                     live["exchange_open_confirmed"] = False
+                    released_guards.append((sleeve_id, str(row.get("intent_id") or "")))
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
-            return len(self._standing_closes)
+            remaining = len(self._standing_closes)
+        for sleeve_id, intent_id in released_guards:
+            self._release_pending_exit_for_sleeve(sleeve_id, intent_id)
+        return remaining
+
+    def _release_pending_exit_for_sleeve(self, sleeve_id: str, intent_id: str) -> None:
+        """Release this leader's close reservation when its exchange order is absent or unreadable."""
+        if not intent_id:
+            return
+        with self._pending_exit_lock:
+            for key, rec in list(self._pending_exit_guard.items()):
+                key_sleeve = key[0] if isinstance(key, tuple) else key
+                if key_sleeve == sleeve_id and str(rec.get("intent_id") or "") == intent_id:
+                    self._pending_exit_guard.pop(key, None)
 
     def resting_entry_exposure(self) -> Dict[str, Any]:
         """What the engine's resting entry limits would add if they all filled, at their limit prices: total USD,
@@ -9610,6 +9668,7 @@ class CopyFillMatcher:
     def __init__(self, ledger: ManualLedger, audit: AuditLogWriter):
         self.ledger = ledger
         self.audit = audit
+        self.cached_exchange_net: Optional[Callable[[str], Optional[float]]] = None
         self.matched_intent_ids = set()
         self.matched_copy_fill_ids = set()
         self.matched_exchange_hashes = set()
@@ -9633,6 +9692,25 @@ class CopyFillMatcher:
         }
         self.intent_lifecycle_by_id = self._load_intent_lifecycle_index()
         self.recovery_oid_index = self._load_recovery_oid_index()  # recovery GTC OID → EXIT_RECOVERY_REQUIRED send_attempt row
+
+    def _book_copy_fill(self, intent: Intent, copy_fill: Dict[str, Any]) -> Dict[str, Any]:
+        copy_fill = dict(copy_fill)
+        if "cached_exchange_net" not in copy_fill and self.cached_exchange_net is not None:
+            copy_fill["cached_exchange_net"] = self.cached_exchange_net(intent.fill.coin)
+        result = self.ledger.apply_copy_fill(intent, copy_fill)
+        if result.get("ownership_breach"):
+            fill_size = fnum(copy_fill.get("size", copy_fill.get("sz", intent.copy_size)))
+            self.audit.append_reconciliation(
+                "COPY_FILL", "OWNERSHIP_GATE_FILL_BOOKING_BREACH",
+                terminal_state="OWNERSHIP_GATE_FILL_BOOKING_BREACH",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, copy_fill_id=result["copy_fill_id"],
+                coin=intent.fill.coin, action="REAL_FILL_RECORDED_PARTIALLY",
+                notes=(f"reason={result['ownership_breach_reason']}; fill_size={fill_size}; "
+                       f"applied_size={fill_size - result['ownership_breach_size']}; "
+                       f"breach_size={result['ownership_breach_size']}; real exchange fill remains in live_fills"),
+            )
+        return result
 
     @staticmethod
     def copy_fill_id(raw: Dict[str, Any]) -> str:
@@ -9820,7 +9898,7 @@ class CopyFillMatcher:
             return False
         copy_fill = dict(copy_fill)
         copy_fill["copy_fill_id"] = copy_id
-        result = self.ledger.apply_copy_fill(synthetic_intent, copy_fill)
+        result = self._book_copy_fill(synthetic_intent, copy_fill)
         self.matched_intent_ids.add(synthetic_intent.intent_id)
         self.matched_copy_fill_ids.add(copy_id)
         side_norm = normalise_copy_fill_side(copy_fill.get("side", synthetic_intent.copy_side))
@@ -10315,7 +10393,7 @@ class CopyFillMatcher:
             return False
         copy_fill = dict(copy_fill)
         copy_fill["copy_fill_id"] = copy_id
-        result = self.ledger.apply_copy_fill(intent, copy_fill)
+        result = self._book_copy_fill(intent, copy_fill)
         self.matched_intent_ids.add(intent.intent_id)
         self.matched_copy_fill_ids.add(copy_id)
         exchange_order_id = self._exchange_oid_for_intent_match(copy_fill, intent)
@@ -10842,6 +10920,7 @@ class LiveCopyCore:
             self.sender.warm_exchange_client()
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
+        self.matcher.cached_exchange_net = self.intent_builder.cached_exchange_net
         self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
