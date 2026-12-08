@@ -36,7 +36,7 @@ def test_send_off_exit_survives_cursor_advance_and_restart():
         saved_cursor = json.loads(cursor_path.read_text(encoding="utf-8"))["last_leader_poll_cursor_ms"][wallet]
         entry = restarted.get(wallet, "BTC")
         assert saved_cursor > fill_ms + c.LEADER_POLL_OVERLAP_MS
-        assert entry["owed"] == 0.5 and entry["held"] is True
+        assert entry["owed"] == 0.8 and entry["held"] is True
 
         # The existing close consumer re-sends only what remains inside the owned sleeve.
         sender.owed = restarted

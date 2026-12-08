@@ -5045,10 +5045,9 @@ class PendingCloseLedger:
 def _settles_close_reservation(send: Callable) -> Callable:
     """Settle reservations only when the exchange can no longer fill the close."""
     def wrapper(self, intent, timing=None):
-        result = None
-        status = ""
+        # An exception out of send leaves the reservation held, to expire on age: no exchange evidence.
+        ok, status, result = send(self, intent, timing)
         try:
-            ok, status, result = send(self, intent, timing)
             return ok, status, result
         finally:
             settle = getattr(getattr(self, "ledger", None), "settle_close", None)
@@ -6430,7 +6429,9 @@ class SenderGateway:
             raise RuntimeError("close order status response was not successful")
         order = ((response.get("data") or {}).get("order") or {}).get("order")
         if not isinstance(order, dict):
-            return {"state": "absent", "filled_size": 0.0}
+            if str((response.get("data") or {}).get("status") or "").strip().lower() == "unknownoid":
+                return {"state": "absent", "filled_size": 0.0}
+            raise RuntimeError("close order status record missing")
         order_state = str(order.get("status") or "").strip().lower()
         if order_state in {"unknownoid", "unknown oid"}:
             return {"state": "absent", "filled_size": 0.0}

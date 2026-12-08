@@ -80,7 +80,7 @@ def _reservation_sender(ledger, send, order_status=None):
     return c._settles_close_reservation(send)(owner, SimpleNamespace(intent_id="intent"))
 
 
-def test_send_exception_before_exchange_releases_reservation(tmp_path):
+def test_send_exception_keeps_reservation_held_until_expiry(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
 
@@ -94,9 +94,23 @@ def test_send_exception_before_exchange_releases_reservation(tmp_path):
     else:
         raise AssertionError("send exception was swallowed")
 
-    assert "intent" not in ledger._close_reserved()
-    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
+    assert "intent" in ledger._close_reserved()
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
+
+def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
+    from types import SimpleNamespace
+
+    class FakeXnet:
+        def post_many(self, *_a, **_k):
+            return [{"ok": True, "data": {"status": "order"}}]
+
+    monkeypatch.setattr(c, "_XNET", FakeXnet())
+    try:
+        c.SenderGateway._close_reservation_order_status(SimpleNamespace(), "123")
+    except RuntimeError:
+        return
+    raise AssertionError("malformed status was read as absent")
 
 def test_unknown_with_order_absent_releases_reservation(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")

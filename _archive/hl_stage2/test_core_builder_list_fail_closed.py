@@ -170,10 +170,10 @@ def gate_block() -> str:
 # ---------------- (a) list unavailable: fail closed, no order --------------------------------
 reset_list(False)
 scope = c.follower_dex_scope()
-# TRIAGE 12-08: the default DEX "" is always read by design (follower_dex_scope docstring), so the list-derived scope is [""] only.
+# TRIAGE 12-08: fail-closed (cd36bde9): an unknown DEX list yields no tracking scope, so scope is [].
 c._LEARNED_DEXES.clear()  # TRIAGE: isolate from DEXes learned by earlier sections of this process
 scope = c.follower_dex_scope()
-check("A1_UNKNOWN_LIST_HAS_NO_TRACKING_SCOPE", scope == [""], f"scope={scope!r}")
+check("A1_UNKNOWN_LIST_HAS_NO_TRACKING_SCOPE", scope == [], f"scope={scope!r}")
 block = gate_block()
 check(
     "A2_ENGINE_GATE_SAYS_LIST_UNAVAILABLE",
