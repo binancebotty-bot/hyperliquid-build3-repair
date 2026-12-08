@@ -61,7 +61,7 @@ class SendProvenance(unittest.TestCase):
         self.assertEqual(orders, [("SenderGateway", "_place_order")])
         places = {(owner, method) for name, owner, method, _ in self.calls if name == "_place_order"}
         self.assertEqual(places, {
-            ("SenderGateway", "send_if_allowed"),
+            ("SenderGateway", "_send_real"),
             ("SenderGateway", "_queue_exit_recovery_if_needed"),
             ("SenderGateway", "_entry_add_rate_limit_recovery"),
         })
@@ -78,9 +78,21 @@ class SendProvenance(unittest.TestCase):
             ("SenderGateway", "send_if_allowed"),
             ("SenderGateway", "guard_standing_closes"),
         })
+        sender = self.methods[("SenderGateway", "send_if_allowed")]
+        sender_calls = [(n.func.attr, n.lineno) for n in ast.walk(sender)
+                        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        ownership_gate = min(line for name, line in sender_calls if name == "_pre_send_ownership_gate")
+        real_send = min(line for name, line in sender_calls if name == "_send_real")
+        self.assertLess(ownership_gate, real_send)
         standing = self.methods[("SenderGateway", "guard_standing_closes")]
         standing_fields = {n.attr for n in ast.walk(standing) if isinstance(n, ast.Attribute)}
         self.assertTrue({"_standing_closes", "_send_real", "leader_fill_id"} <= standing_fields)
+        self.assertIn("_fresh_exchange_net", standing_fields)
+        fresh_read = min(n.lineno for n in ast.walk(standing) if isinstance(n, ast.Call)
+                         and isinstance(n.func, ast.Attribute) and n.func.attr == "_fresh_exchange_net")
+        standing_send = min(n.lineno for n in ast.walk(standing) if isinstance(n, ast.Call)
+                            and isinstance(n.func, ast.Attribute) and n.func.attr == "_send_real")
+        self.assertLess(fresh_read, standing_send)
 
     def test_all_sender_entries_are_fills_or_durable_owned_close_retries(self):
         entries = [(owner, method) for name, owner, method, _ in self.calls if name == "send_if_allowed"]

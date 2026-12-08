@@ -116,7 +116,7 @@ g = setup("BTC", -15.0, sleeve=-0.05)
 for _ in range(3):
     gate(g, intent("BTC", "EXIT", "BUY", s), s)
 merged, consumed = g._merge_pending_close(intent("BTC", "EXIT", "BUY", s), s, 4, PX, {})
-check("T6_SLEEVE_CAP_NEVER_EXCEEDED", consumed == 0 and abs(g.pending_close.balance(A, "BTC") - 3 * s) < 1e-12,
+check("T6_SLEEVE_CAP_NEVER_EXCEEDED", consumed == 0 and abs(g.pending_close.balance(A, "BTC") - 0.05) < 1e-12,
       (merged, consumed, g.pending_close.balance(A, "BTC")))
 
 # T7: the balance settles only on a confirmed fill: a rejected close keeps it; a partial fill settles only what filled
