@@ -3205,8 +3205,27 @@ class ConfigManager:
     def __init__(self, config_path: Optional[Path] = None):
         self.config_path = config_path or LIVE_CONFIG_FILE
         self._switch_mtime = self._mtime()
-        self.config = self._load()
+        # Boss ruling (8 Dec): an unreadable settings file must NOT stop the engine starting. It starts in
+        # CLOSES-ONLY degraded mode: entries blocked, closes still sent, the fault named loudly, and entries
+        # resume on their own once the file reads clean again.
+        self.settings_fault = ""
+        try:
+            self.config = self._load()
+        except RuntimeError as exc:
+            self.settings_fault = str(exc)
+            self.config = {"wallets": {}, "global_controls": {}}
         self._switch_on = True
+
+    def retry_settings(self) -> bool:
+        """Re-read the settings strictly. Returns True (and clears the fault) once the file reads clean."""
+        try:
+            cfg = self._load()
+        except RuntimeError as exc:
+            self.settings_fault = str(exc)
+            return False
+        self.config = cfg
+        self.settings_fault = ""
+        return True
 
     def _mtime(self) -> int:
         try:
@@ -6235,6 +6254,21 @@ class SenderGateway:
                 )
         return True, {}
 
+    def _note_settings_fault_row(self, intent: "Intent", lifecycle: str) -> None:
+        """Name the settings fault on the banner/alert path every time a send is decided under it."""
+        try:
+            self.audit.append_reconciliation(
+                "SETTINGS_UNREADABLE", "SETTINGS_UNREADABLE",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=str(intent.fill.leader_fill_id),
+                intent_id=str(intent.intent_id), coin=canonical_coin_key(intent.fill.coin),
+                action=("CLOSE_ALLOWED_DESPITE_SETTINGS_FAULT" if lifecycle in {"EXIT", "REDUCE"}
+                        else "NO_SEND_SETTINGS_FAULT"),
+                reject_category="SETTINGS_UNREADABLE", terminal_state="SETTINGS_UNREADABLE",
+                notes="settings unreadable: closes still send, entries blocked; %s" % (self.cfg.settings_fault[:160],),
+            )
+        except Exception:
+            pass
+
     def _append_local_block_reconciliation(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
         terminal = str(result.get("terminal_state") or status)
         lifecycle = classify_send_lifecycle(intent)
@@ -7464,9 +7498,24 @@ class SenderGateway:
         stale_reason = stale_snapshot_replay_reason(intent.fill)
         if stale_reason:
             return False, stale_reason
-        if not self.cfg.master_switch_now():
-            self._hold_close_no_ownership(intent, "sending is OFF")
-            return False, "MASTER_REAL_ORDERS_OFF"
+        if self.cfg.settings_fault:
+            self.cfg.retry_settings()  # entries resume by themselves once the file reads clean
+        if self.cfg.settings_fault:
+            _lf = classify_send_lifecycle(intent)
+            self._note_settings_fault_row(intent, _lf)
+            if _lf in {"ENTRY", "ADD"}:
+                return False, "ENTRY_BLOCKED_SETTINGS_UNREADABLE"  # closes-only: nothing guessed for entries
+            # EXIT/REDUCE falls through deliberately: closes are never blocked by a config fault.
+        try:
+            _master_on = self.cfg.master_switch_now()
+        except RuntimeError as exc:  # the file changed under us and still does not parse
+            self.cfg.settings_fault = str(exc)
+            _master_on = False
+        if not _master_on:
+            # A settings FAULT is not an operator OFF: closes go anyway (checklist line 5). An explicit OFF still blocks.
+            if not (self.cfg.settings_fault and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
+                self._hold_close_no_ownership(intent, "sending is OFF")
+                return False, "MASTER_REAL_ORDERS_OFF"
         if self.sender_key_invalid:
             return False, "SEND_BLOCKED_SENDER_KEY_NOT_VALID"
         lifecycle = classify_send_lifecycle(intent)
@@ -7520,8 +7569,10 @@ class SenderGateway:
             self._append_local_block_reconciliation(intent, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED"), gate_block)
             return False, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED")
         if not self.cfg.master_switch_now():  # switched off while the gate waited for fresh records
-            self._hold_close_no_ownership(intent, "sending switched OFF")
-            return False, "MASTER_REAL_ORDERS_OFF"
+            # Same rule as the entry gate: a settings FAULT is not an operator OFF, so a close still goes.
+            if not (self.cfg.settings_fault and lifecycle in {"EXIT", "REDUCE"}):
+                self._hold_close_no_ownership(intent, "sending switched OFF")
+                return False, "MASTER_REAL_ORDERS_OFF"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.send_mode_now() == "CLOSE":  # or to close-only meanwhile
             return False, "ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.liq_parity_enabled():
