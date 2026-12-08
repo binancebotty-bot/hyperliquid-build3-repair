@@ -6025,7 +6025,6 @@ class SenderGateway:
         with self._exchange_order_lock:
             slot_ms = max(
                 self._last_exchange_order_ms + min_gap_ms,
-                self._exchange_rate_limit_cooldown_until_ms,
                 now_ms,
             )
             self._last_exchange_order_ms = max(self._last_exchange_order_ms, slot_ms)
@@ -6643,6 +6642,9 @@ class SenderGateway:
             already = self._already_resting_block(intent, timing)
             if already is not None:
                 return already
+        cooldown_delay_ms = max(0, self._exchange_rate_limit_cooldown_until_ms - utc_now_ms())
+        if cooldown_delay_ms:
+            time.sleep(cooldown_delay_ms / 1000.0)
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
