@@ -81,7 +81,7 @@ class CloseRetryCheck(unittest.TestCase):
         rows = [
             {"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "intent_id": "retry-1", "ts": iso(601)},
             {"action": "CLOSE_RETRY_CONSUMED", "terminal_state": "CLOSE_RETRY_CONSUMED",
-             "consumes_intent_id": "retry-1", "notes": "later close filled and current position is flat"},
+             "intent_id": "retry-1", "notes": "consumes_intent_id=retry-1; later close filled and current position is flat"},
         ]
         self.assertEqual(check_close_retry(rows, NOW), [])
 

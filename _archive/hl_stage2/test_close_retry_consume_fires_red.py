@@ -133,7 +133,7 @@ def run_check(name, assertion):
 def cycle_consumes_each_retry_once():
     retries, fills = make_rows()
     write_csv(engine.LIVE_FILLS_CSV, engine.LIVE_FILL_FIELDS, fills)
-    legacy_fields = engine.RECONCILIATION_FIELDS[:-1]
+    legacy_fields = engine.RECONCILIATION_FIELDS
     historical_rows = [{
         "created_at": "2026-12-07T06:29:00+00:00", "event": "EXISTING_AUDIT_ROW",
         "status": "PRESERVE", "intent_id": "preexisting", "notes": "must stay byte-for-byte",
@@ -145,8 +145,9 @@ def cycle_consumes_each_retry_once():
     consumers = [r for r in engine.read_csv_rows(engine.RECONCILIATION_CSV)
                  if r.get("action") == "CLOSE_RETRY_CONSUMED"]
     assert len(consumers) == len(INTENTS), f"expected {len(INTENTS)} consumers, got {len(consumers)}"
-    assert {r.get("consumes_intent_id") for r in consumers} == set(INTENTS)
-    assert len({r.get("consumes_intent_id") for r in consumers}) == len(INTENTS), "retry consumed more than once"
+    consumed_ids = [r.get("notes", "").split(";", 1)[0].removeprefix("consumes_intent_id=") for r in consumers]
+    assert set(consumed_ids) == set(INTENTS)
+    assert len(set(consumed_ids)) == len(INTENTS), "retry consumed more than once"
     after_rows = engine.RECONCILIATION_CSV.read_bytes().splitlines(keepends=True)[1:1 + len(prior_rows)]
     assert after_rows == prior_rows, "schema extension edited an existing audit row"
 

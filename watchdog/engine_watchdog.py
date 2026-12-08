@@ -50,7 +50,7 @@ def check_close_retry(rows, now):
     alerts = []
     rows = list(rows)
     consumed = {
-        str(row.get("consumes_intent_id") or row.get("intent_id") or "").strip()
+        str(row.get("intent_id") or "").strip()
         for row in rows if isinstance(row, dict)
         and (row.get("action") == "CLOSE_RETRY_CONSUMED"
              or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED")

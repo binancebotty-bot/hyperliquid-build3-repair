@@ -802,7 +802,7 @@ def leader_timing_columns(fill: Any, written_ms: int) -> Dict[str, Any]:
 RECONCILIATION_FIELDS = [
     "created_at", "created_at_ms", "event", "status", "leader_wallet", "leader_fill_id", "intent_id",
     "copy_fill_id", "coin", "manual_net", "exchange_net", "action", "reject_category", "terminal_state",
-    "exchange_order_id", "engine_can_close", "engine_can_send", "notes", "consumes_intent_id",
+    "exchange_order_id", "engine_can_close", "engine_can_send", "notes",
 ]
 
 ERROR_FIELDS = ["created_at", "created_at_ms", "context", "error_type", "message", "traceback"]
@@ -1422,24 +1422,6 @@ def ensure_csv_header(path: Path, fieldnames: List[str]) -> None:
                     if existing and all(name in existing for name in fieldnames):
                         _remember_header(path, fieldnames)
                         return
-                    if existing and fieldnames[:len(existing)] == existing:
-                        # Additive schema evolution changes only the header. Preserve every existing audit
-                        # record byte-for-byte; a consume marker must never rewrite or delete history.
-                        raw = path.read_bytes()
-                        newline_at = raw.find(b"\n")
-                        if newline_at >= 0:
-                            f.close()
-                            old_header = raw[:newline_at + 1]
-                            records = raw[newline_at + 1:]
-                            bom = b"\xef\xbb\xbf" if old_header.startswith(b"\xef\xbb\xbf") else b""
-                            line_ending = b"\r\n" if old_header.endswith(b"\r\n") else b"\n"
-                            header = io.StringIO(newline="")
-                            csv.writer(header, lineterminator=line_ending.decode("ascii")).writerow(fieldnames)
-                            tmp = path.with_suffix(path.suffix + f".{os.getpid()}_{time.time_ns()}.tmp")
-                            tmp.write_bytes(bom + header.getvalue().encode("utf-8") + records)
-                            os.replace(tmp, path)
-                            _remember_header(path, fieldnames)
-                            return
                     rows = list(reader)
                 if existing:
                     tmp = path.with_suffix(path.suffix + f".{os.getpid()}_{time.time_ns()}.tmp")
@@ -6861,7 +6843,7 @@ class SenderGateway:
             existing = list(iter_audit_history(RECONCILIATION_CSV))
             retries = [row for row in existing if row.get("terminal_state") == "ENGINE_CLOSE_RETRY_REQUIRED"]
             consumed = {
-                str(row.get("consumes_intent_id") or row.get("intent_id") or "").strip()
+                str(row.get("intent_id") or "").strip()
                 for row in existing
                 if row.get("action") == "CLOSE_RETRY_CONSUMED"
                 or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED"
@@ -6898,7 +6880,7 @@ class SenderGateway:
                              f"exchange_net={exchange_net}; later_close_fill_oid={oid or 'unknown'}")
                     self.audit.append_reconciliation(
                         "CLOSE_RETRY_CONSUMED", "CONSUMED", leader_wallet=wallet, coin=coin,
-                        intent_id=intent_id, consumes_intent_id=intent_id, action="CLOSE_RETRY_CONSUMED",
+                        intent_id=intent_id, action="CLOSE_RETRY_CONSUMED",
                         terminal_state="CLOSE_RETRY_CONSUMED", exchange_net=exchange_net,
                         exchange_order_id=oid, notes=notes)
                     consumed.add(intent_id)
