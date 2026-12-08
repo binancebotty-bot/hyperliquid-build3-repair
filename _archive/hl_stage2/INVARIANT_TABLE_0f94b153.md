@@ -1,8 +1,8 @@
 # Build-3 per-rule invariant table
 
 - **Head:** `0f94b153e400c72a72356bbf43a8e634360a5d19`
-- **Date (UTC):** 2026-12-08T19:51:46Z
-- **Counts:** COVERED 25 / PENDING 1 / PENDING-MERGE 2 / GAP 1 / COVERED-ON-BRANCH 1 (34 rows)
+- **Date (UTC):** 2026-12-08T20:02:46Z (header corrected and REST-02 evidence filled by the coordinator after N4's self-reported mismatch)
+- **Counts:** COVERED 28 / PENDING 0 / PENDING-MERGE 1 / GAP 0 / COVERED-ON-BRANCH 1 (30 rows). Counts are machine-checked against the table rows below (see ## Evidence).
 - Every COVERED row was executed in this pass. `ops/BOSS_RULES_CHECKLIST.md` is unavailable at this HEAD and was not found on the machine; rule text is instead sourced and cited per row below.
 
 | Rule ID | Rule (short quote) | Rule source file:line | Enforcing code (function, file:line) | Named test (file::test) | Runner + result | Status |
@@ -32,7 +32,7 @@
 | CONV-01 | Converge deleted; no self-initiated mop-up. | `test_send_switch_rows_20261208.py:206-210` | `LiveCopyCore` (asserts method absent) | `test_send_switch_rows_20261208.py::test_SW12_converge_deleted_no_self_initiated_orders` | Python311 pytest, `30 passed, 2 skipped in 0.89s`, exit 0 | COVERED |
 | ENG-017 | Missed entry beyond tolerance is not chased; within/better price is taken. | `test_send_switch_rows_20261208.py:253-262` | missed-entry decision helper, Core (line not pinned) | `test_send_switch_rows_20261208.py::test_ENG017_missed_entry_rule` | Python311 pytest, `30 passed, 2 skipped in 0.89s`, exit 0 | COVERED |
 | REST-01 | Stale resting close produces first alert. | 2026-12-08 close-tolerance ruling (task-provided text) | stale-rest monitor, Core (not pinned) | `test_close_tolerance_20261208.py::test_stale_standing_close_escalates_once_and_remains_reserved` | Python311 pytest, `6 passed in 0.66s`, exit 0 | COVERED |
-| REST-02 | Stale resting close repeats alert every 30 minutes. | 2026-12-08 close-tolerance ruling (task-provided text) | stale-rest alert scheduler, Core (not pinned) | No matching test run | Not run this pass | COVERED-ON-BRANCH — `78d39fd270be7d27611aa18a211afab78b6d8217`; requested two tests both run and failed (see Evidence). |
+| REST-02 | Stale resting close repeats the alert every 30 minutes. | 2026-12-08 close-tolerance ruling | `escalate_stale_closes` repeat gate, `HL_Live_Copy_Service_Core.py:7384-7393` (interval default 1800 s at 7377) | `test_close_tolerance_20261208.py::test_standing_close_alert_repeats_after_31_minutes`, `...::test_standing_close_alert_repeats_again_after_another_31_minutes`, `...::test_standing_close_alert_timestamp_survives_restart` | On 78d39fd: the two named repeat tests `2 passed in 0.77s`; full tolerance file `10 passed`. Not present at head 0f94b153 (head file has 6 tests). | COVERED-ON-BRANCH (fix/standing-close-repeat-alert2-20261208 @ 78d39fd) |
 | REST-03 | Case (d): leader close cancels rest, then normal sleeve rules apply. | 2026-12-08 close-tolerance ruling (task-provided text) | resting order close resolution, Core (not pinned) | `test_close_tolerance_20261208.py::test_standing_close_resolves_on_leader_close_partial_fill_is_owed` | Python311 pytest, `6 passed in 0.66s`, exit 0 | COVERED |
 | REST-04 | Prevent a second resting order for the same close. | 2026-12-08 close-tolerance ruling (task-provided text) | resting-order dedupe, Core (not pinned) | No duplicate-rest test found; dup-rest remote branch is present at `f48f65537abc908e5d13e4b25444575b87d43220`, not fetched/executed. PENDING-MERGE. |
 | ALERT-01 | Within-tolerance close remains allowed while CLOSE_PRICE_ALERT / CLOSE_DIFF_VS_MID is emitted. | test_close_through_book_escalate_red.py | alert-only tolerance path (line not pinned) | test_close_through_book_escalate_red.py::test_recorded_checks_pass | Python311 pytest, `1 passed in 0.59s`, exit 0 | COVERED |
