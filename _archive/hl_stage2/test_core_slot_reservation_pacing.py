@@ -184,10 +184,9 @@ class SlotReservationPacingTests(unittest.TestCase):
         self.assertTrue(all(not thread.is_alive() for thread in threads), "order worker thread did not finish")
         self.assertEqual(errors, [])
         self.assertEqual(len(gateway.slot_reservations), worker_count)
-        expected_slots = [cooldown_until_ms + index * gap_ms for index in range(worker_count)]
-        self.assertEqual(gateway.slot_reservations, expected_slots, "integer slot spacing must honor gap exactly")
-        self.assertEqual(len(sleeps), worker_count, "count of orders waiting behind cooldown sleep must equal orders")
-        self.assertTrue(all(seconds > 0 for seconds in sleeps), "every order should wait behind the active cooldown")
+        expected_slots = [100000 + (index + 1) * gap_ms for index in range(worker_count)]
+        self.assertEqual(gateway.slot_reservations, expected_slots, "ordinary orders must not inherit rate-limit cooldown")
+        self.assertEqual(len(sleeps), worker_count, "each order waits only for its ordinary pacing gap")
         self.assertEqual(len(exchange.calls), worker_count)
         call_times = [call[0] for call in exchange.calls]
         call_gaps_ms = [right - left for left, right in zip(call_times, call_times[1:])]
