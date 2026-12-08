@@ -124,7 +124,16 @@ ENGINE_OUTPUT_DIR = BASE_DIR / "hl_copy_output"
 AUDIT_DIR = Path(os.getenv("HL_LIVE_AUDIT_DIR") or str(_NETWORK_AUDIT_DIR))
 APPEND_ONLY_DIR = AUDIT_DIR / "append_only"
 
-LIVE_CONFIG_FILE = AUDIT_DIR / "live_config.json"
+LIVE_CONFIG_FILE = Path(os.getenv("HL_LIVE_CONFIG_FILE") or str(BASE_DIR / "live_config.json"))
+# D4: config must survive the state folder. Migrate a legacy in-state config ONCE, never overwriting.
+if not LIVE_CONFIG_FILE.exists():
+    _legacy_config = AUDIT_DIR / "live_config.json"
+    if _legacy_config.exists() and _legacy_config.resolve() != LIVE_CONFIG_FILE.resolve():
+        try:
+            LIVE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LIVE_CONFIG_FILE.write_bytes(_legacy_config.read_bytes())
+        except Exception as _mig_exc:  # pragma: no cover - surfaced, never silent
+            print(f"WARNING: live_config migration failed: {_mig_exc}", file=sys.stderr)
 SERVICE_STATE_FILE = AUDIT_DIR / "live_service_state.json"
 _CYCLE_MS_RECENT: List[int] = []  # per-cycle wall time in ms, rolling; written as cycle_ms_* in the service state
 
