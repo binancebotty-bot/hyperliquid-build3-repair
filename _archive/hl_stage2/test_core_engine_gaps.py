@@ -237,7 +237,8 @@ def main() -> None:
     run_dir = Path(tempfile.mkdtemp(prefix="w2_"))
     c.atomic_write_json(run_dir / "live_config.json", {"auto_send_enabled": False, "wallets": wallets(11)})
     env = {k: v for k, v in os.environ.items() if not k.startswith("HL_")}
-    env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env")})
+    env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env"),
+                "HL_LIVE_CONFIG_FILE": str(run_dir / "live_config.json")})
     # test-only: the child gets a temp machine-wide lock path so the live engine lock is never touched
     child = ("import sys, tempfile; from pathlib import Path; sys.argv=['HL_Live_Copy_Service_Core.py','--once']; "
              "import HL_Live_Copy_Service_Core as c; "
