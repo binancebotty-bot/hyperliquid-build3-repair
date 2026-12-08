@@ -5995,8 +5995,6 @@ class SenderGateway:
     def _pre_send_ownership_gate(self, intent: Intent) -> Tuple[bool, Dict[str, Any]]:
         coin_key = canonical_coin_key(intent.fill.coin)
         lifecycle = classify_send_lifecycle(intent)
-        if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
-            return True, {}
         audit_reason = self._audit_proof_block_reason()
         if audit_reason:
             return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_AUDIT_PROOF", audit_reason)
@@ -6772,17 +6770,19 @@ class SenderGateway:
             timing["close_cap_reserved"] = capped
         return capped
 
-    def _release_close_wire_reservation(self, intent: Intent, timing: Any) -> None:
-        """Release a reservation only when no order was sent or it was definitively rejected."""
+    def _release_close_wire_reservation(self, intent: Intent, timing: Any, filled_size: float = 0.0) -> None:
+        """Release the unfilled part of a terminal close reservation."""
         reserved = float(timing.get("close_cap_reserved") or 0.0) if isinstance(timing, dict) else 0.0
         if reserved <= 0:
             return
+        keep = min(reserved, abs(float(filled_size)))
+        release = reserved - keep
         key = f"{normalise_wallet(intent.fill.leader_wallet)}|{canonical_coin_key(intent.fill.coin)}"
         with self._close_cap_lock:
             state = self._close_cap_state.get(key)
             if state:
-                state["reserved"] = max(0.0, float(state.get("reserved", 0.0)) - reserved)
-        timing["close_cap_reserved"] = 0.0
+                state["reserved"] = max(0.0, float(state.get("reserved", 0.0)) - release)
+        timing["close_cap_reserved"] = keep
 
     def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
         """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a held close is re-sent once ownership appears. It rides with the owned close
@@ -7393,11 +7393,12 @@ class SenderGateway:
                             self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
             result_row = locals().get("result")
             send_status_row = str(locals().get("send_status", ""))
-            if isinstance(result_row, dict) and (
-                not result_row.get("exchange_called")
-                or (send_status_row == "ORDER_REJECTED" and self._filled_size(result_row.get("exchange_response")) <= 0)
-            ):
-                self._release_close_wire_reservation(intent, timing)
+            if isinstance(result_row, dict):
+                if not result_row.get("exchange_called"):
+                    self._release_close_wire_reservation(intent, timing)
+                elif send_status_row in {"ORDER_FILLED", "ORDER_REJECTED"}:
+                    self._release_close_wire_reservation(
+                        intent, timing, self._filled_size(result_row.get("exchange_response")))
         if result.get("exchange_called"):
             self._append_real_attempt(intent, send_status, result)
             reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0

@@ -66,10 +66,10 @@ def make_gateway():
     return gateway
 
 
-def test_close_ownership_gate_never_blocks_a_close():
+def test_close_ownership_gate_refuses_unowned_and_allows_owned_close():
     gateway = core.SenderGateway.__new__(core.SenderGateway)
     gateway._audit_proof_block_reason = lambda: ""
-    gateway._persisted_exchange_positions = lambda: ({"BTC": 0.01}, "")
+    gateway._persisted_exchange_positions = lambda: ({"BTC": 0.0}, "")
     gateway.ledger = SimpleNamespace(coin_net=lambda coin: 0.0)
     gateway._manual_sleeves_for_coin = lambda coin: []
     gateway._ownership_gate_block = lambda intent, status, *args: {"status": status}
@@ -77,9 +77,29 @@ def test_close_ownership_gate_never_blocks_a_close():
     load_json = core.load_json
     core.load_json = lambda *args, **kwargs: {}
     try:
-        allowed, detail = core.SenderGateway._pre_send_ownership_gate(gateway, make_intent(1))
+        unowned, _ = core.SenderGateway._pre_send_ownership_gate(gateway, make_intent(1))
+
+        gateway._persisted_exchange_positions = lambda: ({"BTC": SLEEVE}, "")
+        gateway.ledger = SimpleNamespace(coin_net=lambda coin: SLEEVE)
+        gateway._manual_sleeves_for_coin = lambda coin: [("0x8067", {"signed_size": SLEEVE})]
+        owned, detail = core.SenderGateway._pre_send_ownership_gate(gateway, make_intent(2))
     finally:
         core.load_json = load_json
 
-    assert allowed is True
+    assert unowned is False
+    assert owned is True
     assert detail == {}
+
+
+def test_terminal_partial_fill_releases_only_unfilled_close_reservation():
+    gateway = make_gateway()
+    intent = make_intent(11)
+    timing = {}
+    assert core.SenderGateway._reserve_close_wire_size(gateway, intent, SLEEVE, 5, timing) == SLEEVE
+
+    filled = SLEEVE / 2
+    core.SenderGateway._release_close_wire_reservation(gateway, intent, timing, filled)
+
+    key = f"{core.normalise_wallet(intent.fill.leader_wallet)}|BTC"
+    assert abs(gateway._close_cap_state[key]["reserved"] - filled) < 1e-12
+    assert abs(timing["close_cap_reserved"] - filled) < 1e-12
