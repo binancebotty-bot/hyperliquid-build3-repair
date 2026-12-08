@@ -7904,6 +7904,8 @@ class SenderGateway:
                         notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
                               f"follower mid and position mark unavailable; last_error={parsed_error}; last_limit={limit_px}")
                     close_recovery_audited = True
+                    self._queue_exit_recovery_if_needed(
+                        exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
                     break
                 close_attempts += 1
                 retry_offset = min(close_base_bps + (close_attempts - 1) * close_step_bps, close_cap_bps)
