@@ -35,7 +35,7 @@ def world(sleeves, net):
 def it(side, size, wallet=A):
     return SimpleNamespace(fill=SimpleNamespace(leader_wallet=wallet, coin="BTC", leader_fill_id="lf-owed"), leader_fill_id="lf-owed", copy_side=side, copy_size=size,
                            notes="", reason="REDUCE", wallet_position_before=size, intent_id="owed-%s-%s" % (side, size),
-                           reduce_only_intended=True)
+                           reduce_only_intended=True, sleeve_id="sleeve:%s:BTC" % wallet)
 
 def send(gw, side, size, wallet=A):
     return gw._close_wire_plan(it(side, size, wallet), size, 2, OK, {}, False)

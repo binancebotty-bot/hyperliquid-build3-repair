@@ -3852,6 +3852,9 @@ class DedupeStore:
             return False
 
 
+CLOSE_RESERVATION_MAX_AGE_MS = 120_000
+
+
 class ManualLedger:
     def __init__(self, path: Optional[Path] = None):
         self._lock = threading.RLock()  # send workers read sleeves while the copy poll writes them (run 3 fixes)
@@ -3965,6 +3968,10 @@ class ManualLedger:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
             res = self._close_reserved()
+            now = utc_now_ms()  # an unknown result never blocks a real close forever: it ages out, and a flat sleeve drops its own
+            for k in [k for k, r in res.items() if now - int(r["ts_ms"]) > CLOSE_RESERVATION_MAX_AGE_MS
+                      or (r["sleeve"] == sleeve_id and k != intent_id and available <= POSITION_EPSILON)]:
+                res.pop(k)
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
             capped = min(abs(size), max(0.0, round(available - taken, 10)))
             if capped > POSITION_EPSILON:
