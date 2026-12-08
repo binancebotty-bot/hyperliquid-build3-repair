@@ -45,7 +45,7 @@ def run_case(storedFloor, oldNote):
                      "gcMktPct": "0", "gcCloseAdv": "0", "gcAllowlist": "", "gcBlocklist": ""},
           "storedFloor": storedFloor, "oldNote": oldNote}
     p = subprocess.run(["node", "-e", NODE, str(HERE / "HL_Copy_App_SSOT.py"), json.dumps(sc)],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     out = (p.stdout.strip().splitlines() or [""])[-1]
     if not out:
         return {"error": "no output: " + p.stderr[-400:]}

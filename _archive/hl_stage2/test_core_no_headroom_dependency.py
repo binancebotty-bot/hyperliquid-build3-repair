@@ -46,6 +46,7 @@ result = subprocess.run(
     text=True,
     stdout=subprocess.PIPE,
     stderr=subprocess.STDOUT,
+    stdin=subprocess.DEVNULL,
 )
 print(result.stdout, end="")
 sys.exit(result.returncode)

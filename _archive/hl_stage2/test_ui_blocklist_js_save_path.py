@@ -37,7 +37,7 @@ def run_case(fields, loaded_list, confirm_answer):
                      "gcMktPct": "0", "gcCloseAdv": "0", "gcAllowlist": "", **fields},
           "loadedCount": loaded_count, "loadedJoined": ",".join(loaded_list), "confirmAnswer": confirm_answer}
     p = subprocess.run(["node", "-e", NODE, str(HERE / "HL_Copy_App_SSOT.py"), json.dumps(sc)],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     out = (p.stdout.strip().splitlines() or [""])[-1]
     if not out:
         return {"error": "no output: " + p.stderr[-400:]}
