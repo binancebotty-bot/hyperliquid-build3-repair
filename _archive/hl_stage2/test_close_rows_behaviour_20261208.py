@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-os.environ.setdefault("HL_LIVE_NETTING_AWARE_REDUCE_ONLY", "1")
 import HL_Live_Copy_Service_Core as core
 
 RESULTS = []
@@ -32,8 +31,8 @@ def make_self(exchange_net, ledger_net=None, persisted_reason=""):
     s = SimpleNamespace(ledger=LedgerStub(ledger_net))
     exch = {"PNUT": exchange_net}
     s._persisted_exchange_positions = lambda: (exch, persisted_reason)
-    s._reduce_only_on_wire = core.SenderGateway._reduce_only_on_wire.__get__(s, SimpleNamespace)
-    s._reduce_only_for_intent = core.SenderGateway._reduce_only_for_intent
+    s._reduce_only_on_wire = core.SenderGateway._reduce_only_on_wire
+    s._is_close_intent = core.SenderGateway._is_close_intent
     return s
 
 
@@ -89,7 +88,7 @@ class CloseRowBehaviour(unittest.TestCase):
                 _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0,
                 _settle_owed_drain=lambda *a, **k: None, ledger=LedgerStub(10.0),
                 cfg=NS(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"),
-                _reduce_only_for_intent=lambda i: True,
+                _is_close_intent=lambda i: True,
                 _persisted_exchange_positions=lambda: ({}, "exchange snapshot unavailable"),
                 _fresh_exchange_net=lambda coin: None,
                 _floor_wire_size=lambda s, d: round(s, d),

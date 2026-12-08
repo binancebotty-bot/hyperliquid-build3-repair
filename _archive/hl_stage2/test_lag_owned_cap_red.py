@@ -64,7 +64,7 @@ def plan(size, ledger_may_lag, sleeve=0.0):
                 owed=core.OwedCloseQueue(),
                 _fresh_exchange_net=lambda coin: 5.0,
                 _sleeve_now=lambda intent: sleeve,
-                _reduce_only_for_intent=core.SenderGateway._reduce_only_for_intent,
+                _is_close_intent=core.SenderGateway._is_close_intent,
                 _floor_wire_size=core.SenderGateway._floor_wire_size,
             )
             if hasattr(core.SenderGateway, "_fill_proven_owned"):

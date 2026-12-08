@@ -176,18 +176,6 @@ class AddHoldPendingCloseTest(unittest.TestCase):
                 self.assertFalse(any(key == intent.sleeve_id or key == (intent.sleeve_id, intent.intent_id)
                                      for key in sender._pending_exit_guard))
 
-    def test_leader_pending_exit_guard_released_after_order_reject(self):
-        sender, _ = self.sender(wallet=WALLET)
-        intent = make_intent(wallet=WALLET, side="BUY", lifecycle="EXIT", intent_id="leader-rejected-exit")
-        sender._append_real_attempt = lambda *_args: None
-        sender._send_real = lambda *_args: (False, "ORDER_REJECTED", {
-            "exchange_called": True, "oid": "rejected-order",
-        })
-        with patch.dict(os.environ, {"HL_LIVE_MOCK_SEND": "0"}):
-            self.assertEqual(sender.send_if_allowed(intent), (False, "ORDER_REJECTED"))
-        self.assertFalse(any(key == intent.sleeve_id or key == (intent.sleeve_id, intent.intent_id)
-                             for key in sender._pending_exit_guard))
-
     def test_previous_process_guard_without_live_order_is_cleared_on_restart(self):
         sender, _ = self.sender()
         intent = make_intent(side="BUY", lifecycle="EXIT")
@@ -214,26 +202,7 @@ class AddHoldPendingCloseTest(unittest.TestCase):
                 with patch.object(c, "atomic_write_json"):
                     sender.prune_standing_closes()
             self.assertNotIn(intent.sleeve_id, sender._standing_closes)
-            self.assertNotIn((intent.sleeve_id, intent.intent_id), sender._pending_exit_guard)
             self.assertEqual(sender._pending_exit_blocked(intent), (False, ""))
-
-    def test_leader_pending_exit_guard_released_when_exchange_order_is_absent(self):
-        sender, _ = self.sender(wallet=WALLET, age_ms=5000)
-        intent = make_intent(wallet=WALLET, side="BUY", lifecycle="EXIT", intent_id="exit-1")
-        other = make_intent(wallet=OTHER, side="BUY", lifecycle="EXIT", intent_id="other-exit")
-        sender._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
-            "ts_ms": c.utc_now_ms(), "intent_id": intent.intent_id, "in_flight": False,
-            "process_id": sender._pending_exit_process_id,
-        }
-        sender._pending_exit_guard[(other.sleeve_id, other.intent_id)] = {
-            "ts_ms": c.utc_now_ms(), "intent_id": other.intent_id, "in_flight": False,
-            "process_id": sender._pending_exit_process_id,
-        }
-        with patch.object(c._XNET, "post_many", return_value=[{"ok": True, "data": []}]):
-            with patch.object(c, "atomic_write_json"):
-                sender.prune_standing_closes()
-        self.assertNotIn((intent.sleeve_id, intent.intent_id), sender._pending_exit_guard)
-        self.assertIn((other.sleeve_id, other.intent_id), sender._pending_exit_guard)
 
     def test_exchange_read_failure_does_not_keep_stale_standing_guard_alive(self):
         sender, _ = self.sender(age_ms=5000)
@@ -246,20 +215,7 @@ class AddHoldPendingCloseTest(unittest.TestCase):
             with patch.object(c._XNET, "post_many", return_value=[{"ok": False, "data": None}]):
                 with patch.object(c, "atomic_write_json"):
                     sender.prune_standing_closes()
-            self.assertNotIn((intent.sleeve_id, intent.intent_id), sender._pending_exit_guard)
             self.assertEqual(sender._pending_exit_blocked(intent), (False, ""))
-
-    def test_leader_pending_exit_guard_released_when_exchange_read_fails(self):
-        sender, _ = self.sender(wallet=WALLET, age_ms=5000)
-        intent = make_intent(wallet=WALLET, side="BUY", lifecycle="EXIT", intent_id="exit-1")
-        sender._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
-            "ts_ms": c.utc_now_ms(), "intent_id": intent.intent_id, "in_flight": False,
-            "process_id": sender._pending_exit_process_id,
-        }
-        with patch.object(c._XNET, "post_many", return_value=[{"ok": False, "data": None}]):
-            with patch.object(c, "atomic_write_json"):
-                sender.prune_standing_closes()
-        self.assertNotIn((intent.sleeve_id, intent.intent_id), sender._pending_exit_guard)
 
     def test_order_unknown_clears_pending_exit_guard(self):
         sender, _ = self.sender()

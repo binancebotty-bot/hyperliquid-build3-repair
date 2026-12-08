@@ -189,7 +189,7 @@ def run_checks():
         gw.guard_standing_closes()
         check("STANDING_CLOSE_DEFAULT_AGE_300S", default_cancelled == [], "cancelled=%s" % default_cancelled)
 
-        # Switch OFF: an aged standing close may be cancelled, but nothing is re-sent.
+        # Switch OFF: nothing can be re-sent, so the aged reduce-only close is left standing (ruling 12-08).
         os.environ["HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"] = "1"
         c.utc_now_ms = lambda: 200000
         c.follower_mid = lambda coin: 100.0
@@ -211,7 +211,7 @@ def run_checks():
             "sleeve_signed": 1.0, "wallet": LEADER, "led_net": 1.0, "limit_px": 100.0, "sz_dec": 3,
         }
         gw.guard_standing_closes()
-        check("AGED_STANDING_CLOSE_SENDS_NOTHING_SWITCH_OFF", off_cancelled == ["old-close"] and not calls.prices,
+        check("AGED_STANDING_CLOSE_SENDS_NOTHING_SWITCH_OFF", off_cancelled == [] and not calls.prices,
               "cancelled=%s prices=%s" % (off_cancelled, calls.prices))
 
         # Over-close: escalated retries never send more than the first attempt, which is capped at the leader's sleeve.

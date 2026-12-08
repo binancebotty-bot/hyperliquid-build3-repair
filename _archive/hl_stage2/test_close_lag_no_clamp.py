@@ -23,7 +23,7 @@ def plan(side, size, led, ex, lag=True, min_ok=None, filled=False):
                          cfg=SimpleNamespace(wallet_mode=lambda w: "ON", send_mode_now=lambda: "ON"),
                          _owe_close_excess=lambda *a: None, _sole_sleeve_on_coin=lambda *a: True,
                          _held_resend=lambda *a, **k: 0.0)
-    me._reduce_only_for_intent = lambda i: True
+    me._is_close_intent = lambda i: True
     me._fresh_exchange_net = lambda coin: ex
     me._floor_wire_size = lambda s, d: math.floor(s * 10 ** d + 1e-9) / 10 ** d
     intent = SimpleNamespace(fill=SimpleNamespace(leader_wallet="0xabc", coin="RESOLV"), copy_side=side, copy_size=size)

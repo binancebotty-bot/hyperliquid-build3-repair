@@ -343,6 +343,7 @@ def main() -> None:
     check("P3_STANDING_CLOSE_REMEMBERED_BY_SLEEVE", first.sleeve_id in standing and standing[first.sleeve_id]["size"] == 1.5,
           str(standing))
     led.sleeve(A, "BTC")["signed_size"] = 1.5   # the copy poll owned the 0.5 part fill
+    led.settle_close(first.intent_id, booked=0.5)
     led._recompute_net(led.data)
     snapshot(1.5)
     fake.calls.clear()
@@ -395,11 +396,8 @@ def main() -> None:
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     fake.calls.clear()
     ok, status, res = send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    # cancel failed: the standing 1.5 stays live and this close sends only the 0.5 remainder (2.0 total), reduce-only
-    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
-    check("P5_CANCEL_FAILED_CLOSE_SENDS_ONLY_THE_REMAINDER_AS_OWNED_SIZE_NOT_REDUCE_ONLY",
-          len(fake.calls) == 1 and abs(fake.calls[0]["size"] - 0.5) < 1e-9 and not fake.calls[0]["reduce_only"]
-          and abs(fake.calls[0]["size"] + 1.5 - 2.0) < 1e-9, f"{status} {fake.calls}")
+    # cancel failed: 0.5 filled (not yet booked) + 1.5 standing = the whole 2.0 sleeve, so nothing more may be sent
+    check("P5_CANCEL_FAILED_CLOSE_NEVER_SELLS_PAST_THE_SLEEVE", not fake.calls, f"{status} {fake.calls}")
     c.OPEN_ORDERS_FETCHER = lambda payload: []
     for row in g._standing_closes.values():
         row["placed_ms"] = 1
