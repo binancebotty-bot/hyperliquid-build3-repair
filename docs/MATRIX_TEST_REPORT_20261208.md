@@ -136,7 +136,7 @@ This integration is based on the tests branch at `717de075cf5e6d2b4f5e95f0e60a23
 | ENG-008 | `test_matrix_eng.py::test_eng008_preexisting_account_exposure_does_not_mint_sleeve` | PASS | Close wire plan with exchange net +7 and no ledger sleeve yields size zero; no ownership minted. |
 | ENG-009 | — | SKIPPED (durable event lineage) | Requires corrupt/missing lineage plus deterministic replay across restart, not sender-only. |
 | ENG-010 | `test_matrix_eng.py::test_eng010_account_net_truth_unavailable_fails_closed_at_send_gate` | PASS | Missing persisted exchange truth denies real `send_if_allowed`; no order placement. |
-| ENG-011 | `test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice` | FAIL (red) | First send returned false in supplied fixture; assertion failed before duplicate-send condition could be established. Finding retained; no gate altered. |
+| ENG-011 | `test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice` | FAIL (fixture-fixed, engine red) | The first send was refused by the fixture's default liquidation-parity gate (`LIQ_PARITY_BLOCKED`) because it provides no liquidation facts. Fixture setup now disables only that separately covered parity check; audit-proof, persisted account-net, fresh exchange-net, send mode, ownership, and send gates remain active. First send succeeds, but replay of the same intent places a second order (two placement calls); this violates duplicate-intent suppression. |
 | ENG-012 | — | SKIPPED (latency measurement) | Requires real WS/poll-to-order-on-wire timing and agreed testnet bound. |
 | ENG-013 | `test_matrix_eng.py::test_eng013_send_audit_attempt_is_written_before_final_placement` | PASS | `_send_real` reached fixture's final placement recorder and recorded an order attempt. |
 | ENG-014 | `test_matrix_eng.py::test_eng014_send_switch_off_prevents_replay_order` | PASS | Real `send_if_allowed` with OFF returns `MASTER_REAL_ORDERS_OFF`, before placement. |
@@ -164,13 +164,13 @@ E assert (False)
 1 failed, 7 passed in 2.41s
 ```
 
-Integrated file run: `C:/Users/wigmore/.hermes/hermes-agent/venv/Scripts/python.exe -m pytest -q _archive/hl_stage2/test_matrix_eng.py`. Exit code **1** (`1 failed, 7 passed in 2.98s`); the interpreter had pytest available. `HL_LIVE_ENV_FILE` was unset, `HL_LIVE_WS_ENABLED=0`, testnet selected, and TMP/TEMP/TMPDIR plus `HL_LIVE_AUDIT_DIR` were isolated under scratch. Raw integrated tail:
+Integrated focused node rerun after fixture correction: `C:/Users/wigmore/.hermes/hermes-agent/venv/Scripts/python.exe -m pytest -q _archive/hl_stage2/test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice`. Exit code **1** (`1 failed in 1.30s`); the venv has pytest. `HL_LIVE_ENV_FILE` was unset, `HL_LIVE_WS_ENABLED=0`, testnet selected, and TMP/TEMP/TMPDIR plus `HL_LIVE_AUDIT_DIR` were isolated under scratch. The first attempt returned `LIQ_PARITY_BLOCKED`; setting `HL_LIVE_LIQ_PARITY=0` in the test fixture (only; no production gate stub) allowed the first order. The repeat placed a second order; the intended behavioral assertion failed:
 
 ```text
->       assert first[0] and len(fixture.CALLS) == before and (not second[0] or 'DUP' in second[1].upper() or 'IN_FLIGHT' in second[1].upper())
-E       assert (False)
+E       AssertionError: duplicate placed another order: calls=[{'coin': 'BTC', 'is_buy': True, 'size': 1.0, 'px': 100.0, 'reduce_only': False}, {'coin': 'BTC', 'is_buy': True, 'size': 1.0, 'px': 100.0, 'reduce_only': False}]
 FAILED _archive\\hl_stage2\\test_matrix_eng.py::test_eng011_duplicate_intent_does_not_place_twice
-1 failed, 7 passed in 2.98s
+1 failed in 1.30s
+PYTEST_EXIT_CODE=1
 ```
 
 ## ORD matrix integration - tests branch on 717de075 (2026-12-08)

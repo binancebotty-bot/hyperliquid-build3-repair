@@ -56,6 +56,7 @@ def test_eng013_send_audit_attempt_is_written_before_final_placement(tmp_path):
     assert fixture.CALLS and status not in ('SEND_NOT_ATTEMPTED_OWNERSHIP_PROOF_UNAVAILABLE',)
 
 def test_eng011_duplicate_intent_does_not_place_twice(tmp_path):
+    os.environ['HL_LIVE_LIQ_PARITY']='0'  # fixture has no liquidation facts; parity is independently covered
     gw=fixture.gateway(); gw.cfg.config['global_controls']['send_mode']='ON'
     gw._audit_proof_block_reason=lambda: ''
     gw._persisted_exchange_positions=lambda: ({'BTC':1.0},'')
@@ -64,7 +65,9 @@ def test_eng011_duplicate_intent_does_not_place_twice(tmp_path):
     first=gw.send_if_allowed(it)
     before=len(fixture.CALLS)
     second=gw.send_if_allowed(it)
-    assert first[0] and len(fixture.CALLS) == before and (not second[0] or 'DUP' in second[1].upper() or 'IN_FLIGHT' in second[1].upper())
+    assert first[0], f'first send refused: status={first[1]!r}'
+    assert len(fixture.CALLS) == before, f'duplicate placed another order: calls={fixture.CALLS!r}'
+    assert not second[0] or 'DUP' in second[1].upper() or 'IN_FLIGHT' in second[1].upper(), f'unexpected duplicate status: {second[1]!r}'
 
 def test_eng_val02_nonfinite_leader_fill_is_not_sendable(tmp_path):
     cfgpath=tmp_path/'cfg.json'; cfgpath.write_text('{"global_controls":{"send_mode":"ON"},"wallets":{}}')
