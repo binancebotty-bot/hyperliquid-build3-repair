@@ -62,3 +62,44 @@ The newest reviewed integration tip is `53c169940b4fe6613d4f12e377bb0a46bcb860e2
 | Remaining RISK / PRICE rows | **BLOCKED** by quoted matrix boundaries/oracles. No new tests or passes are claimed from risk3/price3. |
 
 This addendum records the provided review and integrated matrix dispositions; it does not expand test scope or claim full certification.
+
+## 2026-12-08 addendum — R9/R10 c124 review
+
+**Basis:** integration candidate `c124e82b405f9b08d723c702159e759f67a5253e`; comparison base `ad532a1fa36990deac6a70be7687d5ea76af2e36`. The following results are scoped to those revisions and are not a full certification.
+
+| Probe / rule | Evidence at c124 vs base | Disposition |
+|---|---|---|
+| A1 `test_core_dex_scope_and_ui_truth.py` | Candidate `TOTAL=41 FAILED=0`; base `TOTAL=41 FAILED=20`. | **PASS now** (41/41); base had 20 failures. |
+| `test_ui_restore_red.py` | Candidate and base pytest: 19 passed each. | **PASS** both revisions (19/19). |
+| `test_script_suites.py` | Candidate pytest: 37 passed; base: 34 passed, 3 failed. | **PASS now** (37); baseline had 34+3 failures. |
+| Pill browser `test_live_screen_pill_browser.py` | Candidate blocked: Node cannot resolve `playwright` (`Cannot find module 'playwright'`). | **ENV-BLOCKED**; no behavioral verdict. |
+| M6 scenario within `test_core_missed_entry_rule.py` | Candidate script `TOTAL=89 FAILED=2`. M6 `M6_CYCLE_SKIPS_CLOSED_ENTRY_WITH_A_DIFF` reports handled `['m40','m41']`, rows `[]`. Core cycle line 12858 and row writer lines 11808–11824 identify the candidate path; candidate fails to record required terminal diff. The second failure is M7. Base crashes earlier at Core:6791 (`NoneType.sleeve`), so it is not a valid behavioral comparison. | **Candidate regression / FAIL**, not a pass. |
+| `test_core_send_off_exit_owed_restart.py` | Candidate pytest fails at line 49: actual owed `0.5`, expected `0.2`; base file absent. | **FAIL**. |
+| Reservation release/lifecycle | Candidate pytest: release 2 passed; lifecycle 13 passed. Direct-script runs were silent and are not counted. Base files absent. | **Candidate-only pytest green**, no baseline comparison. |
+
+### Production hunk-to-rule map (R10)
+
+Map covers the changed Core hunk groups and remaining runtime production files in the review scope. Named rule labels are as recorded in R10; this is not a certification verdict.
+
+- `HL_Copy_App_SSOT.py` `_build_live_top_status` (1485): **UI state truth**.
+- `exchange_truth.py` module wording / `reconcile_sleeve` deletion: **Converge-gone / no independent sleeve convergence**.
+- Core line 17 design-contract comment deletion: **SERVES NO RULE** (comment only).
+- Core `_follower_dex_names` (215, 225): **DEX-scope**.
+- Core integrity severity/status (1093–1106, 2601–2625): **operator/integrity status truth**.
+- Core `ManualLedger` close reservation/settlement, fill booking and ownership-breach paths (3955–4088): **Line-9 cap / reservation / held-close ownership safety**.
+- Core `IntentBuilder` exit sizing (4660): **Converge-gone / no convergence exception**.
+- Core close send lifecycle, retry/resting-age handling, no-ownership hold, order-status evidence, recovery/queue and sender lifecycle groups (5045–8098): **reservation / held-close / Line-9 cap**.
+- Core close intent/wire planning/capping/held resend (6777–6916), `_sleeve_now` (6981), `SenderGateway` switch-off paths (7418, 7473, 7489): **Line-9 ownership cap / held-close**.
+- Core `CopyFillMatcher` (9845, 10047, 10542): **Line-9 ownership accounting / reservation settlement**.
+- Core `ServiceStateWriter` (10861): **operator/UI state truth**.
+- Core cycle/replay/late-closed handling (11048–11359, 11809–11997, 12796, 12846–12943): **late-entry/cycle diff audit and durable replay/dedupe**; removed convergence block is **Converge-gone**. The M6 failure specifically concerns cycle routing at 12858 and row writer 11808–11824.
+- Core `run_self_test` (14136–14186): **SERVES NO RULE** (self-test expectation changes, not runtime behavior).
+- Core `main` deletion (14972): **SERVES NO RULE** (removed entrypoint; convergence removal is separately mapped above).
+- Deleted `HL_Live_Copy_Service.py` and `convergence_shadow.py`: **Converge-gone**.
+- R10 reports no other unmapped runtime production files in the reviewed inventory; harness and certification/artifact tools are not runtime production.
+
+### Historical and superseded dispositions
+
+- `cf973b6f0c73977b5c4d336369bc14c1f55e0031` findings remain **historical/scoped PASS** only for held-close and ORD-002 criteria; they are not full-surface acceptance.
+- `53c169940b4fe6613d4f12e377bb0a46bcb860e2` fail-open reservation findings at Core 5057–5058 and malformed-status handling at 6431–6433 are **superseded by the fixes present at c124** for those two points only. This does not supersede unrelated reds or confer a broad PASS.
+- **Verdict at c124: RETURN** for the M6/M7 candidate reds and owed-restart failure. Browser pill remains environment-blocked; reservation suites are candidate-only evidence.
