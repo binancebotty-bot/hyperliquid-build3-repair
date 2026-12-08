@@ -24,15 +24,15 @@ check("LOOKUP_CACHED", calls["n"] == n)
 os.environ["HL_FOLLOWER_DEXES"] = "io"
 check("EXPLICIT_CONFIG_KEPT", "io" in c.follower_dex_scope())
 os.environ.pop("HL_FOLLOWER_DEXES")
-# unknown (lookup fails) -> nothing filtered, as before
+# unknown (lookup fails) -> FAIL CLOSED: empty scope, no fixed fallback (Boss 12-07: builder list must fail closed)
 c._FOLLOWER_DEX_NAMES.update({"names": None, "ms": 0}); calls["res"] = {"ok": False}
-check("UNKNOWN_KEEPS_ALL", c.follower_dex_scope() == ["", "io", "xyz"], str(c.follower_dex_scope()))
-# empty answer ([""] only, error body) -> unknown, not "no DEX exists"
+check("UNKNOWN_FAILS_CLOSED_NO_FALLBACK", c.follower_dex_scope() == [], str(c.follower_dex_scope()))
+# empty answer ([""] only, error body) -> unknown: fail closed, not a fixed fallback list
 c._FOLLOWER_DEX_NAMES.update({"names": None, "ms": 0}); calls["res"] = {"ok": True, "dexes": [""]}
-check("EMPTY_ANSWER_IS_UNKNOWN", c.follower_dex_scope() == ["", "io", "xyz"] and c._FOLLOWER_DEX_NAMES["names"] is None, str(c.follower_dex_scope()))
+check("EMPTY_ANSWER_IS_UNKNOWN", c.follower_dex_scope() == [] and c._FOLLOWER_DEX_NAMES["names"] is None, str(c.follower_dex_scope()))
 # injected test fetcher -> no lookup at all
 c._FOLLOWER_DEX_NAMES.update({"names": None, "ms": 0}); n = calls["n"]; c.EXPOSURE_FETCHER = lambda p: {}
-check("TEST_FETCHER_SKIPS_LOOKUP", c.follower_dex_scope() == ["", "io", "xyz"] and calls["n"] == n)
+check("TEST_FETCHER_SKIPS_LOOKUP", c.follower_dex_scope() == [] and calls["n"] == n)
 fails = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(fails)))
 sys.exit(1 if fails else 0)
