@@ -330,7 +330,7 @@ def global_controls_tests() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def send(gc, side="BUY", mid=93.0, sleeve=0.0):
-        config(**gc)
+        config(_armed=True, **gc)  # Triage C: sends need sending armed (send_mode ON); missing send_mode is OFF
         led = c.ManualLedger(path=tmp / f"send{seq[0]}.json")
         if sleeve:
             led.sleeve(LEADER, "BTC")["signed_size"] = sleeve
@@ -370,7 +370,8 @@ def global_controls_tests() -> None:
     check("G13_CLOSE_DIFF_ALERT_DOES_NOT_BLOCK_CLOSE",
           len(calls) == 1, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
-    check("G13_CLOSE_WITHIN_DIFF_SENT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
+    # Triage C: checklist line 9 - closes are not reduce-only unless the exchange requires it; expectation was stale
+    check("G13_CLOSE_WITHIN_DIFF_SENT_NOT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 50}, side="SELL", mid=100.0, sleeve=10.0)
     check("G13_ZERO_CLOSE_DIFF_IS_OFF", len(calls) == 1, f"{status} {calls}")
 
@@ -439,14 +440,14 @@ def global_controls_tests() -> None:
     book["positions"] = [{"coin": "BTC", "szi": "10", "positionValue": "990"}]
     status, calls, _ = send({"marketable_bps": 10}, side="SELL", mid=0.0, sleeve=10.0)
     check("R3_EXIT_PRICED_FROM_OWN_POSITION_WHEN_NO_MID",
-          len(calls) == 1 and calls[0]["reduce_only"] is True and abs(calls[0]["px"] - 98.9) < 0.01, f"{status} {calls}")
+          len(calls) == 1 and calls[0]["reduce_only"] is False and abs(calls[0]["px"] - 98.9) < 0.01, f"{status} {calls}")
     book["positions"] = []
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     status, calls, _ = send({}, side="SELL", mid=0.0, sleeve=10.0)
     # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price): an EXIT with
     # no follower price at all is sent reduce-only at the leader's price and is never refused as unpriced.
     check("R3_EXIT_WITH_NO_PRICE_AT_ALL_IS_SENT_AT_LEADER_PRICE", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
-          and len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
+          and len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     c.MIDS_FETCHER = mids_fetcher
 
     # F (OD-01, Boss ruling 2026-10-09): entries are priced from a FRESH follower-market mid on any network
