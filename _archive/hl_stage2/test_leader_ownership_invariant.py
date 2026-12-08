@@ -38,13 +38,25 @@ class LeaderOwnershipInvariantTests(unittest.TestCase):
 
     def test_leader_long_sell_fill_cannot_flip_sleeve_short(self):
         self.seed(1.0)
-        result = self.ledger.apply_copy_fill(
-            make_intent("SELL", 2.0), {"side": "SELL", "size": 2.0, "price": 100.0, "copy_fill_id": "long-overclose"}
+        class Audit:
+            rows = []
+
+            def append_reconciliation(self, *args, **kwargs):
+                self.rows.append((args, kwargs))
+
+        audit = Audit()
+        result = core.CopyFillMatcher(self.ledger, audit)._book_copy_fill(
+            make_intent("SELL", 2.0), {"side": "SELL", "size": 2.0, "price": 100.0,
+                                        "copy_fill_id": "long-overclose"}
         )
         self.assertEqual(self.ledger.wallet_coin_position(LEADER, "BTC"), 0.0)
         self.assertGreater(result.get("ownership_breach_size", 0.0), 0.0)
         reloaded = core.ManualLedger(self.ledger.path)
-        self.assertTrue(reloaded.data.get("ownership_breaches"))
+        breach = reloaded.data["ownership_breaches"][-1]
+        self.assertEqual(breach["fill_size"], 2.0)
+        self.assertEqual(breach["applied_size"], 1.0)
+        self.assertEqual(breach["breach_size"], 1.0)
+        self.assertEqual(audit.rows[-1][0][1], "OWNERSHIP_GATE_FILL_BOOKING_BREACH")
         self.assertEqual(core.classify_integrity_severity("OWNERSHIP_GATE_FILL_BOOKING_BREACH"), "RED")
 
     def test_leader_short_buy_fill_cannot_flip_sleeve_long(self):
@@ -55,23 +67,6 @@ class LeaderOwnershipInvariantTests(unittest.TestCase):
         )
         self.assertEqual(self.ledger.wallet_coin_position(leader, "BTC"), 0.0)
         self.assertGreater(result.get("ownership_breach_size", 0.0), 0.0)
-
-    def test_leader_cached_exchange_net_mismatch_is_reported_at_booking(self):
-        self.seed(1.0)
-        result = self.ledger.apply_copy_fill(
-            make_intent("BUY", 0.25), {"side": "BUY", "size": 0.25, "price": 100.0,
-                                       "copy_fill_id": "cached-net-check", "cached_exchange_net": 9.0}
-        )
-        self.assertTrue(result.get("ownership_breach"))
-
-    def test_leader_fresh_cached_exchange_net_matches_booked_sleeve_sum(self):
-        self.seed(1.0)
-        result = self.ledger.apply_copy_fill(
-            make_intent("BUY", 0.25), {"side": "BUY", "size": 0.25, "price": 100.0,
-                                       "copy_fill_id": "cached-net-match", "cached_exchange_net": 1.0}
-        )
-        self.assertFalse(result.get("ownership_breach"))
-        self.assertAlmostEqual(result["coin_net_after"], 1.25)
 
     def test_leader_close_fill_is_booked_up_to_zero_without_being_blocked(self):
         self.seed(1.0)

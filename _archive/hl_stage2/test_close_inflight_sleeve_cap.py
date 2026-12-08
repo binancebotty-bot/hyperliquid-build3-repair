@@ -1,4 +1,4 @@
-"""Four distinct close intents must share one sleeve's remaining close capacity."""
+"""Pending close guards serialize one sleeve until exchange truth resolves the order."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,24 +31,34 @@ def make_intent(index):
     )
 
 
-def test_four_distinct_closes_cannot_sell_the_same_full_sleeve():
+def test_unresolved_close_blocks_new_intent_for_same_sleeve():
     gateway = make_gateway()
+    prior = make_intent(1)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "ORDER_UNKNOWN",
+        "process_id": "test", "ts_ms": core.utc_now_ms(), "position_abs_before": SLEEVE,
+    }
 
-    planned = [
-        core.SenderGateway._close_wire_plan(gateway, make_intent(i), SLEEVE, 5)[1]
-        for i in range(4)
-    ]
+    blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(2))
 
-    assert sum(planned) <= SLEEVE + 1e-12, f"four closes planned {sum(planned)} BTC from a {SLEEVE} BTC sleeve"
+    assert blocked
 
 
-def test_resting_close_uses_the_same_sleeve_capacity():
+def test_standing_close_blocks_new_intent_even_if_open_status_is_unconfirmed():
     gateway = make_gateway()
-    gateway._standing_closes["0x8067|BTC"] = {"side": "SELL", "size": SLEEVE}
+    prior = make_intent(3)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "ORDER_RESTING",
+        "process_id": "test", "ts_ms": core.utc_now_ms(), "position_abs_before": SLEEVE,
+    }
+    gateway._standing_closes[prior.sleeve_id] = {
+        "side": "SELL", "size": SLEEVE, "intent_id": prior.intent_id, "oid": "123",
+        "exchange_open_confirmed": False,
+    }
 
-    _, planned, _ = core.SenderGateway._close_wire_plan(gateway, make_intent(10), SLEEVE, 5)
+    blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(4))
 
-    assert planned == 0.0
+    assert blocked
 
 
 def make_gateway():
@@ -58,11 +68,10 @@ def make_gateway():
         _sleeve_now=lambda intent: SLEEVE,
         _reduce_only_for_intent=core.SenderGateway._reduce_only_for_intent,
         _floor_wire_size=core.SenderGateway._floor_wire_size,
-        _close_cap_state={}, _close_cap_lock=core.threading.Lock(),
         _resting_lock=core.threading.RLock(), _standing_closes={},
+        _pending_exit_guard={}, _pending_exit_lock=core.threading.Lock(), _pending_exit_process_id="test",
     )
-    gateway._held_resend = core.SenderGateway._held_resend.__get__(gateway, type(gateway))
-    gateway._reserve_close_wire_size = core.SenderGateway._reserve_close_wire_size.__get__(gateway, type(gateway))
+    gateway._pending_exit_order_terminal = core.SenderGateway._pending_exit_order_terminal.__get__(gateway, type(gateway))
     return gateway
 
 
@@ -91,15 +100,74 @@ def test_close_ownership_gate_refuses_unowned_and_allows_owned_close():
     assert detail == {}
 
 
-def test_terminal_partial_fill_releases_only_unfilled_close_reservation():
+def test_terminal_close_guard_does_not_block_another_intent():
     gateway = make_gateway()
-    intent = make_intent(11)
-    timing = {}
-    assert core.SenderGateway._reserve_close_wire_size(gateway, intent, SLEEVE, 5, timing) == SLEEVE
+    prior = make_intent(5)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "ORDER_REJECTED",
+        "process_id": "test", "ts_ms": core.utc_now_ms(), "position_abs_before": SLEEVE,
+    }
 
-    filled = SLEEVE / 2
-    core.SenderGateway._release_close_wire_reservation(gateway, intent, timing, filled)
+    blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(6))
 
-    key = f"{core.normalise_wallet(intent.fill.leader_wallet)}|BTC"
-    assert abs(gateway._close_cap_state[key]["reserved"] - filled) < 1e-12
-    assert abs(timing["close_cap_reserved"] - filled) < 1e-12
+    assert not blocked
+
+
+def test_order_status_releases_unknown_close_only_when_terminal():
+    gateway = make_gateway()
+    prior = make_intent(7)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "ORDER_UNKNOWN",
+        "oid": "123", "process_id": "test", "ts_ms": core.utc_now_ms(),
+        "position_abs_before": SLEEVE,
+    }
+    exchange = core._XNET
+    core._XNET = SimpleNamespace(post_many=lambda *args, **kwargs: [{
+        "ok": True, "data": {"order": {"status": "canceled", "order": {"status": "canceled"}}},
+    }])
+    try:
+        blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(8))
+    finally:
+        core._XNET = exchange
+
+    assert not blocked
+
+
+def test_order_status_keeps_unknown_close_while_order_is_open():
+    gateway = make_gateway()
+    prior = make_intent(9)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "EXCHANGE_ERROR",
+        "oid": "124", "process_id": "test", "ts_ms": core.utc_now_ms(),
+        "position_abs_before": SLEEVE,
+    }
+    exchange = core._XNET
+    core._XNET = SimpleNamespace(post_many=lambda *args, **kwargs: [{
+        "ok": True, "data": {"order": {"status": "open", "order": {"status": "open"}}},
+    }])
+    try:
+        blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(10))
+    finally:
+        core._XNET = exchange
+
+    assert blocked
+
+
+def test_filled_order_stays_guarded_until_ledger_reconciliation():
+    gateway = make_gateway()
+    prior = make_intent(11)
+    gateway._pending_exit_guard[(prior.sleeve_id, prior.intent_id)] = {
+        "intent_id": prior.intent_id, "in_flight": False, "last_status": "ORDER_UNKNOWN",
+        "oid": "125", "process_id": "test", "ts_ms": core.utc_now_ms(),
+        "position_abs_before": SLEEVE,
+    }
+    exchange = core._XNET
+    core._XNET = SimpleNamespace(post_many=lambda *args, **kwargs: [{
+        "ok": True, "data": {"order": {"status": "filled", "order": {"status": "filled"}}},
+    }])
+    try:
+        blocked, _ = core.SenderGateway._pending_exit_blocked(gateway, make_intent(12))
+    finally:
+        core._XNET = exchange
+
+    assert blocked

@@ -3964,22 +3964,11 @@ class ManualLedger:
         if before * delta < 0 and abs(delta) > abs(before) + POSITION_EPSILON:
             applied_delta = -before
             breach_reason = "LEADER_SLEEVE_CROSS_ZERO"
-        # Use only an already cached fresh exchange snapshot. Never fetch in this booking path.
-        cached_exchange_net = copy_fill.get("cached_exchange_net")
-        if cached_exchange_net is not None:
-            cached_exchange_net = fnum(cached_exchange_net, float("nan"))
-            if not math.isfinite(cached_exchange_net):
-                cached_exchange_net = None
         applied_size = abs(applied_delta)
         breach_size = max(0.0, size - applied_size)
         after = before + applied_delta
         if abs(after) <= POSITION_EPSILON:
             after = 0.0
-        if cached_exchange_net is not None:
-            expected_exchange_net = cached_exchange_net + delta
-            expected_ledger_net = self.coin_net(coin) + applied_delta
-            if abs(expected_ledger_net - expected_exchange_net) > POSITION_EPSILON:
-                breach_reason = breach_reason or "CACHED_EXCHANGE_NET_MISMATCH"
         old_avg = fnum(sleeve.get("avg_entry_px"), 0.0)
         crossed_through_zero = before * after < 0
         # Avg price update: only recompute when adding to same direction or opening from flat.
@@ -4024,7 +4013,6 @@ class ManualLedger:
                 "leader_wallet": wallet, "coin": canonical_coin_key(coin),
                 "reason": breach_reason, "fill_size": size,
                 "applied_size": applied_size, "breach_size": breach_size,
-                "cached_exchange_net": cached_exchange_net,
             })
             del breaches[:-200]
         self._recompute_net(self.data)
@@ -4437,16 +4425,6 @@ class IntentBuilder:
         self._exposure, self._exposure_ms, self._exposure_pending = exp, now, []
         self._exposure_gen += 1
         return exp
-
-    def cached_exchange_net(self, coin: str) -> Optional[float]:
-        """Return a fresh exposure-cache net without triggering an exchange read."""
-        now = utc_now_ms()
-        ttl_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_EXPOSURE_CACHE_TTL_SEC"), 2.0)) * 1000)
-        if self._exposure is None or not self._exposure.get("ok") or now - self._exposure_ms > ttl_ms:
-            return None
-        key = canonical_coin_key(coin)
-        return sum(fnum(value.get("net")) for name, value in (self._exposure.get("by_coin") or {}).items()
-                   if canonical_coin_key(name) == key)
 
     def prewarm(self, fill: "LeaderFill", local_block: bool = False) -> None:
         """Outside the send lock: refresh the exchange reads build() needs (fresh follower mid, follower exposure,
@@ -5047,8 +5025,6 @@ class SenderGateway:
         self._pending_exit_guard: Dict[Any, Dict[str, Any]] = {}
         self._pending_exit_lock = threading.Lock()
         self._pending_exit_process_id = f"{os.getpid()}:{id(self)}"
-        self._close_cap_state: Dict[str, Dict[str, float]] = {}
-        self._close_cap_lock = threading.Lock()
         self._load_asset_universe_snapshot()
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
@@ -5713,15 +5689,29 @@ class SenderGateway:
                         released_guards.append((sleeve_id, str(row.get("intent_id") or "")))
                 else:
                     live["exchange_open_confirmed"] = False
-                    released_guards.append((sleeve_id, str(row.get("intent_id") or "")))
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
             remaining = len(self._standing_closes)
         for sleeve_id, intent_id in released_guards:
-            self._release_pending_exit_for_sleeve(sleeve_id, intent_id)
+            row = rows[sleeve_id]
+            terminal = self._pending_exit_order_terminal(row)
+            if terminal == "ABSENT":
+                self._release_pending_exit_for_sleeve(sleeve_id, intent_id)
+                continue
+            with self._pending_exit_lock:
+                rec = next((r for r in self._pending_exit_guard.values()
+                            if str(r.get("intent_id") or "") == intent_id), None)
+                if rec is None:
+                    rec = self._pending_exit_guard.setdefault((sleeve_id, intent_id), {
+                        "intent_id": intent_id, "position_abs_before": abs(fnum(row.get("sleeve_signed"))),
+                        "ts_ms": fnum(row.get("placed_ms"), utc_now_ms()),
+                        "process_id": self._pending_exit_process_id,
+                    })
+                rec.update(in_flight=False, last_status="ORDER_FILLED" if terminal == "FILLED" else "ORDER_UNKNOWN",
+                           oid=str(row.get("oid") or ""))
         return remaining
 
     def _release_pending_exit_for_sleeve(self, sleeve_id: str, intent_id: str) -> None:
-        """Release this leader's close reservation when its exchange order is absent or unreadable."""
+        """Release this leader's close guard after its exchange order is known absent."""
         if not intent_id:
             return
         with self._pending_exit_lock:
@@ -6373,9 +6363,8 @@ class SenderGateway:
                 _min_n = (lambda sz: abs(sz * limit_px) >= _mn)
             except Exception as exc:
                 log_error("standing_close_min_notional", exc)
-            close_cap_timing: Dict[str, Any] = {}
             _ro, _sz, _skip = self._close_wire_plan(
-                intent, close_size, sz_dec, _min_n, close_cap_timing, ledger_may_lag=remainder is not None)
+                intent, close_size, sz_dec, _min_n, {}, ledger_may_lag=remainder is not None)
             if _skip:  # nothing to leave standing (the target is reached or there is nothing left to close): say so
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "STANDING_CLOSE_NOT_PLACED", leader_wallet=intent.fill.leader_wallet,
@@ -6388,8 +6377,12 @@ class SenderGateway:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
                                                   limit_px, "Gtc", _ro)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
-            if not ok and status == "ORDER_REJECTED":
-                self._release_close_wire_reservation(intent, close_cap_timing)
+            if not ok and status != "ORDER_REJECTED":
+                with self._pending_exit_lock:
+                    rec = self._pending_exit_guard.get((intent.sleeve_id, intent.intent_id))
+                    if rec is not None:
+                        rec.update(in_flight=False, last_status=status, oid=str(oid or ""),
+                                   recovery_unresolved=True)
             self._recovery_intent_ids.add(intent.intent_id)
             if ok and oid and status == "ORDER_RESTING":
                 with self._resting_lock:
@@ -6419,6 +6412,10 @@ class SenderGateway:
                 notes=f"{notes}; recovery_status={status}; recovery_error={error}; recovery_response={json.dumps(recovery_response, default=str)}",
             )
         except Exception as exc:
+            with self._pending_exit_lock:
+                rec = self._pending_exit_guard.get((intent.sleeve_id, intent.intent_id))
+                if rec is not None:
+                    rec.update(in_flight=False, last_status="SEND_EXCEPTION", recovery_unresolved=True)
             self.audit.append_reconciliation(
                 "EXIT_RECOVERY", "EXIT_RECOVERY_QUEUE_FAILED",
                 leader_wallet=intent.fill.leader_wallet,
@@ -6739,21 +6736,21 @@ class SenderGateway:
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         timing = timing if timing is not None else {}
         if not self._reduce_only_for_intent(intent):
-            planned = self._reserve_close_wire_size(intent, size, sz_dec, timing)
-            return False, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
             size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         if sz_dec is None:
-            planned = self._reserve_close_wire_size(intent, size, sz_dec, timing)
-            return True, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if timing.get("dust_close_below_min_notional"):  # the exchange only takes a sub-minimum order reduce-only
-            planned = self._reserve_close_wire_size(intent, size, sz_dec, timing)
-            return True, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if not self.ledger or not bval(os.getenv("HL_LIVE_CLOSE_TO_TARGET"), True):
-            planned = self._reserve_close_wire_size(intent, size, sz_dec, timing)
-            return True, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+            planned = self._cap_close_wire_size(intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         key = canonical_coin_key(intent.fill.coin)
         delta = ManualLedger.signed_delta(intent.copy_side, abs(size))
         ex_net, led_net = self._fresh_exchange_net(intent.fill.coin), self.ledger.coin_net(key)
@@ -6762,8 +6759,8 @@ class SenderGateway:
             # size, NOT reduce-only. Still unreadable after the re-read: the owned size goes out, not reduce-only.
             ex_net = self._fresh_exchange_net(intent.fill.coin)
             if ex_net is None:
-                planned = self._reserve_close_wire_size(intent, size, sz_dec, timing)
-                return False, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+                planned = self._cap_close_wire_size(intent, size, sz_dec)
+                return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
         if ledger_may_lag:
@@ -6773,8 +6770,8 @@ class SenderGateway:
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
             if lag_owned <= 0:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
-            planned = self._reserve_close_wire_size(intent, lag_owned, sz_dec, timing)
-            return False, planned, "" if planned > 0 else "close capacity is already in flight for this sleeve"
+            planned = self._cap_close_wire_size(intent, lag_owned, sz_dec)
+            return False, planned, "" if planned > 0 else "no owned close capacity remains"
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
         # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. A readable flat net sends nothing.
         if abs(ex_net) <= POSITION_EPSILON:
@@ -6789,58 +6786,20 @@ class SenderGateway:
             log_error("close_ledger_exchange_mismatch", RuntimeError(
                 f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized, not reduce-only"))
         drain = self._held_resend(intent, new_size, sz_dec, timing)
-        planned = self._reserve_close_wire_size(intent, round(new_size + drain, 10), sz_dec, timing)
+        planned = self._cap_close_wire_size(intent, round(new_size + drain, 10), sz_dec)
         if planned <= 0:
-            return False, 0.0, "close capacity is already in flight for this sleeve"
+            return False, 0.0, "no owned close capacity remains"
         return False, planned, ""
 
-    def _reserve_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], timing: Any) -> float:
-        """Atomically subtract close quantity already sent but not yet reflected in this sleeve."""
-        key = f"{normalise_wallet(intent.fill.leader_wallet)}|{canonical_coin_key(intent.fill.coin)}"
-        lock = getattr(self, "_close_cap_lock", None)
-        if lock is None:
-            lock = self.__dict__.setdefault("_close_cap_lock", threading.Lock())
-        states = getattr(self, "_close_cap_state", None)
-        if states is None:
-            states = self.__dict__.setdefault("_close_cap_state", {})
+    def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int]) -> float:
+        """Cap the wire size at sleeve ownership; the pending-exit guard serializes sends."""
         current = abs(float(self._sleeve_now(intent)))
-        with lock:
-            state = states.get(key)
-            if state is None:
-                standing_lock = getattr(self, "_resting_lock", None)
-                standing_rows = getattr(self, "_standing_closes", {})
-                if standing_lock is None:
-                    standing = dict(standing_rows.get(intent.sleeve_id) or {})
-                else:
-                    with standing_lock:
-                        standing = dict(standing_rows.get(intent.sleeve_id) or {})
-                resting = (abs(fnum(standing.get("size"), 0.0))
-                           if str(standing.get("side") or "").upper() == intent.copy_side.upper() else 0.0)
-                state = {"observed": current, "reserved": resting}
-            booked = max(0.0, float(state.get("observed", current)) - current)
-            reserved = max(0.0, float(state.get("reserved", 0.0)) - booked)
-            available = max(0.0, current - reserved)
-            capped = min(abs(size), available)
-            if sz_dec is not None:
-                capped = self._floor_wire_size(round(capped, 10), sz_dec)
-            states[key] = {"observed": current, "reserved": reserved + capped}
-        if isinstance(timing, dict):
-            timing["close_cap_reserved"] = capped
-        return capped
-
-    def _release_close_wire_reservation(self, intent: Intent, timing: Any, filled_size: float = 0.0) -> None:
-        """Release the unfilled part of a terminal close reservation."""
-        reserved = float(timing.get("close_cap_reserved") or 0.0) if isinstance(timing, dict) else 0.0
-        if reserved <= 0:
-            return
-        keep = min(reserved, abs(float(filled_size)))
-        release = reserved - keep
-        key = f"{normalise_wallet(intent.fill.leader_wallet)}|{canonical_coin_key(intent.fill.coin)}"
-        with self._close_cap_lock:
-            state = self._close_cap_state.get(key)
-            if state:
-                state["reserved"] = max(0.0, float(state.get("reserved", 0.0)) - release)
-        timing["close_cap_reserved"] = keep
+        with self._resting_lock:
+            standing = self._standing_closes.get(intent.sleeve_id) or {}
+        resting = (abs(fnum(standing.get("size"), 0.0))
+                   if str(standing.get("side") or "").upper() == intent.copy_side.upper() else 0.0)
+        capped = min(abs(size), max(0.0, current - resting))
+        return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
 
     def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
         """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a held close is re-sent once ownership appears. It rides with the owned close
@@ -7053,62 +7012,77 @@ class SenderGateway:
             return ""
 
     def _pending_exit_blocked(self, intent: Intent) -> Tuple[bool, str]:
-        """Return (blocked, reason). Caller must hold _pending_exit_lock.
-
-        A duplicate close is blocked only for the same intent and leader sleeve while
-        it is in flight or has a matching standing order on the exchange. — i.e. recorded as pending and not yet reflected by the ledger
-        (copy-poll/reconciliation) and not past its TTL.
-        """
-        key = (intent.sleeve_id, intent.intent_id)
-        rec = self._pending_exit_guard.get(key)
-        rec_key: Any = key
-        if not rec:
-            # Drop or reconcile guards written by the prior sleeve-keyed implementation.
-            rec = self._pending_exit_guard.get(intent.sleeve_id)
-            rec_key = intent.sleeve_id
-        if not rec:
-            return False, ""
-        if str(rec.get("intent_id") or "") != intent.intent_id:
-            return False, ""
+        """Return (blocked, reason). Caller must hold _pending_exit_lock."""
         with self._resting_lock:
             standing = self._standing_closes.get(intent.sleeve_id) or {}
-        live_order = (
-            str(standing.get("intent_id") or "") == intent.intent_id
-            and standing.get("exchange_open_confirmed") is True
-        )
+        if standing:
+            return True, f"standing close oid={standing.get('oid')} is unresolved for sleeve_id={intent.sleeve_id}"
         process_id = str(getattr(self, "_pending_exit_process_id", "") or "")
-        if str(rec.get("process_id") or "") != process_id and not live_order:
-            self._pending_exit_guard.pop(rec_key, None)
-            return False, ""
-        if str(rec.get("last_status") or "").upper() in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
-            self._pending_exit_guard.pop(rec_key, None)
-            return False, ""
-        if not rec.get("in_flight") and not live_order:
-            self._pending_exit_guard.pop(rec_key, None)
-            return False, ""
-        now_ms = utc_now_ms()
-        ttl_ms = max(0, int(fnum(os.getenv("HL_LIVE_PENDING_EXIT_GUARD_TTL_MS"), 30000)))
-        age_ms = now_ms - int(fnum(rec.get("ts_ms"), 0))
-        if ttl_ms and age_ms > ttl_ms and not live_order:
-            self._pending_exit_guard.pop(rec_key, None)
-            return False, ""
-        # Ledger caught up? If this wallet/coin sleeve has moved toward flat since the
-        # pending mark, the prior close was reflected — release and allow new closes.
-        cur_abs: Optional[float] = None
-        if self.ledger is not None:
+        for key, rec in list(self._pending_exit_guard.items()):
+            if key != intent.sleeve_id and not (isinstance(key, tuple) and key[0] == intent.sleeve_id):
+                continue
+            last_status = str(rec.get("last_status") or "").upper()
+            if str(rec.get("process_id") or "") != process_id or last_status == "ORDER_REJECTED":
+                self._pending_exit_guard.pop(key, None)
+                continue
+            if not rec.get("in_flight") and last_status != "ORDER_FILLED":
+                terminal = self._pending_exit_order_terminal(rec)
+                if terminal == "ABSENT":
+                    self._pending_exit_guard.pop(key, None)
+                    continue
+                if terminal == "FILLED":
+                    rec["last_status"] = last_status = "ORDER_FILLED"
             try:
-                cur_abs = abs(self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin))
+                cur_abs = abs(self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)) if self.ledger else None
             except Exception:
                 cur_abs = None
-        prev_abs = fnum(rec.get("position_abs_before"), 0.0)
-        if cur_abs is not None and cur_abs + POSITION_EPSILON < prev_abs:
-            self._pending_exit_guard.pop(rec_key, None)
-            return False, ""
-        return True, (
-            f"pending full-sleeve close in flight for sleeve_id={intent.sleeve_id}; "
-            f"prior_intent_id={rec.get('intent_id')}; intended_size={rec.get('intended_size')}; "
-            f"age_ms={age_ms}; position_abs_before={prev_abs}; awaiting copy-poll/reconciliation"
-        )
+            prev_abs = fnum(rec.get("position_abs_before"), 0.0)
+            if cur_abs is not None and cur_abs + POSITION_EPSILON < prev_abs:
+                self._pending_exit_guard.pop(key, None)
+                continue
+            age_ms = utc_now_ms() - int(fnum(rec.get("ts_ms"), 0))
+            return True, (
+                f"pending full-sleeve close in flight for sleeve_id={intent.sleeve_id}; "
+                f"prior_intent_id={rec.get('intent_id')}; intended_size={rec.get('intended_size')}; "
+                f"age_ms={age_ms}; position_abs_before={prev_abs}; awaiting copy-poll/reconciliation"
+            )
+        return False, ""
+
+    def _pending_exit_order_terminal(self, rec: Dict[str, Any]) -> str:
+        """Clear an ambiguous send only when order status proves it terminal or absent."""
+        oid = str(rec.get("oid") or "")
+        if not oid:
+            return ""
+        try:
+            rows = _XNET.post_many(
+                OPEN_ORDERS_FETCHER,
+                [{"type": "orderStatus", "user": USER_WALLET, "oid": int(oid)}],
+                HL_INFO_URL, HTTP_TIMEOUT_SEC,
+            )
+            result = rows[0] if rows else None
+            if not isinstance(result, dict):
+                return ""
+            data = result.get("data") or {}
+            detail = " ".join(str(result.get(k) or "") for k in ("detail", "error")) + str(data)
+            if re.search(r"not found|never placed|does not exist", detail, re.I):
+                return "ABSENT"
+            if not result.get("ok"):
+                return ""
+            order = (data.get("order") or {}).get("order") if isinstance(data, dict) else None
+            status = str((data.get("order") or {}).get("status") or "").upper() if isinstance(data, dict) else ""
+            if status == "FILLED":
+                return "FILLED"
+            if status in {"CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}:
+                return "ABSENT"
+            if isinstance(order, dict):
+                status = str(order.get("status") or "").upper()
+                return "FILLED" if status == "FILLED" else "ABSENT" if status in {
+                    "CANCELED", "CANCELLED", "REJECTED", "EXPIRED"
+                } else ""
+            return ""
+        except Exception as exc:
+            log_error("pending_exit_order_status", exc)
+            return ""
 
     def _pending_close_for_add(self, intent: Intent) -> Optional[Dict[str, Any]]:
         """Return a matching in-flight or resting full-close row for an exposure-increasing intent."""
@@ -7413,7 +7387,7 @@ class SenderGateway:
         # cannot each submit a full-sleeve close before copy-poll catches up. A
         # reduce-only order already cannot flip the position; this also prevents the
         # redundant duplicate close attempts (rejects/noise) seen in the incident.
-        is_exit_like = self._reduce_only_for_intent(intent)
+        is_exit_like = lifecycle in {"REDUCE", "EXIT"} or self._reduce_only_for_intent(intent)
         reserved_exit = False
         if is_exit_like:
             with self._pending_exit_lock:
@@ -7444,19 +7418,13 @@ class SenderGateway:
                     rec = self._pending_exit_guard.get((intent.sleeve_id, intent.intent_id))
                     if rec and rec.get("intent_id") == intent.intent_id:
                         rec["in_flight"] = False
-                        rec["last_status"] = locals().get("send_status", "SEND_EXCEPTION")
                         result_row = locals().get("result")
-                        rec["oid"] = str(result_row.get("oid") or "") if isinstance(result_row, dict) else ""
-                        if rec["last_status"] in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
+                        if not rec.get("recovery_unresolved"):
+                            rec["last_status"] = locals().get("send_status", "SEND_EXCEPTION")
+                            rec["oid"] = str(result_row.get("oid") or "") if isinstance(result_row, dict) else ""
+                        if (isinstance(result_row, dict) and not result_row.get("exchange_called")) or (
+                                not rec.get("recovery_unresolved") and rec["last_status"] == "ORDER_REJECTED"):
                             self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
-            result_row = locals().get("result")
-            send_status_row = str(locals().get("send_status", ""))
-            if isinstance(result_row, dict):
-                if not result_row.get("exchange_called"):
-                    self._release_close_wire_reservation(intent, timing)
-                elif send_status_row in {"ORDER_FILLED", "ORDER_REJECTED"}:
-                    self._release_close_wire_reservation(
-                        intent, timing, self._filled_size(result_row.get("exchange_response")))
         if result.get("exchange_called"):
             self._append_real_attempt(intent, send_status, result)
             reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
@@ -9739,7 +9707,6 @@ class CopyFillMatcher:
     def __init__(self, ledger: ManualLedger, audit: AuditLogWriter):
         self.ledger = ledger
         self.audit = audit
-        self.cached_exchange_net: Optional[Callable[[str], Optional[float]]] = None
         self.matched_intent_ids = set()
         self.matched_copy_fill_ids = set()
         self.matched_exchange_hashes = set()
@@ -9765,9 +9732,6 @@ class CopyFillMatcher:
         self.recovery_oid_index = self._load_recovery_oid_index()  # recovery GTC OID → EXIT_RECOVERY_REQUIRED send_attempt row
 
     def _book_copy_fill(self, intent: Intent, copy_fill: Dict[str, Any]) -> Dict[str, Any]:
-        copy_fill = dict(copy_fill)
-        if "cached_exchange_net" not in copy_fill and self.cached_exchange_net is not None:
-            copy_fill["cached_exchange_net"] = self.cached_exchange_net(intent.fill.coin)
         result = self.ledger.apply_copy_fill(intent, copy_fill)
         if result.get("ownership_breach"):
             fill_size = fnum(copy_fill.get("size", copy_fill.get("sz", intent.copy_size)))
@@ -10991,7 +10955,6 @@ class LiveCopyCore:
             self.sender.warm_exchange_client()
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
-        self.matcher.cached_exchange_net = self.intent_builder.cached_exchange_net
         self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
