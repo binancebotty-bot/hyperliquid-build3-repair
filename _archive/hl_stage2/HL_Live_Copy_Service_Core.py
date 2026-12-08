@@ -3187,6 +3187,7 @@ class ConfigManager:
         self.config_path = config_path or LIVE_CONFIG_FILE
         self._switch_mtime = self._mtime()
         self.config = self._load()
+        self._close_diff_mtime = self._mtime()
         self._switch_on = True
 
     def _mtime(self) -> int:
@@ -3410,6 +3411,16 @@ class ConfigManager:
         return max(0.0, min(100.0, fnum(raw, 0.0)))
 
     def max_close_adverse_diff_pct(self) -> float:
+        mtime = self._mtime()
+        if mtime and mtime != self._close_diff_mtime:
+            fresh = load_json(self.config_path, None)
+            if isinstance(fresh, dict):
+                controls = fresh.get("global_controls")
+                if isinstance(controls, dict):
+                    self.config.setdefault("global_controls", {})["max_close_adverse_diff_pct"] = controls.get(
+                        "max_close_adverse_diff_pct", 0.0
+                    )
+                    self._close_diff_mtime = mtime
         return max(0.0, fnum(self.global_controls.get("max_close_adverse_diff_pct"), 0.0))  # 0/missing = OFF
 
     def liquidity_block(self, coin: str) -> Tuple[bool, str]:
