@@ -45,6 +45,7 @@ def main() -> None:
                        "HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC": "100000"})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")

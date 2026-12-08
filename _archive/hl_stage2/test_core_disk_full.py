@@ -177,6 +177,7 @@ def main() -> None:
     os.environ.pop("HL_LIVE_MOCK_SEND", None)          # the real send path, with a fake exchange
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")

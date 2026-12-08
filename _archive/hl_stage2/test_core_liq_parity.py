@@ -51,6 +51,7 @@ def main() -> None:
                        "HL_LIVE_MOCK_SEND": "1", "HL_LIVE_LIQ_PARITY": "1", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")
