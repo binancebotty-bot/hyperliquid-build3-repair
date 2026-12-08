@@ -108,14 +108,20 @@ class SendProvenance(unittest.TestCase):
         self.assertTrue({"EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED",
                          "EXIT_RECOVERY_PENDING_SDK_RETRY"} <= strings)
 
-    def test_send_off_leader_exit_is_not_queued_as_an_owed_close(self):
+    def test_send_off_leader_exit_is_queued_as_an_owed_close(self):
         sender = self.methods[("SenderGateway", "send_if_allowed")]
         off_lines = [n.lineno for n in ast.walk(sender) if isinstance(n, ast.Return) and any(
             isinstance(p, ast.Constant) and p.value == "MASTER_REAL_ORDERS_OFF" for p in ast.walk(n))]
-        off_line = min(off_lines)
-        real_line = next(line for name, owner, method, line in self.calls
-                         if name == "_send_real" and owner == "SenderGateway" and method == "send_if_allowed")
-        self.assertLess(off_line, real_line)
+        hold_lines = [n.lineno for n in ast.walk(sender) if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Attribute) and n.func.attr == "_hold_close_no_ownership"]
+        self.assertEqual(len(off_lines), 2)
+        self.assertEqual(len(hold_lines), 2)
+        self.assertTrue(all(any(abs(line - hold) <= 2 for hold in hold_lines) for line in off_lines))
+
+        hold = self.methods[("SenderGateway", "_hold_close_no_ownership")]
+        calls = [n for n in ast.walk(hold) if isinstance(n, ast.Call)]
+        self.assertTrue(any(isinstance(n.func, ast.Attribute) and n.func.attr == "_sleeve_now" for n in calls))
+        self.assertTrue(any(isinstance(n.func, ast.Attribute) and n.func.attr == "add" for n in calls))
 
     def test_background_threads_cannot_create_a_non_fill_send_path(self):
         targets = {target for target, _owner, _method, _line in self.threads}
