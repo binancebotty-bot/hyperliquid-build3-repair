@@ -79,8 +79,9 @@ class CloseRowBehaviour(unittest.TestCase):
         record("CR_RO_03", ok is True)
         self.assertTrue(ok)
 
-    # CR-RO-04: unreadable exchange position. Ruling says re-read once, then send owned size NOT reduce-only, RED.
-    # Engine currently returns reduce-only True. Expected to FAIL: reported as a fault, engine not changed.
+    # CR-RO-04: MIS-TARGETED. Targets the netting-retry helper _reduce_only_on_wire, which is not the first-send path.
+    # The first send (_close_wire_plan, ~line 6670-6700) returns reduce_only False when the net is unreadable, which
+    # matches checklist line 9. This test does not test that path; it fails for a different reason. Retarget before use.
     def test_CR_RO_04_unreadable_exchange_not_reduce_only(self):
         s = make_self(exchange_net=10.0)
         s._persisted_exchange_positions = lambda: ({}, "SNAPSHOT_UNAVAILABLE")
