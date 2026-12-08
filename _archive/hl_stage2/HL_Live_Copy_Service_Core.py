@@ -11818,7 +11818,9 @@ class LiveCopyCore:
         """Catch-up: log enabled-wallet fills only; pre-enable history is silent but durably deduped."""
         newly_accepted = False
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id)
+            # Pre-enable history is durably deduped but silent: the first accept must not count as newly accepted
+            # (a row is for enabled-wallet fills only; A1/late_closed rule: fill before enabled_at = silent).
+            self.dedupe.accept_leader(fill.leader_fill_id)
             self.dedupe.confirm_leader(fill.leader_fill_id)
             for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
                 self.dedupe.accept_leader(sid)
