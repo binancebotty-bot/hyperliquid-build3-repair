@@ -1,0 +1,7 @@
+TERMINAL_ROWS=2
+Traceback (most recent call last):
+  File "C:\Users\wigmore\.hermes\cache\scratch\fix-m6dedupe-1208\evidence\probe_dedupe.py", line 20, in <module>
+    assert count == 1
+           ^^^^^^^^^^
+AssertionError
+exit=1
