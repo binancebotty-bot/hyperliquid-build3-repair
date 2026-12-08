@@ -211,5 +211,80 @@ class SwitchRowsTests(unittest.TestCase):
                          "convergence thread still present; must be deleted")
 
 
+class FreshMidAndRiskTests(unittest.TestCase):
+    """OD-01 fresh mid, ENG-017 missed entry, enabled_at silence, RISK-004 per-order cap."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _builder(self, extra_gc=None):
+        path = _write_cfg(self.dir / "live_config.json", "ON", extra_gc=extra_gc)
+        builder = object.__new__(core.IntentBuilder)
+        builder.cfg = core.ConfigManager(path)
+        return builder
+
+    # OD-01: a mid older than HL_LIVE_MIDS_MAX_AGE_SEC (5 s) counts as no price
+    def test_OD01_stale_follower_mid_counts_as_none(self):
+        saved = dict(core._FOLLOWER_MIDS)
+        try:
+            core._FOLLOWER_MIDS.update({"px": {"PNUT": 1.0}, "ms": core.utc_now_ms() - 10_000, "scope": [""]})
+            with mock.patch.object(core, "follower_dex_scope", return_value=[""]), \
+                    mock.patch.object(core._XNET, "post_many", return_value=[]):
+                px = core.follower_mid("PNUT")
+            self.assertEqual(px, 0.0, "a 10 s old mid must not price an order")
+        finally:
+            core._FOLLOWER_MIDS.clear()
+            core._FOLLOWER_MIDS.update(saved)
+
+    # OD-01: no fresh value -> an entry is blocked, a close is not
+    def test_OD01_no_fresh_price_blocks_open_not_close(self):
+        builder = self._builder(extra_gc={"min_24h_notional_usd": 0})
+        fill = core.LeaderFill("mid-1", WALLET, "PNUT", "BUY", 100.0, 0.5, core.utc_now_ms(), "TEST")
+        with mock.patch.object(builder, "_order_value_px", return_value=0.0):
+            open_, _ = builder._decision(WALLET, fill, "ENTRY", 50.0, 0.0)
+            exit_, _ = builder._decision(WALLET, fill, "EXIT", 50.0, 1.0)
+        self.assertEqual(open_, "SEND_BLOCKED_RISK")
+        self.assertEqual(exit_, "EXIT_ALLOWED")
+
+    # ENG-017 missed entry: beyond tolerance -> no chase; within tolerance or better -> take
+    def test_ENG017_missed_entry_rule(self):
+        d = core.missed_entry_decision
+        self.assertFalse(d("BUY", 100.0, 100.5, 100.5, 10)["take"], "50 bps adverse with 10 bps tolerance must not chase")
+        self.assertTrue(d("BUY", 100.0, 100.05, 100.05, 10)["take"], "5 bps adverse is inside tolerance")
+        self.assertTrue(d("BUY", 100.0, 99.0, 99.0, 10)["take"], "a better price is taken")
+        self.assertFalse(d("SELL", 100.0, 99.5, 99.5, 10)["take"], "SELL 50 bps adverse must not chase")
+        res = d("BUY", 100.0, 100.5, 100.5, 10)
+        self.assertAlmostEqual(res["desired_px"], 100.0, places=9, msg="rest at the leader price, no chase")
+        self.assertAlmostEqual(res["cap_px"], 100.1, places=9, msg="cap = leader price plus tolerance")
+
+    # enabled_at: a fill older than the wallet's enable time is silent (never copied); newer is not
+    def test_enabled_at_fills_before_enable_are_silent(self):
+        ds = core.DedupeStore(state={}, state_dir=self.dir)
+        ds.set_enable_times({WALLET: 1_000})
+        self.assertTrue(ds.pre_enable(WALLET, 999))
+        self.assertFalse(ds.pre_enable(WALLET, 1_000))
+        self.assertFalse(ds.pre_enable(WALLET, 1_500))
+
+    # RISK-004: global max per-order notional blocks new entries above the cap; closes are never blocked by it
+    def test_RISK004_max_order_notional_blocks_open_not_close(self):
+        builder = self._builder(extra_gc={"min_24h_notional_usd": 0, "max_order_notional_usd": 100})
+        fill = core.LeaderFill("cap-1", WALLET, "PNUT", "BUY", 100.0, 1.5, core.utc_now_ms(), "TEST")
+        with mock.patch.object(builder, "_order_value_px", return_value=100.0):
+            open_, reason = builder._decision(WALLET, fill, "ENTRY", 150.0, 0.0)
+            exit_, _ = builder._decision(WALLET, fill, "EXIT", 150.0, 1.0)
+        self.assertEqual(open_, "SEND_BLOCKED_RISK")
+        self.assertIn("max order notional", reason)
+        self.assertEqual(exit_, "EXIT_ALLOWED")
+
+    # Red faults must reach the Telegram alert path (Boss 12-07 20:52Z). Expected to FAIL while no such path is in the core.
+    def test_TG01_red_faults_have_telegram_alert_path_in_core(self):
+        self.assertIn("telegram", CORE_SRC.lower(),
+                      "no Telegram alert path in HL_Live_Copy_Service_Core.py at this commit")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
