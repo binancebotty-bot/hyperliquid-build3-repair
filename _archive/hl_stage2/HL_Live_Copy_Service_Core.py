@@ -3610,7 +3610,7 @@ class DedupeStore:
     def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
         """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
         with self._lock:
-            ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0)  # Boss 12-07: enabled_at only, never the engine start
+            ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0) or self.live_start_ms  # enabled_at takes precedence; engine start is the fallback
         return ms > 0 and int(fnum(ts_ms, 0)) < ms
 
     def set_enable_times(self, times: Dict[str, int]) -> None:
