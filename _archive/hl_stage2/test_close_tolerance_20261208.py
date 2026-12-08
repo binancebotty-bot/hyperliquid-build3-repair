@@ -116,13 +116,14 @@ def test_close_within_tolerance_sends_marketable():
     assert ok and len(CALLS) == 1 and CALLS[0]["tif"] != "Gtc", (status, CALLS)
 
 def test_close_outside_tolerance_but_profitable_sends_marketable():
-    # Mid 90 is materially worse than leader's 100, but better than entry 120.
-    gw, (ok, status) = send(90.0, tolerance=1.0, entry=120.0)
+    # Mid 90 is outside tolerance vs leader 100, but profitable over entry 80.
+    gw, (ok, status) = send(90.0, tolerance=1.0, entry=80.0)
     assert ok and len(CALLS) == 1 and CALLS[0]["tif"] != "Gtc", (status, CALLS)
 
 def test_underwater_close_outside_tolerance_rests_and_reconciles():
     gw, (ok, status) = send(90.0, tolerance=1.0, entry=100.0)
-    assert not ok and CALLS == [], (status, CALLS)
+    assert not ok and len(CALLS) == 1, (status, CALLS)
+    assert CALLS[0]["tif"].lower() == "gtc" and CALLS[0]["px"] == 100.0, (status, CALLS)
     assert gw._standing_closes, "expected standing close registry _standing_closes"
     # AuditLogWriter stores reconciliation via its configured audit path; status is the fallback assertion.
     assert "TOLERANCE" in status.upper() or "RECOVERY" in status.upper(), status
