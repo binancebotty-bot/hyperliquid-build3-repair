@@ -88,3 +88,10 @@ Matrix result is shown as found in the file, not re-verified.
 | UI-FP-179 | FAIL | WS Health Detail: Last close/error | no |
 | UI-FP-185 | FAIL | Controls: Adverse close diff % | no |
 | ENG-018 | NOT_TESTED | Leaders trading opposite ways in one coin | no |
+
+## Mapping of covered rows (judged by concept, not by a matrix-owned oracle)
+- ORD-002 (reduce_only correctness): covered by CR_RO_01..05 (test_close_rows_behaviour_20261208.py). FAIL on CR_RO_01 and CR_RO_03 (netting sets reduce-only).
+- ENG-007 (restart / gap recovery): covered by test_core_missed_fill_10d_no_cursor_20261208.py, now with enabled_at_ms = 12 days back (ruling 10:57Z: fills after enabled_at are missed and replay at any age). FAIL: 10d-1h, 8d, 2d fills not replayed on ad532a1f.
+- ENG-015 (sign flip): partly covered by CR_RO_02 (flip with agreeing ledger is not reduce-only). PASS.
+- Standing close guard re-send (no matrix ID found): SG-RESEND-01. FAIL.
+Not covered here: PRICE-005, PRICE-008, B4-I22, B4-I11, B4-I04, ENG-002, ENG-003, ENG-009, RISK-004/006/014/015, SET-002/008, B4-I01/I02/I25/I26, UI rows (skipped by request).

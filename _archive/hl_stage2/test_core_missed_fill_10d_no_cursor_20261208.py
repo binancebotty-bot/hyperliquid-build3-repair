@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Red-first missed-fills proof: the backstop poll must not silently drop fills by age.
+"""[SG ruling 10:57Z] cursor cleared, wallets enabled 12 days ago: fills after enabled_at are missed and must replay at any age.
+
+Red-first missed-fills proof: the backstop poll must not silently drop fills by age.
 
 Offline engine replay. Seams: an in-memory userFillsByTime via requests.post honouring startTime/
 endTime, MIDS/EXPOSURE fetchers, HL_LIVE_MOCK_SEND, ownership gate allowed, hot workers stopped and
@@ -71,7 +73,7 @@ def main():
     c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(exposure)
     c.LEADER_FETCHER = c.EXPOSURE_FETCHER
     wallets = {
-        w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12)
+        w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12, enabled_at_ms=c.utc_now_ms() - 12 * DAY)
         for w in (LEADER_A, LEADER_B)
     }
     c.atomic_write_json(
