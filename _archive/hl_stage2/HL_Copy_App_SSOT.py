@@ -86,7 +86,7 @@ try:  # the UI writes this folder's live_config.json, so it is bound to the same
 except _XNET.NetworkConfigError as _net_exc:
     raise SystemExit(f"HL network configuration refused: {_net_exc}")
 APP_PORT = int(_NET_ENV.get("HL_APP_PORT") or 8000)
-LIVE_COPY_CONFIG_FILE = LIVE_COPY_AUDIT_DIR / "live_config.json"
+LIVE_COPY_CONFIG_FILE = _LIVE_CORE.LIVE_CONFIG_FILE  # D4: one resolution for engine and UI
 LIVE_COPY_WS_HEALTH_FILE = LIVE_COPY_AUDIT_DIR / "live_ws_health.json"
 LIVE_COPY_SERVICE_STATE_FILE = LIVE_COPY_AUDIT_DIR / "live_service_state.json"
 LIVE_COPY_CORE_STATE_FILE = LIVE_COPY_AUDIT_DIR / "clean_core_runtime_state.json"
@@ -107,8 +107,8 @@ EXCHANGE_ACCOUNT_SNAPSHOT_FILE = LIVE_COPY_AUDIT_DIR / "exchange_account_snapsho
 EXCHANGE_ACCOUNT_HISTORY_FILE = LIVE_COPY_AUDIT_DIR / "exchange_account_history.json"
 ACCOUNT_ORPHAN_POSITIONS_FILE = LIVE_COPY_AUDIT_DIR / "account_orphan_positions.json"
 LIVE_FILLS_CSV = LIVE_COPY_AUDIT_DIR / "append_only" / "live_fills.csv"
-LIVE_CONFIG_DIR = LIVE_COPY_AUDIT_DIR
-LIVE_CONFIG_FILE = LIVE_CONFIG_DIR / "live_config.json"
+LIVE_CONFIG_DIR = _LIVE_CORE.LIVE_CONFIG_FILE.parent
+LIVE_CONFIG_FILE = _LIVE_CORE.LIVE_CONFIG_FILE  # D4: engine and UI read/write one file
 APP_CACHE_DIR = LIVE_COPY_AUDIT_DIR / "app_cache"
 MODEL_DASHBOARD_LAST_GOOD_HTML_FILE = APP_CACHE_DIR / "model_dashboard_last_good.html"
 SNAP_DIR = DATA_DIR / "snapshots"
