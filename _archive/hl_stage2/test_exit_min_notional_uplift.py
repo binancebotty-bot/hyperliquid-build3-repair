@@ -87,5 +87,19 @@ it4 = intent("POL", "EXIT", "BUY", 76.4958124, 0.060888)
 s4 = g4._exit_min_notional_uplift(it4, 76.4958124, None, 0.060888, {}, resolved_for("POL"))
 check("POL_UPLIFTED_TO_MIN_WITHIN_POSITION", s4 * 0.060888 >= MIN and s4 <= 196.0 + 1e-9, (s4, s4 * 0.060888))
 
+
+# Sleeve cap (12-07 ruling): another leader holds the rest of the coin. Our sleeve is only 50; the uplift to ~94 ARB would
+# eat the other leader's units, so it must NOT be uplifted (held / combined instead).
+g5 = setup("ARB", -200.0, sleeve=-50.0)
+it5 = intent("ARB", "EXIT", "BUY", 30.0, ARB_PX)
+s5 = g5._exit_min_notional_uplift(it5, 30.0, None, ARB_PX, {}, resolved_for("ARB"))
+check("SHARED_COIN_UPLIFT_NEVER_EXCEEDS_OWN_SLEEVE", abs(s5 - 30.0) < 1e-12 and s5 <= 50.0, s5)
+
+# Whole-sleeve case: our sleeve IS the entire position -> the uplift may close up to the sleeve (never beyond).
+g6 = setup("ARB", -ARB_POS, sleeve=-ARB_POS)
+it6 = intent("ARB", "EXIT", "BUY", ARB_CLOSE, ARB_PX)
+s6 = g6._exit_min_notional_uplift(it6, ARB_CLOSE, None, ARB_PX, {}, resolved_for("ARB"))
+check("WHOLE_SLEEVE_UPLIFT_WITHIN_SLEEVE", s6 * ARB_PX >= MIN and s6 <= ARB_POS + 1e-9, s6)
+
 print("SUMMARY %d/%d" % (sum(R), len(R)))
 sys.exit(0 if all(R) else 1)
