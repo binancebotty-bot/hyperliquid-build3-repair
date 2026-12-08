@@ -1,0 +1,90 @@
+# Close / replay matrix row map (tests/close-rows-20261208)
+Selected from certification/certification_matrix.json by 'close|exit|replay|owed|escalat|reduce-only|sleeve' in feature or expected_behaviour. 83 rows.
+Status here = whether a test on this branch targets the row. None of the matrix IDs are mapped to a test yet; the tests on this branch use CR_RO_*, SG-RESEND-01 and the 10-day no-cursor replay test, which are not matrix IDs.
+Matrix result is shown as found in the file, not re-verified.
+
+| ID | Matrix result | Feature | Covered here |
+|---|---|---|---|
+| ENG-INV-08 | BLOCKED | Build 3 invariant 8 | no |
+| ENG-INV-09 | BLOCKED | Build 3 invariant 9 | no |
+| ENG-002 | FAIL | Proportional mode end-to-end | no |
+| ENG-003 | NOT_TESTED | Fixed mode end-to-end | no |
+| ENG-007 | NOT_TESTED | Restart / gap recovery | no |
+| ENG-009 | NOT_TESTED | Event-lineage persistence rules | no |
+| ENG-015 | NOT_TESTED | Sign flip handling | no |
+| PRICE-005 | PASS | Reduction/close never trapped by entry protection | no |
+| PRICE-008 | NOT_TESTED | Close adverse diff | no |
+| ORD-002 | FAIL | reduce_only correctness | no |
+| SET-002 | NOT_TESTED | Settlement on MASTER across all DEX scopes | no |
+| SET-008 | NOT_TESTED | Testnet exit certification | no |
+| RISK-004 | NOT_TESTED | Global control: Max per-order notional ($) | no |
+| RISK-006 | PASS | Global control: Adverse close diff % | no |
+| RISK-014 | NOT_TESTED | Stale/uncertain state containment | no |
+| RISK-015 | PASS | Emergency close only where intended | no |
+| UI-WALLET-001 | NOT_TESTED | Add a leader wallet | no |
+| UI-WALLET-002 | NOT_TESTED | Remove / archive a leader wallet | no |
+| UI-WALLET-005 | NOT_TESTED | Close-only a leader wallet (CLO) | no |
+| UI-WALLET-006 | NOT_TESTED | Copy model proportional/fixed | no |
+| UI-LCC-BTN-04 | NOT_TESTED | Command Centre button: Global Controls close | no |
+| UI-LCC-WS-16 | NOT_TESTED | WS Health column: Last close/error | no |
+| UI-SSOT-PAGE-01 | FAIL | Other page/endpoint: /wallet/{wallet} detail page (closed trades + actions table | no |
+| LIFE-006 | NOT_TESTED | New-version cutover | no |
+| LIFE-008 | NOT_TESTED | Configuration migration/compatibility | no |
+| CTRL-I14 | NOT_TESTED | Mission Control I14: Controller closes tasks; Architect closes phases/projects | no |
+| CTRL-I18 | NOT_TESTED | Mission Control I18: Fail closed | no |
+| B4-I01 | NOT_TESTED | Build 4 I01 NO_COMMITTED_EVENT_HOLD | no |
+| B4-I02 | NOT_TESTED | Build 4 I02 NO_POSITION_CATCHUP | no |
+| B4-I04 | NOT_TESTED | Build 4 I04 NET_EVENT_RECOVERY | no |
+| B4-I11 | NOT_TESTED | Build 4 I11 OWNED_SLEEVE_SURVIVAL | no |
+| B4-I12 | NOT_TESTED | Build 4 I12 MODE_SEMANTICS | no |
+| B4-I17 | NOT_TESTED | Build 4 I17 WALLET_ADD | no |
+| B4-I18 | NOT_TESTED | Build 4 I18 WALLET_REMOVE | no |
+| B4-I22 | NOT_TESTED | Build 4 I22 REDUCTION_CLOSE_NOT_TRAPPED | no |
+| B4-I25 | NOT_TESTED | Build 4 I25 UNATTRIBUTED_EXPOSURE | no |
+| B4-I26 | NOT_TESTED | Build 4 I26 INDEPENDENT_ORACLE_DISAGREEMENT | no |
+| B4-R20 | NOT_TESTED | Historical regression R20 | no |
+| B4-R24 | NOT_TESTED | Historical regression R24 | no |
+| F-ARCH-004 | NOT_TESTED | FAILURES ARCH-004 no_continuous_desired_vs_actual_invariant | no |
+| F-ARCH-008 | NOT_TESTED | FAILURES ARCH-008 per_sleeve_model_conflicted_with_account_net_exchange | no |
+| F-ARCH-011 | NOT_TESTED | FAILURES ARCH-011 restart_depended_on_local_replay | no |
+| F-LOGIC-004 | NOT_TESTED | FAILURES LOGIC-004 unsafe_reduce_or_exit_loop | no |
+| F-LOGIC-005 | NOT_TESTED | FAILURES LOGIC-005 sub_min_notional_residue_loop | no |
+| F-LOGIC-009 | NOT_TESTED | FAILURES LOGIC-009 reconciliation_observes_without_containing_loop | no |
+| F-LOGIC-015 | NOT_TESTED | FAILURES LOGIC-015 unclassified_or_ambiguous_state_loop | no |
+| F-EXC-001 | NOT_TESTED | FAILURES EXC-001 exchange_snapshot_missing_or_stale | no |
+| F-EXC-002 | NOT_TESTED | FAILURES EXC-002 actual_position_unknown | no |
+| F-EXC-003 | NOT_TESTED | FAILURES EXC-003 desired_actual_mismatch | no |
+| F-EXC-007 | NOT_TESTED | FAILURES EXC-007 reduce_could_flip | no |
+| F-EXC-008 | NOT_TESTED | FAILURES EXC-008 sub_min_notional_order | no |
+| F-EXC-020 | NOT_TESTED | FAILURES EXC-020 unknown_or_unclassified_event | no |
+| F-VERIFY-005 | NOT_TESTED | FAILURES VERIFY-005 no_strong_live_money_test_ladder | no |
+| F-TEST-009 | NOT_TESTED | FAILURES TEST-009 tiny_capital_canary | no |
+| DONE-04 | NOT_TESTED | Measurable DONE 4 | no |
+| TN-F01 | NOT_TESTED | Testnet scenario F1: Stale leader capital / oversizing | no |
+| TN-F04 | NOT_TESTED | Testnet scenario F4: Exit sizing | no |
+| TN-F12 | FAIL | Testnet scenario F12: Manual reconciliation | no |
+| TN-F13 | NOT_TESTED | Testnet scenario F13: Reconciliation tolerance / blind catch-up | no |
+| TN-F21 | NOT_TESTED | Testnet scenario F21: Open-safety failure traps REDUCE/CLOSE | no |
+| TN-T17 | NOT_TESTED | Testnet transport T17 | no |
+| ENG-VAL-01 | NOT_TESTED | No fabricated defaults | no |
+| ENG-VAL-03 | NOT_TESTED | Malformed exchange data rejected | no |
+| INC-02 | NOT_TESTED | Shared-symbol exposure counted | no |
+| INC-09 | NOT_TESTED | Unknown spot/asset meta fails closed | no |
+| INC-12 | NOT_TESTED | Minimum notional for every lifecycle | no |
+| INC-15 | NOT_TESTED | Close-only with open exposure is visible | no |
+| INC-18 | NOT_TESTED | Operator control resolves to the running release | no |
+| UI-FP-036 | NOT_TESTED | Live Copy Wallets row: Live PnL unrealized | no |
+| UI-FP-044 | NOT_TESTED | Live Copy Wallets row: Exit count | no |
+| UI-FP-058 | NOT_TESTED | Wallet expanded detail A: Detail unrealized PnL | no |
+| UI-FP-060 | FAIL | Wallet expanded detail A: Detail exposure | no |
+| UI-FP-067 | NOT_TESTED | Wallet expanded detail B Open Positions: Open coin | no |
+| UI-FP-069 | NOT_TESTED | Wallet expanded detail B Open Positions: Open size | no |
+| UI-FP-072 | NOT_TESTED | Wallet expanded detail B Open Positions: Open unrealized PnL | no |
+| UI-FP-073 | NOT_TESTED | Wallet expanded detail B Open Positions: Open exposure | no |
+| UI-FP-089 | FAIL | Real User Copy Positions / OWNED COPY POSITIONS: Owned signed size | no |
+| UI-FP-093 | NOT_TESTED | Real User Copy Positions / OWNED COPY POSITIONS: Owned last copy fill | no |
+| UI-FP-094 | NOT_TESTED | Real User Copy Positions / OWNED COPY POSITIONS: Owned last updated | no |
+| UI-FP-101 | NOT_TESTED | Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan context | no |
+| UI-FP-179 | FAIL | WS Health Detail: Last close/error | no |
+| UI-FP-185 | FAIL | Controls: Adverse close diff % | no |
+| ENG-018 | NOT_TESTED | Leaders trading opposite ways in one coin | no |
