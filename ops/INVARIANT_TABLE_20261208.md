@@ -40,3 +40,25 @@ This section records the later focused evidence and supersedes any broader inter
 | `ops/BOSS_RULES_CHECKLIST.md` | Absent from the winning base tree `7fbee86c9ac66da7745c0ccddb24bf823f63f3a7` (verified with `git ls-tree`). | Do not cite this checklist as present on the winning base. The `ad532a1f` object was not available from the remote fetch, so absence specifically at that historical SHA is not independently established here. |
 
 Graphify provenance check: the checked-out graph artifact says `built_at_commit=81c394bd30329606c5dfd5d8be81c2eaa2106890`, not this docs base, so it is stale and was not used for structural claims; this documentation-only update was based on bounded Git tree/file inspection.
+
+
+## 2026-12-08 addendum — integrated matrix tips and INTEG return
+
+The newest reviewed integration tip is `53c169940b4fe6613d4f12e377bb0a46bcb860e2` (**RETURN**). This supersedes `cf973b6f0c73977b5c4d336369bc14c1f55e0031` only as the latest integration disposition; the earlier scoped PASS findings remain historical and scoped, not current acceptance. On delta `53c169940b4fe6613d4f12e377bb0a46bcb860e2`, scoped tests passed: held-close (1), ORD-002 suite (30 passed, 2 skipped), reservation release (2), lifecycle (12), and four-close (2). These results do not override the must-fix findings:
+
+- Core `5057–5058`: fail-open reservation release when `send()` raises; no exchange outcome is established.
+- Core `6431–6433`: malformed/missing status `order` is treated as absent; unreadable status is not proof the order cannot fill.
+
+`cf973b6f0c73977b5c4d336369bc14c1f55e0031` scoped PASS remains historical/scoped only.
+
+### Integrated matrix tip record
+
+| Tip / row | Evidence and disposition |
+|---|---|
+| ENG `034040ca8dbe2555a999a8a53cb985d107420920` | ENG-011 **RED**. |
+| ORD `f8b03dac5c92c8026eea2c0682d410046fb79b21` | Probes are not certification of new behaviours; ORD-005 and ORD-010 remain **uncertified**. |
+| RISK-010 / ENG-017 | **RED**; the risk boundary is not enforced as required. |
+| PRICE-003 / PRICE-008 | Existing **PASS** findings only. |
+| Remaining RISK / PRICE rows | **BLOCKED** by quoted matrix boundaries/oracles. No new tests or passes are claimed from risk3/price3. |
+
+This addendum records the provided review and integrated matrix dispositions; it does not expand test scope or claim full certification.
