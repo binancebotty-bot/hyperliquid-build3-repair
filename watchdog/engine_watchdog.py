@@ -36,12 +36,14 @@ def check_snapshot(snapshot, now):
 def check_send_rows(rows):
     """Return one alert per send row that ended in SDK_UNAVAILABLE, a sender-not-configured class, or has no state."""
     alerts = []
-    for row in rows:
+    for index, row in enumerate(rows, 1):
         state = row.get("terminal_state") if isinstance(row, dict) else None
+        identity = str(row.get("intent_id") or "").strip() if isinstance(row, dict) else ""
+        identity = identity or f"row-{index}"
         if state is None:
-            alerts.append("send row missing terminal_state")
+            alerts.append(f"send row {identity} missing terminal_state")
         elif state in BAD_SEND_STATES:
-            alerts.append(f"send returned {state}")
+            alerts.append(f"send row {identity} returned {state}")
     return alerts
 
 
@@ -55,9 +57,10 @@ def check_close_retry(rows, now):
         and (row.get("action") == "CLOSE_RETRY_CONSUMED"
              or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED")
     }
-    for row in rows:
+    for index, row in enumerate(rows, 1):
         if not isinstance(row, dict) or row.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED":
             continue
+        identity = str(row.get("intent_id") or "").strip() or f"row-{index}"
         if str(row.get("intent_id") or "").strip() in consumed:
             continue
         timestamp = row.get("ts")
@@ -68,13 +71,13 @@ def check_close_retry(rows, now):
             try:
                 stamped = _parse_utc(timestamp)
             except (TypeError, ValueError):
-                alerts.append("close retry row has missing or unparseable ts")
+                alerts.append(f"close retry row has missing or unparseable ts ({identity})")
                 continue
         if stamped - now > CLOSE_RETRY_FUTURE_SKEW:
-            alerts.append(f"close retry row timestamp is in the future: {timestamp}")
+            alerts.append(f"close retry {identity} timestamp is in the future: {timestamp}")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {timestamp}")
+            alerts.append(f"unconsumed close retries (fix B pending): {identity} older than 10 minutes since {timestamp}")
     return alerts
 
 

@@ -10,6 +10,8 @@ import os
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from engine_watchdog import build_status, check_all
@@ -20,6 +22,39 @@ REQUIRED_ENV = {"HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 ENV_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 INTERVAL_SECONDS = 30
+_DEFAULT_SENDER = object()
+
+
+def authorized_alert_sender(message):
+    """Send through the existing environment-backed Telegram alert route."""
+    try:
+        config_path = os.environ.get("HL_LIVE_CONFIG_FILE")
+        if not config_path:
+            return False
+        config = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    push_env = config.get("push_env", {}) if isinstance(config, dict) else {}
+    if not isinstance(push_env, dict):
+        return False
+    token_name = str(push_env.get("bot_token", "TELEGRAM_BOT_TOKEN"))
+    chat_name = str(push_env.get("chat_id", "TELEGRAM_CHAT_ID"))
+    token = os.environ.get(token_name, "").strip()
+    chat_id = os.environ.get(chat_name, "").strip()
+    if not token or not chat_id:
+        return False
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.telegram.org/bot%s/sendMessage" % token,
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
 
 
 def _read_snapshot(audit_dir):
@@ -35,6 +70,20 @@ def _read_reconciliation(audit_dir):
             return list(csv.DictReader(fh))
     except (OSError, ValueError):
         return []
+
+
+def _read_confirmed_faults(audit_dir):
+    try:
+        faults = json.loads((audit_dir / "watchdog_notifications.json").read_text(encoding="utf-8")).get("confirmed_faults")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    return set(fault for fault in faults if isinstance(fault, str)) if isinstance(faults, list) else set()
+
+
+def _write_confirmed_faults(audit_dir, faults):
+    tmp = audit_dir / "watchdog_notifications.json.tmp"
+    tmp.write_text(json.dumps({"confirmed_faults": sorted(faults)}), encoding="utf-8")
+    os.replace(tmp, audit_dir / "watchdog_notifications.json")
 
 
 def read_env_values(env_file):
@@ -56,8 +105,9 @@ def env_alerts(values):
     return alerts
 
 
-def write_once(audit_dir, now, env_file=None):
+def write_once(audit_dir, now, env_file=None, alert_sender=None):
     """Compute the checks and write watchdog_status.json atomically. A missing audit or env file is a red alert."""
+    previously_confirmed = _read_confirmed_faults(audit_dir)
     rows = _read_reconciliation(audit_dir)
     send_rows = [r for r in rows if r.get("terminal_state")]
     try:
@@ -75,9 +125,21 @@ def write_once(audit_dir, now, env_file=None):
     tmp = audit_dir / "watchdog_status.json.tmp"
     tmp.write_text(json.dumps(build_status(alerts, now)), encoding="utf-8")
     os.replace(tmp, audit_dir / "watchdog_status.json")
+    active_faults = set(alerts)
+    confirmed_faults = previously_confirmed & active_faults
+    pending_faults = sorted(active_faults - confirmed_faults)
+    if pending_faults and alert_sender is not None:
+        try:
+            delivered = alert_sender("Engine watchdog RED: " + "; ".join(pending_faults))
+        except Exception:
+            delivered = False
+        else:
+            if delivered is not False:
+                confirmed_faults.update(pending_faults)
+    _write_confirmed_faults(audit_dir, confirmed_faults)
 
 
-def main(argv):
+def main(argv, alert_sender=_DEFAULT_SENDER):
     print(sys.version, flush=True)
     if len(argv) not in (2, 3):
         print("usage: run_watchdog.py <audit_dir> [env_file]", file=sys.stderr)
@@ -89,9 +151,14 @@ def main(argv):
     except LauncherPinError as exc:
         print(f"watchdog start refused: {exc}", file=sys.stderr)
         return 2
+    if alert_sender is _DEFAULT_SENDER:
+        alert_sender = authorized_alert_sender
     while True:
-        write_once(audit_dir, dt.datetime.now(dt.timezone.utc), env_file)
-        time.sleep(INTERVAL_SECONDS)
+        try:
+            write_once(audit_dir, dt.datetime.now(dt.timezone.utc), env_file, alert_sender)
+            time.sleep(INTERVAL_SECONDS)
+        except KeyboardInterrupt:
+            return 0
 
 
 if __name__ == "__main__":
