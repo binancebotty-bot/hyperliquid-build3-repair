@@ -53,7 +53,7 @@ def test_main_delivers_new_red_fault_and_persists_confirmation(tmp_path, monkeyp
     audit, env_file = _audit(tmp_path)
     sent = []
 
-    assert _run_main(monkeypatch, audit, env_file, sent.append) == 0
+    assert _run_main(monkeypatch, audit, env_file, lambda message: sent.append(message) or True) == 0
 
     status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
     delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
@@ -71,6 +71,7 @@ def test_main_retries_failed_delivery_without_escaping(tmp_path, monkeypatch):
         calls.append(message)
         if len(calls) == 1:
             raise OSError("transport unavailable")
+        return True
 
     assert _run_main(monkeypatch, audit, env_file, flaky_sender, cycles=2) == 0
 
@@ -96,6 +97,41 @@ def test_main_retries_sender_that_reports_delivery_failure(tmp_path, monkeypatch
     assert delivery["confirmed_faults"]
 
 
+def test_main_retries_sender_that_returns_none(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    results = []
+
+    def sender(_message):
+        results.append(None if not results else True)
+        return results[-1]
+
+    assert _run_main(monkeypatch, audit, env_file, sender, cycles=2) == 0
+
+    assert results == [None, True]
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert delivery["confirmed_faults"]
+
+
+def test_main_refuses_a_second_runner_instance(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    attempted = False
+
+    def start_second_instance(_seconds):
+        nonlocal attempted
+        if attempted:
+            raise KeyboardInterrupt
+        attempted = True
+        assert run_watchdog.main(["run_watchdog.py", str(audit), str(env_file)], alert_sender=lambda _: True) == 3
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_watchdog.time, "sleep", start_second_instance)
+
+    assert run_watchdog.main(
+        ["run_watchdog.py", str(audit), str(env_file)], alert_sender=lambda _: True
+    ) == 0
+    assert attempted
+
+
 def test_main_without_sender_keeps_fault_unconfirmed(tmp_path, monkeypatch):
     audit, env_file = _audit(tmp_path)
 
@@ -110,7 +146,7 @@ def test_main_without_sender_keeps_fault_unconfirmed(tmp_path, monkeypatch):
 def test_main_uses_the_authorized_sender_by_default(tmp_path, monkeypatch):
     audit, env_file = _audit(tmp_path)
     sent = []
-    monkeypatch.setattr(run_watchdog, "authorized_alert_sender", sent.append, raising=False)
+    monkeypatch.setattr(run_watchdog, "authorized_alert_sender", lambda message: sent.append(message) or True, raising=False)
 
     assert _run_main(monkeypatch, audit, env_file, cycles=1) == 0
 
@@ -122,15 +158,16 @@ def test_main_uses_the_authorized_sender_by_default(tmp_path, monkeypatch):
 def test_confirmed_fault_is_once_per_active_period_across_restart(tmp_path, monkeypatch):
     audit, env_file = _audit(tmp_path)
     sent = []
-    _run_main(monkeypatch, audit, env_file, sent.append)
+    sender = lambda message: sent.append(message) or True
+    _run_main(monkeypatch, audit, env_file, sender)
     importlib.reload(run_watchdog)
-    _run_main(monkeypatch, audit, env_file, sent.append)
+    _run_main(monkeypatch, audit, env_file, sender)
     assert len(sent) == 1
 
     _audit(tmp_path, stale=False)
-    _run_main(monkeypatch, audit, env_file, sent.append)
+    _run_main(monkeypatch, audit, env_file, sender)
     _audit(tmp_path, stale=True)
-    _run_main(monkeypatch, audit, env_file, sent.append)
+    _run_main(monkeypatch, audit, env_file, sender)
     assert len(sent) == 2
 
 

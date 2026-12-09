@@ -85,6 +85,28 @@ def _write_confirmed_faults(audit_dir, faults):
     os.replace(tmp, audit_dir / "watchdog_notifications.json")
 
 
+def _acquire_instance_lock(audit_dir):
+    try:
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        lock = (audit_dir / "watchdog.lock").open("a+b")
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except (ImportError, OSError):
+        if "lock" in locals():
+            lock.close()
+        return None
+
+
 def read_env_values(env_file):
     """Name -> value from the env file. Values stay in memory only; never printed or stored."""
     values = {}
@@ -133,7 +155,7 @@ def write_once(audit_dir, now, env_file=None, alert_sender=None):
         except Exception:
             delivered = False
         else:
-            if delivered is not False:
+            if delivered is True:
                 confirmed_faults.update(pending_faults)
     _write_confirmed_faults(audit_dir, confirmed_faults)
 
@@ -146,11 +168,16 @@ def main(argv, alert_sender=_DEFAULT_SENDER):
     env_file = argv[2] if len(argv) == 3 else None
     if alert_sender is _DEFAULT_SENDER:
         alert_sender = authorized_alert_sender
+    lock = _acquire_instance_lock(audit_dir)
+    if lock is None:
+        print("watchdog already running or lock unavailable", file=sys.stderr)
+        return 3
     while True:
         try:
             write_once(audit_dir, dt.datetime.now(dt.timezone.utc), env_file, alert_sender)
             time.sleep(INTERVAL_SECONDS)
         except KeyboardInterrupt:
+            lock.close()
             return 0
 
 
