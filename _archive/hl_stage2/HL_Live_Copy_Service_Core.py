@@ -6267,7 +6267,7 @@ class SenderGateway:
                 action=("CLOSE_ALLOWED_DESPITE_SETTINGS_FAULT" if lifecycle in {"EXIT", "REDUCE"}
                         else "NO_SEND_SETTINGS_FAULT"),
                 reject_category="SETTINGS_UNREADABLE", terminal_state="SETTINGS_UNREADABLE",
-                notes="settings unreadable: closes still send, entries blocked; %s" % (self.cfg.settings_fault[:160],),
+                notes="settings unreadable: closes still send, entries blocked; %s" % (str(getattr(self.cfg, "settings_fault", ""))[:160],),
             )
         except Exception:
             pass
@@ -7501,9 +7501,9 @@ class SenderGateway:
         stale_reason = stale_snapshot_replay_reason(intent.fill)
         if stale_reason:
             return False, stale_reason
-        if self.cfg.settings_fault:
+        if getattr(self.cfg, "settings_fault", ""):
             self.cfg.retry_settings()  # entries resume by themselves once the file reads clean
-        if self.cfg.settings_fault:
+        if getattr(self.cfg, "settings_fault", ""):
             _lf = classify_send_lifecycle(intent)
             self._note_settings_fault_row(intent, _lf)
             if _lf in {"ENTRY", "ADD"}:
@@ -7512,11 +7512,14 @@ class SenderGateway:
         try:
             _master_on = self.cfg.master_switch_now()
         except RuntimeError as exc:  # the file changed under us and still does not parse
-            self.cfg.settings_fault = str(exc)
+            try:
+                self.cfg.settings_fault = str(exc)
+            except Exception:
+                pass
             _master_on = False
         if not _master_on:
             # A settings FAULT is not an operator OFF: closes go anyway (checklist line 5). An explicit OFF still blocks.
-            if not (self.cfg.settings_fault and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
+            if not (getattr(self.cfg, "settings_fault", "") and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
                 self._hold_close_no_ownership(intent, "sending is OFF")
                 return False, "MASTER_REAL_ORDERS_OFF"
         if self.sender_key_invalid:
@@ -7573,7 +7576,7 @@ class SenderGateway:
             return False, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED")
         if not self.cfg.master_switch_now():  # switched off while the gate waited for fresh records
             # Same rule as the entry gate: a settings FAULT is not an operator OFF, so a close still goes.
-            if not (self.cfg.settings_fault and lifecycle in {"EXIT", "REDUCE"}):
+            if not (getattr(self.cfg, "settings_fault", "") and lifecycle in {"EXIT", "REDUCE"}):
                 self._hold_close_no_ownership(intent, "sending switched OFF")
                 return False, "MASTER_REAL_ORDERS_OFF"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.send_mode_now() == "CLOSE":  # or to close-only meanwhile
