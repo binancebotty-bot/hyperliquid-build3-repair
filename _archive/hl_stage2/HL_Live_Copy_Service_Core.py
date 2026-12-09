@@ -4295,6 +4295,46 @@ _DURABLE_FILL_CACHE: Dict[str, Any] = {}
 _DURABLE_FILL_CACHE_LOCK = threading.RLock()
 
 
+_RECON_SEEN_STATE: Dict[str, Any] = {"path": None, "keys": set()}
+_RECON_SEEN_LOCK = threading.Lock()
+
+
+def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
+    """Identity of a reconciliation STATE. Re-observing the same state is not a new event."""
+    return (str(kwargs.get("intent_id") or ""), str(event), str(status),
+            str(kwargs.get("terminal_state") or status))
+
+
+def _recon_state_seen(key: tuple) -> bool:
+    """True when this intent has already been recorded in this state (hydrated from the ledger once per path)."""
+    if not key[0]:
+        return False  # no intent identity: never deduped
+    with _RECON_SEEN_LOCK:
+        path = str(RECONCILIATION_CSV)
+        if _RECON_SEEN_STATE["path"] != path:
+            seen = set()
+            try:
+                if RECONCILIATION_CSV.exists():
+                    with open(RECONCILIATION_CSV, newline="", encoding="utf-8") as fh:
+                        for row in csv.DictReader(fh):
+                            if row.get("intent_id"):
+                                seen.add((str(row.get("intent_id")), str(row.get("event") or ""),
+                                          str(row.get("status") or ""), str(row.get("terminal_state") or "")))
+            except Exception:
+                seen = set()
+            _RECON_SEEN_STATE["path"] = path
+            _RECON_SEEN_STATE["keys"] = seen
+        return key in _RECON_SEEN_STATE["keys"]
+
+
+def _recon_state_add(key: tuple) -> None:
+    if not key[0]:
+        return
+    with _RECON_SEEN_LOCK:
+        if _RECON_SEEN_STATE["path"] == str(RECONCILIATION_CSV):
+            _RECON_SEEN_STATE["keys"].add(key)
+
+
 class AuditLogWriter:
     def append_order_intent(self, intent: Intent) -> None:
         append_csv(ORDER_INTENTS_CSV, ORDER_INTENT_FIELDS, {
@@ -4434,6 +4474,9 @@ class AuditLogWriter:
         })
 
     def append_reconciliation(self, event: str, status: str, **kwargs: Any) -> None:
+        _key = _recon_state_key(kwargs, event, status)
+        if _recon_state_seen(_key):
+            return  # this intent is already recorded in this state; a re-observation per cycle is not a new event
         row = {
             "created_at": utc_now_iso(),
             "created_at_ms": utc_now_ms(),
@@ -4444,6 +4487,7 @@ class AuditLogWriter:
         append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
         self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
         self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+        _recon_state_add(_key)
 
 
 class IntentBuilder:
