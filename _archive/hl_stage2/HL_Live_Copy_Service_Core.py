@@ -13333,10 +13333,12 @@ class LiveCopyCore:
         global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
         _CYCLE_STARTED_MONO = started
         try:
-            try:
-                self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
-            except Exception as exc:
-                self.state_writer.report_failure(exc)
+            # Only the real ServiceStateWriter has a heartbeat to seed; injected stub writers (tests) do not.
+            if isinstance(self.state_writer, ServiceStateWriter):
+                try:
+                    self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
+                except Exception as exc:
+                    self.state_writer.report_failure(exc)
             try:
                 self.sender._owed_stuck_check()
             except Exception as exc:
