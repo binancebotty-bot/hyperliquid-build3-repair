@@ -11427,27 +11427,36 @@ class ServiceStateWriter:
             self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="live-status-heartbeat", daemon=True)
             thread = self._hb_thread
             _HEARTBEATS.append(self)
+            thread.start()
         atexit.register(self.stop_heartbeat)  # F3: never leave it publishing after shutdown
-        thread.start()
 
     def stop_heartbeat(self) -> None:
-        self._hb_stop.set()
+        with self._hb_lock:
+            self._hb_stop.set()
+            thread = self._hb_thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=_STATUS_WRITE_SHUTDOWN_TIMEOUT_SEC)
+            if thread.is_alive():
+                self.report_failure(TimeoutError("heartbeat did not stop before shutdown deadline"))
 
     def _heartbeat_loop(self) -> None:
         while not self._hb_stop.wait(self._hb_interval):
             try:
-                last = self._hb_last
-                if last is not None:
-                    self._worker.submit(self._write_now, last[0], last[1], last[2])
-                try:
-                    # the integrity builder scans the append-only files, so it runs on a slower clock than the
-                    # heartbeat: a 200 s cycle must not trigger 40 full rebuilds against itself
-                    _now = time.monotonic()
-                    if _now >= self._hb_next_integrity:
-                        self._hb_next_integrity = _now + self._hb_integrity_interval
-                        _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0)
-                except Exception as exc:
-                    self.report_failure(exc)
+                with self._hb_lock:  # read and enqueue atomically with cycle publication and stop
+                    if self._hb_stop.is_set():
+                        return
+                    last = self._hb_last
+                    if last is not None:
+                        self._worker.submit(self._write_now, last[0], last[1], last[2])
+                    try:
+                        # the integrity builder scans the append-only files, so it runs on a slower clock than the
+                        # heartbeat: a 200 s cycle must not trigger 40 full rebuilds against itself
+                        _now = time.monotonic()
+                        if _now >= self._hb_next_integrity:
+                            self._hb_next_integrity = _now + self._hb_integrity_interval
+                            _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0)
+                    except Exception as exc:
+                        self.report_failure(exc)
             except Exception as exc:
                 self.report_failure(exc)
 
@@ -11459,9 +11468,16 @@ class ServiceStateWriter:
             return summary
         return {"ws_status": "WS_DISABLED", "wallet_count": 0, "open_count": 0, "stale_count": 0, "total_reconnect_count": 0, "worst_health_grade": "DISABLED"}
 
+    def seed_heartbeat(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
+        with self._hb_lock:
+            if self._hb_last is None:
+                # Never publish the summary object while its first cycle is mutating it.
+                self._hb_last = (replace(summary), dedupe, cfg)
+
     def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
-        self._hb_last = (summary, dedupe, cfg)
-        self._worker.submit(self._write_now, summary, dedupe, cfg)
+        with self._hb_lock:
+            self._hb_last = (summary, dedupe, cfg)
+            self._worker.submit(self._write_now, summary, dedupe, cfg)
 
     def report_failure(self, exc: Exception) -> None:
         self._worker.report_failure(exc)
@@ -13289,6 +13305,10 @@ class LiveCopyCore:
         global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
         _CYCLE_STARTED_MONO = started
         try:
+            try:
+                self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
+            except Exception as exc:
+                self.state_writer.report_failure(exc)
             try:
                 self.sender._owed_stuck_check()
             except Exception as exc:
