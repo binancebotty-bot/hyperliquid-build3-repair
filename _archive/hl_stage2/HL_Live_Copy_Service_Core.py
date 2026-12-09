@@ -5269,14 +5269,18 @@ def _settles_close_reservation(send: Callable) -> Callable:
             settle = getattr(getattr(self, "ledger", None), "settle_close", None)
             if settle is None:
                 pass
-            elif not isinstance(result, dict) or not result.get("exchange_called") or status == "ORDER_REJECTED":
+            elif not isinstance(result, dict) or not result.get("exchange_called"):
                 settle(intent.intent_id, final_size=0.0)
+            elif status == "ORDER_REJECTED":
+                evidence = result.get("settlement_evidence")
+                if (isinstance(evidence, dict) and evidence.get("terminal_reject")
+                        and evidence.get("no_fill_proved")
+                        and not (result.get("oid") and evidence.get("oid_accepted"))):
+                    settle(intent.intent_id, final_size=0.0)
             elif status == "ORDER_FILLED":
                 filled = SenderGateway._filled_size(result.get("exchange_response"))
                 if filled > 0:
                     settle(intent.intent_id, final_size=filled)
-            elif status == "ORDER_RESTING":
-                settle(intent.intent_id, final_size=0.0)
             elif status in {"EXCHANGE_ERROR", "ORDER_UNKNOWN"}:
                 oid = str(result.get("oid") or "").strip()
                 status_reader = getattr(self, "_close_reservation_order_status", None)
