@@ -293,20 +293,29 @@ def test_health_002_last_master_truth_age_is_visible_in_service_state(tmp_path):
 
 
 def test_health_002_stale_follower_truth_blocks_sizing(tmp_path, monkeypatch):
-    """HEALTH-002 invariant: stale MASTER truth blocks new OPEN sizing."""
+    """Stale follower snapshot truth blocks OPEN sizing even when the copy cursor is fresh."""
     _setup_engine_paths(tmp_path)
     monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
+    monkeypatch.setenv("HL_LIVE_GATES_ALERT_ONLY", "1")
     monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "1")
     wallet = "0x" + "a" * 40
     _write_config([wallet])
+    now_ms = engine.utc_now_ms()
     engine.atomic_write_json(
         engine.CORE_RUNTIME_STATE_FILE,
-        {
-            "last_copy_poll_ms": engine.utc_now_ms() - 5000,
-        },
+        {"last_copy_poll_ms": now_ms},
     )
-    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": now_ms, "last_exchange_snapshot_refresh_ms": now_ms - 5000},
+    )
     core = _new_core()
+    monkeypatch.setenv("HL_LIVE_WS_ENABLED", "1")
+    monkeypatch.setattr(
+        core.ws,
+        "write_health",
+        lambda: {"ws_summary": {"worst_health_grade": "DEGRADED"}},
+    )
     open_fill = engine.LeaderFill(
         "health-002-open", wallet, "BTC", "BUY", 100.0, 1.0,
         engine.utc_now_ms(), "WS_CAPTURED",
@@ -332,21 +341,17 @@ def test_health_002_stale_follower_truth_blocks_sizing(tmp_path, monkeypatch):
 
 
 def test_health_002_fresh_follower_truth_does_not_block_sizing(tmp_path, monkeypatch):
-    """HEALTH-002 invariant (negative): fresh MASTER truth does not block sizing."""
+    """Fresh follower snapshot truth wins over a stale background copy cursor."""
     _setup_engine_paths(tmp_path)
     monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
     monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", str(3600000))
     wallet = "0x" + "a" * 40
     _write_config([wallet])
-    engine.atomic_write_json(
-        engine.CORE_RUNTIME_STATE_FILE,
-        {
-            "last_copy_poll_ms": engine.utc_now_ms() - 120000,
-        },
-    )
+    now_ms = engine.utc_now_ms()
+    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_copy_poll_ms": now_ms - 120000})
     engine.atomic_write_json(
         engine.COPY_POLL_STATE_FILE,
-        {"last_copy_poll_ms": engine.utc_now_ms()},
+        {"last_copy_poll_ms": now_ms - 120000, "last_exchange_snapshot_refresh_ms": now_ms},
     )
     core = _new_core()
     try:
@@ -376,9 +381,13 @@ def test_health_002_stale_scoped_truth_blocks_entry_and_add_before_sizing_withou
     _write_config([wallet])
     engine.atomic_write_json(
         engine.CORE_RUNTIME_STATE_FILE,
-        {"last_copy_poll_ms": engine.utc_now_ms() - 5000},
+        {"last_copy_poll_ms": engine.utc_now_ms()},
     )
-    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    now_ms = engine.utc_now_ms()
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": now_ms, "last_exchange_snapshot_refresh_ms": now_ms - 5000},
+    )
     core = _new_core()
     sizing_calls = []
     monkeypatch.setattr(core.intent_builder, "_order_value_px", lambda fill: fill.price)
@@ -432,8 +441,9 @@ def test_health_002_missing_scoped_truth_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
     wallet = "0x" + "a" * 40
     _write_config([wallet])
-    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {})
-    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    now_ms = engine.utc_now_ms()
+    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_copy_poll_ms": now_ms})
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms})
     core = _new_core()
     try:
         core.run_cycle(

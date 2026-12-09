@@ -13333,6 +13333,13 @@ class LiveCopyCore:
         state_for_age = load_json(CORE_RUNTIME_STATE_FILE, {})
         last_copy_poll_ms = copy_cursor_ms()
         summary.last_copy_poll_age_ms = max(0, utc_now_ms() - last_copy_poll_ms) if last_copy_poll_ms else 0
+        copy_poll_state = load_json(COPY_POLL_STATE_FILE, {})
+        copy_poll_state = copy_poll_state if isinstance(copy_poll_state, dict) else {}
+        last_follower_truth_ms = int(fnum(
+            copy_poll_state.get("last_exchange_snapshot_refresh_ms"),
+            fnum(state_for_age.get("last_exchange_snapshot_refresh_ms"), 0)
+            if isinstance(state_for_age, dict) else 0,
+        ))
         # Per-wallet leader poll cursor: avoids re-fetching the full 24h window every cycle.
         _leader_poll_cursors: Dict[str, int] = {}
         if isinstance(state_for_age, dict):
@@ -13366,10 +13373,12 @@ class LiveCopyCore:
             if (not _block and bval(os.getenv("HL_LIVE_WS_ENABLED"), False)
                     and ws_health.get("ws_summary", {}).get("worst_health_grade") == "DEGRADED"):
                 _block = "WS_FEED_STALE"
-            # Gate 2: missing or stale scoped copy truth blocks new exposure.
-            if not _block:
+            # Gate 2: missing or stale scoped follower truth blocks new exposure.
+            # It must still run after a WS alert: alert-only gates are cleared below.
+            if _block in {"", "WS_FEED_STALE"}:
                 _copy_block_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-                if not last_copy_poll_ms or summary.last_copy_poll_age_ms > _copy_block_ms:
+                if (not last_follower_truth_ms
+                        or utc_now_ms() - last_follower_truth_ms > _copy_block_ms):
                     _block = "COPY_POLL_STALE"
             # Gate 3: previous-cycle integrity shows stale unreconciled filled sends
             if (not _block
