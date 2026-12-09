@@ -3677,8 +3677,13 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
                 pid = int(fnum(line[4:], 0))
     except Exception:
         return False
-    if pid != os.getpid() and _pid_alive(pid):
-        return False  # another live process is working on it
+    if pid != os.getpid():
+        try:
+            if _pid_alive(pid):
+                return False  # another live process is working on it
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return False
     if applied_check is not None and applied_check(copy_fill_id):
         try:
             commit_copy_fill_process_marker(copy_fill_id)  # the ledger has it: finish the claim, never apply twice
@@ -3722,7 +3727,7 @@ def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Ca
         return False
     except Exception as exc:
         log_error("claim_copy_fill_process_marker", exc)
-        return True
+        return False
 
 
 DEDUPE_IDS_JSONL_NAME = "dedupe_ids.jsonl"

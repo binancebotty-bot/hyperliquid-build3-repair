@@ -12,16 +12,24 @@ from pathlib import Path
 
 import pytest
 
-os.environ.update({
+_test_env = {
     "HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(prefix="review_a_release_"),
     "HL_LIVE_ENV_FILE": "/nonexistent",
     "HL_LIVE_WS_ENABLED": "0",
     "HL_LIVE_LIQ_PARITY": "0",
     "HL_LEADER_NETWORK": "testnet",
     "HL_FOLLOWER_NETWORK": "testnet",
-})
+}
+AUDIT_DIR = Path(_test_env["HL_LIVE_AUDIT_DIR"])
+_old_env = {key: os.environ.get(key) for key in _test_env}
+os.environ.update(_test_env)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import HL_Live_Copy_Service_Core as c  # noqa: E402
+for _key, _value in _old_env.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
 
 WALLET, COIN, MID, PARKED, NOW = "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0", "ARB", 0.10628, 83.82043065, 1796800000000
 RELEASE_MARKER = c.PENDING_CLOSE_FILE.with_name("pending_close_released.json")
@@ -58,7 +66,7 @@ class RecordingOrder:
 def make_gateway():
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"},
                                              "wallets": {WALLET: {"enabled": True, "mode": "ON"}}})
-    ledger = c.ManualLedger(path=Path(os.environ["HL_LIVE_AUDIT_DIR"]) / f"ledger-{time.time_ns()}.json")
+    ledger = c.ManualLedger(path=AUDIT_DIR / f"ledger-{time.time_ns()}.json")
     gateway = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger)
     ledger.coin_net = lambda coin: -118.6
     ledger.sleeve = lambda wallet, coin: {"signed_size": -118.6}
@@ -120,7 +128,7 @@ def test_release_real_gate_missing_credentials_then_repair(monkeypatch):
 
 
 def test_release_real_gate_sdk_unavailable_then_repair(monkeypatch):
-    assert_release_refusal_then_repair(monkeypatch, "SDK_UNAVAILABLE", key="mock-testnet-key", account=None, exchange=None)
+    assert_release_refusal_then_repair(monkeypatch, "SDK_UNAVAILABLE", key="mock-testnet-key", account=ValidAccount, exchange=None)
 
 
 def test_release_real_gate_invalid_credentials_then_repair(monkeypatch):
@@ -149,6 +157,24 @@ def test_unexpected_os_kill_error_holds_claim(monkeypatch):
     assert c._pid_alive(987654321)
 
 
+def test_liveness_probe_failure_never_reclaims_existing_claim(monkeypatch, tmp_path):
+    monkeypatch.setattr(c, "AUDIT_DIR", tmp_path)
+    marker_dir = tmp_path / "copy_fill_claims"
+    marker_dir.mkdir()
+    marker = marker_dir / "uncertain-liveness.claim"
+    marker.write_text("copy_fill_id=uncertain-liveness\npid=42424242\n", encoding="utf-8")
+    errors = []
+
+    def unknown_liveness(pid):
+        raise OSError("process status unavailable")
+
+    monkeypatch.setattr(c, "_pid_alive", unknown_liveness)
+    monkeypatch.setattr(c, "log_error", lambda label, error: errors.append((label, error)))
+    assert not c.claim_copy_fill_process_marker("uncertain-liveness")
+    assert marker.exists()
+    assert errors
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows process handle semantics")
 def test_windows_child_claim_lifecycle_and_handle_cleanup(monkeypatch):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"],
@@ -168,7 +194,7 @@ def test_windows_child_claim_lifecycle_and_handle_cleanup(monkeypatch):
         kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
         assert count.value == before
 
-        marker_dir = Path(os.environ["HL_LIVE_AUDIT_DIR"]) / "copy_fill_claims"
+        marker_dir = AUDIT_DIR / "copy_fill_claims"
         marker_dir.mkdir(parents=True, exist_ok=True)
         marker = marker_dir / "review-live-child.claim"
         marker.write_text(f"copy_fill_id=review-live-child\npid={child.pid}\n", encoding="utf-8")
@@ -177,8 +203,20 @@ def test_windows_child_claim_lifecycle_and_handle_cleanup(monkeypatch):
         child.wait(timeout=10)  # child exits naturally; never terminate the engine or child
         assert not c._pid_alive(child.pid)
         assert c.claim_copy_fill_process_marker("review-live-child")
+        c.commit_copy_fill_process_marker("review-live-child")
         assert not c.claim_copy_fill_process_marker("review-live-child")
         assert c._pid_alive(os.getpid())
+
+        exit_259 = subprocess.Popen([sys.executable, "-c", "raise SystemExit(259)"],
+                                    creationflags=subprocess.CREATE_NO_WINDOW,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert exit_259.wait(timeout=10) == 259
+        assert not c._pid_alive(exit_259.pid)
+        marker_259 = marker_dir / "review-exit-259.claim"
+        marker_259.write_text(f"copy_fill_id=review-exit-259\npid={exit_259.pid}\n", encoding="utf-8")
+        assert c.claim_copy_fill_process_marker("review-exit-259")
+        c.commit_copy_fill_process_marker("review-exit-259")
+        assert not c.claim_copy_fill_process_marker("review-exit-259")
     finally:
         if child.poll() is None:
             child.wait(timeout=10)

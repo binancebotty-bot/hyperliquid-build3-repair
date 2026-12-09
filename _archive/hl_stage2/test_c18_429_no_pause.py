@@ -16,11 +16,21 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-os.environ.setdefault("HL_LIVE_ENV_FILE", "/nonexistent")
-os.environ.update({"HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet"})
+_test_env = {"HL_LIVE_ENV_FILE": "/nonexistent", "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet"}
+_old_env = {key: os.environ.get(key) for key in _test_env}
+for _key, _value in _test_env.items():
+    if _key == "HL_LIVE_ENV_FILE":
+        os.environ.setdefault(_key, _value)
+    else:
+        os.environ[_key] = _value
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import HL_Live_Copy_Service_Core as core  # noqa: E402
+for _key, _value in _old_env.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
 
 
 class LaterEntryAfter429(unittest.TestCase):
