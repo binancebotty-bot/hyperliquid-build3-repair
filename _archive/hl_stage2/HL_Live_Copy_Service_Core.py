@@ -190,6 +190,8 @@ LEADER_FETCHER = None  # test seam for leader equity reads; production uses HTTP
 MIDS_FETCHER = None  # test seam for follower mid reads; production uses HTTP
 DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -> USD); production reads metaAndAssetCtxs
 _DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
+_DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
+_DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
 DAY_NOTIONAL_TTL_MS = 60_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
@@ -284,18 +286,21 @@ def _fetch_day_notional_vals() -> Dict[str, float]:
         return DAY_VOLUME_FETCHER() or {}
     vals: Dict[str, float] = {}
     for dex in [""] + sorted(_LEARNED_DEXES):
-        payload = {"type": "metaAndAssetCtxs"}
-        if dex:
-            payload["dex"] = dex
-        r = requests.post(HL_INFO_URL, json=payload, timeout=HTTP_TIMEOUT_SEC)
-        body = r.json() if r.status_code == 200 else None
-        if not isinstance(body, list) or len(body) != 2:
-            raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
-        names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
-        prefix = (dex + ":") if dex else ""
-        # Builder-dex universes already carry the dex prefix (live: "xyz:NVDA"); never double it.
-        vals.update({canonical_coin_key(n if ":" in n else prefix + n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
-                     for n, ctx in zip(names, body[1] or [])})
+        try:
+            payload = {"type": "metaAndAssetCtxs"}
+            if dex:
+                payload["dex"] = dex
+            r = requests.post(HL_INFO_URL, json=payload, timeout=HTTP_TIMEOUT_SEC)
+            body = r.json() if r.status_code == 200 else None
+            if not isinstance(body, list) or len(body) != 2:
+                raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
+            names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
+            prefix = (dex + ":") if dex else ""
+            # Builder-dex universes already carry the dex prefix (live: "xyz:NVDA"); never double it.
+            vals.update({canonical_coin_key(n if ":" in n else prefix + n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
+                         for n, ctx in zip(names, body[1] or [])})
+        except Exception:
+            continue  # one unavailable DEX leaves only its own coins unreadable
     return vals
 
 
@@ -327,7 +332,11 @@ def day_notional_usd(coin: str) -> Optional[float]:
     try:
         if DAY_VOLUME_FETCHER is not None:
             v = (DAY_VOLUME_FETCHER() or {}).get(key)
-            return None if v is None or float(v) < 0 else float(v)
+            if v is None or float(v) < 0:
+                return None
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(key)
+            return float(v)
         _ensure_day_notional_refresher()
         with _DAY_NOTIONAL_LOCK:
             ms = int(_DAY_NOTIONAL_CACHE.get("ms") or 0)
@@ -335,7 +344,11 @@ def day_notional_usd(coin: str) -> Optional[float]:
         if not vals or utc_now_ms() - ms > DAY_NOTIONAL_STALE_MS:
             return None
         v = vals.get(key)
-        return None if v is None or float(v) < 0 else float(v)
+        if v is None or float(v) < 0:
+            return None
+        with _DAY_NOTIONAL_ALERT_LOCK:
+            _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(key)
+        return float(v)
     except Exception:
         return None
 
@@ -11800,6 +11813,21 @@ class LiveCopyCore:
                 self._release_queued(batch, q)
 
     def _append_send_terminal(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
+        if (send_status == "INTENT_NOT_SEND_ALLOWED" and intent.decision == "SYMBOL_UNAVAILABLE"
+                and "24H_NOTIONAL_UNREADABLE" in str(intent.reason or "")
+                and classify_send_lifecycle(intent) in {"ENTRY", "ADD"}):
+            coin = canonical_coin_key(fill.coin)
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                if coin not in _DAY_NOTIONAL_UNREADABLE_ALERTED:
+                    self.audit.append_reconciliation(
+                        "ALERT", "24H_NOTIONAL_UNREADABLE",
+                        leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=coin, action="OPEN_ADD_BLOCKED_LIQUIDITY_UNREADABLE",
+                        reject_category="LIQUIDITY_READ_FAILURE", terminal_state="24H_NOTIONAL_UNREADABLE",
+                        severity="CRITICAL", engine_can_send=False,
+                        notes=f"severity=CRITICAL; 24h notional unreadable for {coin}; opens/adds remain fail closed",
+                    )
+                    _DAY_NOTIONAL_UNREADABLE_ALERTED.add(coin)
         if send_status == "SEND_BLOCKED_LEADER_ALREADY_REDUCED":
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
@@ -12063,6 +12091,10 @@ class LiveCopyCore:
                                               "merged_ids": ",".join(str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or [])[:20])})
         try:
             _res = self._process_leader_fill_inner(fill, summary, entry_block_reason)
+            if (_res[1] == "OWNERSHIP_GATE_NO_MATCHING_WALLET_SLEEVE"
+                    and self.audit.has_durable_fill_row(fill.leader_fill_id)):
+                with self._idem_lock:
+                    self._idem_accepted.add(self._guard_key(fill))
             self._fill_trace("proc_end", fill, {"status_of": _res})
             self._rows_for_merged_siblings(fill, _res)
             return _res
@@ -12217,6 +12249,9 @@ class LiveCopyCore:
                         "blocked before intent build and exchange.order"
                     ),
                 )
+            if self.audit.has_durable_fill_row(fill.leader_fill_id):
+                with self._idem_lock:
+                    self._idem_accepted.add(self._guard_key(fill))
             return False, stale_reason, None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
