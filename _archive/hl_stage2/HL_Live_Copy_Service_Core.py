@@ -5299,10 +5299,12 @@ def _settles_close_reservation(send: Callable) -> Callable:
                 settle(intent.intent_id, hold=True)
             elif status in {"EXCHANGE_ERROR", "ORDER_UNKNOWN"}:
                 oid = str(result.get("oid") or "").strip()
+                result_timing = result.get("timing") if isinstance(result.get("timing"), dict) else timing
+                cloid = str(result.get("cloid") or (result_timing or {}).get("send_cloid") or "").strip()
                 status_reader = getattr(self, "_close_reservation_order_status", None)
-                if oid and callable(status_reader):
+                if (oid or cloid) and callable(status_reader):
                     try:
-                        order_status = status_reader(oid)
+                        order_status = status_reader(oid) if oid else status_reader("", cloid)
                         if order_status.get("state") == "filled":
                             filled = max(
                                 fnum(order_status.get("filled_size")),
@@ -6746,11 +6748,15 @@ class SenderGateway:
         except Exception:
             return 0.0
 
-    def _close_reservation_order_status(self, oid: str) -> Dict[str, Any]:
+    def _close_reservation_order_status(self, oid: str = "", cloid: str = "") -> Dict[str, Any]:
         """Read an ambiguous close order; unreadable status raises so its reservation stays held."""
+        oid, cloid = str(oid or "").strip(), str(cloid or "").strip()
+        if not oid and not cloid:
+            raise RuntimeError("close order status requires an OID or cloid")
+        query_id = int(oid) if oid else cloid
         response = _XNET.post_many(
             OPEN_ORDERS_FETCHER,
-            [{"type": "orderStatus", "user": USER_WALLET, "oid": int(oid)}],
+            [{"type": "orderStatus", "user": USER_WALLET, "oid": query_id}],
             HL_INFO_URL,
             HTTP_TIMEOUT_SEC,
         )[0]
@@ -6759,11 +6765,11 @@ class SenderGateway:
         order = ((response.get("data") or {}).get("order") or {}).get("order")
         if not isinstance(order, dict):
             if str((response.get("data") or {}).get("status") or "").strip().lower() == "unknownoid":
-                return self._close_order_absence_all_scopes(oid)
+                return self._close_order_absence_all_scopes(oid, cloid)
             raise RuntimeError("close order status record missing")
         order_state = str(order.get("status") or "").strip().lower()
         if order_state in {"unknownoid", "unknown oid"}:
-            return self._close_order_absence_all_scopes(oid)
+            return self._close_order_absence_all_scopes(oid, cloid)
         if order_state in {"open", "resting"}:
             orig_size = abs(fnum(order.get("origSz"), 0.0))
             remaining = abs(fnum(order.get("sz"), 0.0))
@@ -6781,7 +6787,7 @@ class SenderGateway:
             }
         raise RuntimeError(f"unrecognized close order status: {order_state or 'missing'}")
 
-    def _close_order_absence_all_scopes(self, oid: str) -> Dict[str, Any]:
+    def _close_order_absence_all_scopes(self, oid: str, cloid: str = "") -> Dict[str, Any]:
         """Unknown OIDs are releasable only after every follower DEX scope is readable and clear."""
         dexes = _follower_dex_names()
         if dexes is None:
@@ -6796,7 +6802,10 @@ class SenderGateway:
         for dex, result in zip(scopes, results):
             if not (isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), list)):
                 raise RuntimeError(f"open-orders read failed in DEX scope {dex!r}")
-            if any(isinstance(row, dict) and str(row.get("oid")) == str(oid) for row in result["data"]):
+            if any(isinstance(row, dict) and (
+                    (oid and str(row.get("oid")) == oid)
+                    or (cloid and str(row.get("cloid") or "").strip().lower() == cloid.lower())
+            ) for row in result["data"]):
                 return {"state": "open", "filled_size": 0.0}
         return {"state": "absent", "filled_size": 0.0, "no_fill_proved": True}
 

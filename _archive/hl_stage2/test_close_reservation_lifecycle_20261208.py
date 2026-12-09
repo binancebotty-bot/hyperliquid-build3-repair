@@ -112,16 +112,58 @@ def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
         return
     raise AssertionError("malformed status was read as absent")
 
-def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_path):
+def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_path, monkeypatch):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
-    result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
-    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {
-        "state": "absent", "filled_size": 0.0, "no_fill_proved": True
-    })
+    cloid = "0x" + "1" * 32
+    result = {
+        "oid": "", "exchange_called": True, "exchange_response": {},
+        "timing": {"send_cloid": cloid},
+    }
+    requests = []
 
+    class FakeXnet:
+        def post_many(self, _fetcher, payloads, *_args):
+            requests.extend(payloads)
+            if payloads[0]["type"] == "orderStatus":
+                assert payloads[0]["oid"] == cloid
+                return [{"ok": True, "data": {"status": "unknownOid"}}]
+            return [{"ok": True, "data": []} for _ in payloads]
+
+    monkeypatch.setattr(c, "_XNET", FakeXnet())
+    monkeypatch.setattr(c, "_follower_dex_names", lambda: {"dex-a"})
+    gateway = object.__new__(c.SenderGateway)
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), gateway._close_reservation_order_status)
+
+    assert [r["type"] for r in requests] == ["orderStatus", "openOrders", "openOrders"]
     assert "intent" not in ledger._close_reserved()
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
+
+
+def test_set001_no_oid_reconciliation_keeps_reservation_for_live_cloid(tmp_path, monkeypatch):
+    ledger = c.ManualLedger(path=tmp_path / "p.json")
+    assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
+    cloid = "0x" + "2" * 32
+    result = {
+        "oid": "", "exchange_called": True, "exchange_response": {},
+        "timing": {"send_cloid": cloid},
+    }
+    requests = []
+
+    class FakeXnet:
+        def post_many(self, _fetcher, payloads, *_args):
+            requests.extend(payloads)
+            return [{
+                "ok": True,
+                "data": {"order": {"order": {"status": "open", "origSz": str(SIZE), "sz": str(SIZE)}}},
+            }]
+
+    monkeypatch.setattr(c, "_XNET", FakeXnet())
+    gateway = object.__new__(c.SenderGateway)
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), gateway._close_reservation_order_status)
+
+    assert requests[0]["type"] == "orderStatus" and requests[0]["oid"] == cloid
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
 def test_unknown_with_open_order_keeps_reservation(tmp_path):
