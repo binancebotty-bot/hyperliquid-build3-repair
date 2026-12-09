@@ -1,0 +1,34 @@
+PASS missing global_controls; auto_send_enabled=None
+PASS missing global_controls; auto_send_enabled=True
+PASS missing global_controls; auto_send_enabled=False
+PASS missing global_controls; auto_send_enabled='true'
+PASS global_controls without send_mode; auto_send_enabled=None
+PASS global_controls without send_mode; auto_send_enabled=True
+PASS global_controls without send_mode; auto_send_enabled=False
+PASS global_controls without send_mode; auto_send_enabled='true'
+PASS blank send_mode; auto_send_enabled=None
+PASS blank send_mode; auto_send_enabled=True
+PASS blank send_mode; auto_send_enabled=False
+PASS blank send_mode; auto_send_enabled='true'
+PASS null send_mode; auto_send_enabled=None
+PASS null send_mode; auto_send_enabled=True
+PASS null send_mode; auto_send_enabled=False
+PASS null send_mode; auto_send_enabled='true'
+PASS whitespace send_mode; auto_send_enabled=None
+PASS whitespace send_mode; auto_send_enabled=True
+PASS whitespace send_mode; auto_send_enabled=False
+PASS whitespace send_mode; auto_send_enabled='true'
+PASS invalid send_mode; auto_send_enabled=None
+PASS invalid send_mode; auto_send_enabled=True
+PASS invalid send_mode; auto_send_enabled=False
+PASS invalid send_mode; auto_send_enabled='true'
+PASS send_mode 'OFF'
+PASS send_mode 'ON'
+PASS send_mode 'CLOSE'
+PASS send_mode 'CLOSE ONLY'
+PASS send_mode 'close-only'
+PASS send_mode 'close_only'
+PASS send_mode 'close only'
+PASS send_mode 'on'
+PASS send_mode 'clo'
+TOTAL=33 FAILED=0

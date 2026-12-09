@@ -1,0 +1,16 @@
+test_later_entry_not_paused_by_429 (__main__.LaterEntryAfter429.test_later_entry_not_paused_by_429) ... ok
+test_rate_limit_recovery_waits_for_its_429_cooldown (__main__.LaterEntryAfter429.test_rate_limit_recovery_waits_for_its_429_cooldown) ... FAIL
+
+======================================================================
+FAIL: test_rate_limit_recovery_waits_for_its_429_cooldown (__main__.LaterEntryAfter429.test_rate_limit_recovery_waits_for_its_429_cooldown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\wigmore\AppData\Local\Temp\claude\s\342981004090\scratchpad\f8a3\_archive\hl_stage2\test_c18_429_no_pause.py", line 62, in test_rate_limit_recovery_waits_for_its_429_cooldown
+    self.assertIsNotNone(result)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+AssertionError: unexpectedly None
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.003s
+
+FAILED (failures=1)

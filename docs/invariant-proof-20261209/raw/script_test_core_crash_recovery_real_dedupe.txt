@@ -1,0 +1,9 @@
+test_close_crash_before_intent_recovers_close_once (__main__.CrashRecoveryRealDedupe.test_close_crash_before_intent_recovers_close_once) ... ok
+test_crash_after_intent_write_is_not_sent_twice (__main__.CrashRecoveryRealDedupe.test_crash_after_intent_write_is_not_sent_twice) ... ok
+test_crash_before_intent_write_recovers_entry_once (__main__.CrashRecoveryRealDedupe.test_crash_before_intent_write_recovers_entry_once) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.010s
+
+OK
+TOTAL=3 FAILED=0
