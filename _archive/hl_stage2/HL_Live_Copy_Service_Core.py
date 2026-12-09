@@ -6163,9 +6163,57 @@ class SenderGateway:
                                      if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
                                      and r.get("side") != fill.side
                                      and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts])
-        if not rows:
-            return []
-        return self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position", fill.leader_fill_id)
+            # 12-08 ruling: the leader's sleeve's resting reduce-only standing close is withdrawn by the same fill
+            standing = self._claim_standing_closes(wallet, key, fill.side, ts)
+        withdrawn = self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position", fill.leader_fill_id) if rows else []
+        if standing:
+            self._withdraw_standing_closes(standing, fill)
+        return withdrawn
+
+    def _claim_standing_closes(self, wallet: str, key: str, side: str, ts: int) -> List[Dict[str, Any]]:
+        """Under _resting_lock: standing closes for this leader's coin and side placed no later than the leader's fill.
+        Claimed (marked withdrawing) so no other path cancels or reuses the same close while it is being cancelled."""
+        claimed: List[Dict[str, Any]] = []
+        for sleeve_id, row in self._standing_closes.items():
+            if (normalise_wallet(row.get("wallet")) == wallet and canonical_coin_key(row.get("coin")) == key
+                    and row.get("side") == side and not row.get("withdrawing")
+                    and int(fnum(row.get("placed_ms"), 0)) <= ts):
+                row["withdrawing"] = True
+                claimed.append({**dict(row), "sleeve_id": sleeve_id})
+        return claimed
+
+    def _withdraw_standing_closes(self, claimed: List[Dict[str, Any]], fill: LeaderFill) -> None:
+        """Cancel each claimed standing close. A cancelled (or already gone) close is removed from the registry so its
+        remainder is no longer reserved; a failed cancel stays registered, unclaimed, and is reported for review."""
+        for row in claimed:
+            sleeve_id, oid = str(row.pop("sleeve_id")), str(row.get("oid"))
+            gone, error = False, ""
+            try:
+                exchange, sdk_coin = self._exchange_client_for_coin(str(row.get("coin")))
+                response = self._cancel_order(exchange, sdk_coin or str(row.get("sdk_coin")), oid)
+                statuses = ((response or {}).get("response", {}).get("data", {}).get("statuses", [])
+                            if isinstance(response, dict) else [])
+                first = statuses[0] if statuses else None
+                gone = first == "success" or (isinstance(first, dict) and bool(
+                    re.search(r"already canceled|filled|never placed", str(first.get("error", "")), re.I)))
+                if not gone:
+                    error = json.dumps(response, default=str)[:300]
+            except Exception as exc:
+                error = repr(exc)
+            with self._resting_lock:
+                live = self._standing_closes.get(sleeve_id)
+                if live is not None and str(live.get("oid")) == oid:
+                    if gone:
+                        self._standing_closes.pop(sleeve_id, None)
+                    else:
+                        live.pop("withdrawing", None)
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            if not gone:
+                self.audit.append_reconciliation(
+                    "LEADER_CLOSE", "STANDING_CLOSE_WITHDRAW_FAILED", leader_wallet=fill.leader_wallet,
+                    leader_fill_id=fill.leader_fill_id, intent_id=str(row.get("intent_id") or ""), coin=fill.coin,
+                    exchange_order_id=oid, action="WITHDRAW_FAILED_KEPT_FOR_RETRY",
+                    terminal_state="STANDING_CLOSE_WITHDRAW_FAILED", notes=error)
 
     def retry_pending_withdrawals(self) -> List[Dict[str, Any]]:
         """Each cycle: retry withdrawals that failed (the leader may never trade that coin again)."""

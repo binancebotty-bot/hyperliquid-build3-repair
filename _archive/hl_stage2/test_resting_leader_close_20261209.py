@@ -64,6 +64,42 @@ def main() -> None:
           ("BTC", str(CLOSE_OID)) in cancels and "sleeve-btc-leader" not in gw._standing_closes,
           f"cancels={cancels} standing_closes={sorted(gw._standing_closes)} withdrawn={len(withdrawn)}")
 
+    # RR2: the cancelled close's remainder is released: gone from the registry and from the persisted file
+    persisted = c.load_json(c.STANDING_CLOSES_FILE, {}) or {}
+    check("RR2_CANCELLED_REMAINDER_RELEASED", "sleeve-btc-leader" not in persisted and not gw._standing_closes,
+          str(persisted))
+
+    # RR3: a second leader close finds nothing left to cancel (no double cancel, no reservation left behind)
+    n_before = len(cancels)
+    gw.cancel_resting_entries_against(close)
+    check("RR3_SECOND_CLOSE_NO_DOUBLE_CANCEL", len(cancels) == n_before, str(cancels))
+
+    # RR4: a standing close on another coin, another leader, or placed after the fill survives
+    gw._standing_closes["eth"] = {"oid": 801, "coin": "ETH", "side": "SELL", "size": 1.0, "wallet": LEADER,
+                                  "placed_ms": c.utc_now_ms() - 1000, "reduce_only": True}
+    gw._standing_closes["other"] = {"oid": 802, "coin": "BTC", "side": "SELL", "size": 1.0, "wallet": "0x" + "e" * 40,
+                                    "placed_ms": c.utc_now_ms() - 1000, "reduce_only": True}
+    gw._standing_closes["later"] = {"oid": 803, "coin": "BTC", "side": "SELL", "size": 1.0, "wallet": LEADER,
+                                    "placed_ms": c.utc_now_ms() + 60000, "reduce_only": True}
+    n_before = len(cancels)
+    gw.cancel_resting_entries_against(close)
+    check("RR4_OTHER_COIN_LEADER_LATER_SURVIVE", len(cancels) == n_before and set(gw._standing_closes) == {"eth", "other", "later"},
+          str(sorted(gw._standing_closes)))
+
+    # RR5: a failed cancel keeps the close registered, unclaimed, and reports it; a retry then releases it
+    gw._standing_closes.clear()
+    gw._standing_closes["sleeve-fail"] = {"oid": 810, "coin": "BTC", "side": "SELL", "size": 1.0, "wallet": LEADER,
+                                          "placed_ms": c.utc_now_ms() - 1000, "reduce_only": True}
+    real_cancel = gw._cancel_order
+    gw._cancel_order = lambda exchange, sdk_coin, oid: {"response": {"data": {"statuses": [{"error": "network down"}]}}}
+    gw.cancel_resting_entries_against(close)
+    kept = gw._standing_closes.get("sleeve-fail", {})
+    check("RR5_FAILED_CANCEL_KEPT_UNCLAIMED", "sleeve-fail" in gw._standing_closes and not kept.get("withdrawing"),
+          str(kept))
+    gw._cancel_order = real_cancel
+    gw.cancel_resting_entries_against(close)
+    check("RR5_RETRY_RELEASES_REMAINDER", "sleeve-fail" not in gw._standing_closes)
+
     failed = [n for n, ok in RESULTS if not ok]
     print("RESULT::SUMMARY_%d_OF_%d_PASS" % (len(RESULTS) - len(failed), len(RESULTS)))
     sys.exit(1 if failed else 0)
