@@ -1614,9 +1614,18 @@ def audit_write_failure_count() -> int:
 
 
 def _csv_tail_needs_boundary(path: Path) -> bool:
-    raw = path.read_bytes()
-    if not raw:
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        if not size:
+            return False
+        fh.seek(-1, os.SEEK_END)
+        last_byte = fh.read(1)
+    if not last_byte:
         return False
+    if last_byte in (b"\n", b"\r"):
+        return False
+    raw = path.read_bytes()  # uncommon recovery path: inspect only after an unterminated tail
     try:
         text = raw.decode("utf-8-sig")
         rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
@@ -5407,7 +5416,7 @@ class SenderGateway:
         """The ONE physical exchange order call. Admission is paced at the wire boundary."""
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
-        is_close = lifecycle in {"EXIT", "REDUCE"}
+        is_close = str(lifecycle).upper() in {"EXIT", "REDUCE"}
         timing = timing if isinstance(timing, dict) else {}
         timing["_physical_order_called"] = False
         durable_attempt = intent is not None

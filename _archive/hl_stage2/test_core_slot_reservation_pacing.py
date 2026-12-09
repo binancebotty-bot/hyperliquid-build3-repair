@@ -158,6 +158,41 @@ class SlotReservationPacingTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.25, "close waited for the queued entry slot")
         self.assertEqual(len(exchange.calls), 2)
 
+    def test_pac006_exit_and_reduce_rank_ahead_of_queued_entry(self):
+        gap_ms = 350
+        gateway = sender_gateway()
+        gateway._exchange_order_condition = threading.Condition(gateway._exchange_order_lock)
+        gateway._exchange_order_waiters = []
+        gateway._exchange_order_sequence = 0
+        gateway._last_exchange_order_monotonic = time.monotonic()
+        exchange = FakeExchange()
+        errors = []
+
+        def entry():
+            try:
+                gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False, lifecycle="ENTRY")
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
+            worker = threading.Thread(target=entry)
+            worker.start()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                waiters = getattr(gateway, "_exchange_order_waiters", [])
+                if waiters and waiters[0][0] == 1:
+                    break
+                time.sleep(0.001)
+            self.assertTrue(waiters and waiters[0][0] == 1, "entry did not queue for its pacing slot")
+
+            gateway._place_order(exchange, "BTC", False, 2.0, 100.0, "Ioc", True, lifecycle="exit")
+            gateway._place_order(exchange, "BTC", False, 3.0, 100.0, "Ioc", True, lifecycle="reduce")
+            worker.join(timeout=2)
+
+        self.assertFalse(worker.is_alive(), "queued entry did not finish")
+        self.assertEqual(errors, [])
+        self.assertEqual([call[1][2] for call in exchange.calls], [2.0, 3.0, 1.0])
+
     def test_pac005_cancel_waiter_does_not_hold_slot_lock(self):
         gap_ms = 500
         gateway = sender_gateway()
