@@ -45,7 +45,9 @@ class Exchange:
     def __call__(self, exchange, coin, is_buy, size, price, tif, reduce_only, *a, **kw):
         self.orders.append({"coin": coin, "is_buy": is_buy, "size": size, "px": price,
                             "tif": tif, "reduce_only": reduce_only})
-        return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "mock-%d" % len(self.orders)}}]}}}
+        # totalSz matters: since 5764505a the parked balance leaves only on the CONFIRMED filled size.
+        return {"status": "ok", "response": {"data": {"statuses": [{"filled": {
+            "oid": "mock-%d" % len(self.orders), "totalSz": str(size), "avgPx": str(price)}}]}}}
 
 
 def world():
