@@ -1,6 +1,6 @@
-"""Plain-script runner: every 30 s reads the testnet audit files and writes watchdog_status.json. No Claude, no LLM.
+r"""Plain-script runner: every 30 s reads the testnet audit files and writes watchdog_status.json. No Claude, no LLM.
 
-Usage: python run_watchdog.py <audit_dir>
+Usage: C:\Users\wigmore\lanes\_py314\python.exe run_watchdog.py <audit_dir>
 Reads: exchange_account_snapshot.json, append_only/reconciliation.csv. Env: required names checked, values never read.
 """
 import csv
@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from engine_watchdog import build_status, check_all
+from launcher_pin import PINNED_ENV_FILE, LauncherPinError, validate_current_runtime
 
 # Names the launcher requires in the env file. HL_USER_WALLET is derived by the launcher, not read from the file.
 REQUIRED_ENV = {"HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -77,11 +78,17 @@ def write_once(audit_dir, now, env_file=None):
 
 
 def main(argv):
+    print(sys.version, flush=True)
     if len(argv) not in (2, 3):
         print("usage: run_watchdog.py <audit_dir> [env_file]", file=sys.stderr)
         return 2
     audit_dir = Path(argv[1])
-    env_file = argv[2] if len(argv) == 3 else None
+    env_file = Path(argv[2]) if len(argv) == 3 else PINNED_ENV_FILE
+    try:
+        validate_current_runtime(audit_dir, env_file)
+    except LauncherPinError as exc:
+        print(f"watchdog start refused: {exc}", file=sys.stderr)
+        return 2
     while True:
         write_once(audit_dir, dt.datetime.now(dt.timezone.utc), env_file)
         time.sleep(INTERVAL_SECONDS)
