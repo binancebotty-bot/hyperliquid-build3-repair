@@ -1,0 +1,23 @@
+canonical_id,requirement,in_restart_scope,prior_evidence_file,prior_tested_commit,exact_sha_f8a3e117_evidence,rerun_this_pass,result,blocker
+ENG-INV-01,One process,yes,certification/results/ENG-INV-01_one_process_t_25bebbc7.json; ENG-INV-01-02_..._43731b4f.json,1e311f1f02 (live engine); 43731b4f,none,no (harness 43731b4f not runnable: SyntaxError),BLOCKED,no exact-SHA run; harness broken on this SHA
+ENG-INV-02,Exactly one physical .order() call site,yes,certification/results/ENG-INV-02-06_single_order_site_census.json,621a06c2 (origin/main),none,no,BLOCKED,census not run at f8a3e117
+ENG-INV-03,No new dependency without Architect approval,yes,certification/results/ENG-INV-03-05_43731b4f.json; ENG-INV-03_baseline_fix_t_fd8c6306.json,43731b4f; 2a8faba34b,none,no,BLOCKED,no exact-SHA run
+ENG-INV-04,No new authoritative persistent trading-state store,yes,certification/results/review_ENG-INV-04_t_03123cb4.json,43731b4f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-05,No Build 4 control-plane/platform import,yes,certification/results/review_ENG-INV-05_t_03123cb4.json,43731b4f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-06,No new engine/runtime around Build 3,yes,certification/results/ENG-INV-02-06_single_order_site_census.json,621a06c2,none,no,BLOCKED,no exact-SHA run
+ENG-INV-07,Leader mutable state isolated by (wallet coin),yes,certification/results/ENG-INV-07-09_runtime_43731b4f1f19.json,43731b4f1f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-08,Startup/recovery truth includes all DEX scopes,yes,certification/results/ENG-INV-07-09_runtime_43731b4f1f19.json,43731b4f1f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-09,Exchange truth outranks local replay,yes,certification/results/ENG-INV-07-09_runtime_43731b4f1f19.json,43731b4f1f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-10,API ack is not settlement; fill/position verification on MASTER,yes,certification/results/ENG-INV-10-14_43731b4f.json,43731b4f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-11,MASTER and API signer distinct identities,yes,certification/results/ENG-INV-10-14_43731b4f.json,43731b4f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-12,Convergence moves toward desired; no blind flatten,yes,certification/results/ENG-INV-10-14_43731b4f.json,43731b4f,none,no,BLOCKED,no exact-SHA run
+ENG-INV-13,Restart truth from fresh snapshots; zero new trade authority,yes,certification/results/ENG-INV-10-14_43731b4f.json; RHC_RESIDUAL_2a269ad.json,43731b4f; 2a269ad226,none,no,BLOCKED,no exact-SHA run
+DONE-01,Build 3 source from provenance-verified baseline,yes,matrix note only (cea4beb),not verified,none,no,BLOCKED,no evidence file
+DONE-02,Fixed-per-fill sizing not authoritative; unit semantics,yes,certification/results/PRICING_fa9d9f55ff.json,fa9d9f55ff,none,no,BLOCKED,other SHA
+DONE-03,Multi-DEX leader/follower snapshot truth,yes,certification/results/ENG-INV-07-09_runtime_43731b4f1f19.json,43731b4f1f,none,no,BLOCKED,other SHA
+DONE-04,Restart/gap recovery without local replay,yes,certification/results/RHC_RESIDUAL_2a269ad.json,2a269ad226,none,no,BLOCKED,other SHA
+DONE-05,Repeated ADDs converge (testnet; soak-scope),no-soak-proof-deferred,none,none,none,no,BLOCKED,needs testnet run; not restart-gate
+DONE-06,Testnet settlement via MASTER userFills (soak-scope),no-soak-proof-deferred,certification/results/B3-TESTNET-ACCEPT.json,c3c56d4f (old),none,no,BLOCKED,needs testnet run; not restart-gate
+DONE-07,Pre-existing inventory preserved; one order site,yes,certification/results/ENG-INV-02-06_single_order_site_census.json,621a06c2,none,no,BLOCKED,other SHA
+DONE-08,UI/wallet/global/lifecycle controls tied to acceptance tests,yes,certification/results/WALLET_fa9d9f55ff.json; UI_fa9d9f55ff.json,fa9d9f55ff; fefc2b04,none,no,BLOCKED,other SHA
+DONE-09,Controller reviews exact final commit and evidence,yes,certification/results/DONE10_GATE_d829fce8ff.md,n/a,none,no,BLOCKED,controller review not done
