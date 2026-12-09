@@ -21,7 +21,9 @@ class DeliveryError(RuntimeError):
     pass
 
 
-def resolve_audit_dir(pointer_path=AUDIT_POINTER):
+def resolve_audit_dir(pointer_path=None):
+    if pointer_path is None:
+        pointer_path = AUDIT_POINTER
     pointed = Path(pointer_path).read_text(encoding="utf-8-sig").strip().splitlines()[0].strip()
     if not pointed:
         raise ValueError("CURRENT_AUDIT_DIR is empty")
