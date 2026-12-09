@@ -189,12 +189,12 @@ def scenario(name):
         emit("P2_MUTATION_ENABLED_AT_ANCHOR_IGNORED", not walked,
              "A_start_s_before_now=%s" % [(now - s) // 1000 for (_w, s, _e) in a])
     elif name == "R3":
-        # EXISTING cursor replays at ANY age: cursor 6 days back, the 3-day-old fill must be read.
-        core, calls = build(c, now, tmp, with_cursor_ms=now - 6 * DAY)
+        # EXISTING cursor replays at ANY age: cursor 10 days back, the 3-day-old fill must be read.
+        core, calls = build(c, now, tmp, with_cursor_ms=now - 10 * DAY)
         core.run_cycle(use_source_csv=False, poll_live=True)
         a = [x for x in calls if x[0] == LEADER_A]
         oldest = min((s for (_w, s, _e) in a), default=None)
-        emit("R3_EXISTING_CURSOR_REPLAYS_ANY_AGE", oldest is not None and oldest <= now - 6 * DAY + MIN,
+        emit("R3_EXISTING_CURSOR_REPLAYS_ANY_AGE", oldest is not None and oldest <= now - 10 * DAY + MIN,
              "oldest_start_days_ago=%s" % (round((now - oldest) / DAY, 3) if oldest else None))
 
 
