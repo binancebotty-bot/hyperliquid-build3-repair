@@ -1,0 +1,55 @@
+RESULT::A1_NO_ORDER_SENT_WHEN_INTENT_ROW_CANNOT_BE_WRITTEN_PASS
+RESULT::A2_FAILURE_CONTAINED_AT_THE_WORKER_BOUNDARY_PASS
+RESULT::A3_LOUD_RECORD_OF_THE_FAILURE_PASS
+RESULT::A4_CYCLE_KEEPS_WORKING_AFTER_THE_FAILURE_PASS
+RESULT::A5_WHOLE_DISK_FULL_CANNOT_KILL_THE_WORKER_PASS
+RESULT::B1_NO_EXCHANGE_CALL_WHEN_PENDING_ROW_CANNOT_BE_WRITTEN_PASS
+RESULT::B2_FAIL_CLOSED_STATUS_RETURNED_PASS
+OBSERVE::B3 exchange_calls=1 raised=OSError(28, 'No space left on device') status=None rows_for_intent=1
+RESULT::B3_FINAL_ROW_WRITE_FAILURE_STILL_SENDS_THE_ORDER_ONCE_AND_KEEPS_IT_NAMED_PASS
+RESULT::B3B_THE_PRODUCTION_SEND_CALLER_CONTAINS_THE_FINAL_ROW_FAILURE_PASS
+OBSERVE::B4 exchange_calls=0 raised=None
+RESULT::B4_WHOLE_DISK_FULL_DOES_NOT_ESCAPE_THE_WORKER_PASS
+OBSERVE::C2 send_if_allowed raised after the lost reconciliation row: OSError(28, 'No space left on device')
+RESULT::C1_THE_ORDER_WAS_REALLY_ATTEMPTED_BEFORE_THE_FAILURE_PASS
+RESULT::C2A_THE_PRODUCTION_SEND_CALLER_CONTAINS_THE_LOST_RECONCILIATION_ROW_PASS
+RESULT::C3_THE_SENT_ORDER_IS_ENGINE_OWNED_AND_ITS_CLOID_IS_DETERMINISTIC_PASS
+OBSERVE::C4 integrity status=RED audit_write counts={'audit_write_failures': 10}
+RESULT::C4_THE_LOST_RECONCILIATION_ROW_IS_COUNTED_IN_THE_INTEGRITY_STATUS_PASS
+RESULT::D1_JSON_WRITE_FAILURE_IS_RECORDED_PASS
+RESULT::D3_NEXT_CALL_STILL_RUNS_AFTER_A_JSON_WRITE_FAILURE_PASS
+RESULT::D2_THE_PER_CYCLE_CALLER_CONTAINS_THE_INTEGRITY_WRITE_SUBMISSION_PASS
+RESULT::D4_STATE_WRITE_CANNOT_KILL_THE_CYCLE_PASS
+RESULT::D4B_SERVICE_STATE_PUBLISHED_WITH_MISSING_BUDGET_PASS
+RESULT::D4B_SERVICE_STATE_PUBLISHED_WITH_INVALID_BUDGET_PASS
+RESULT::D4B_SERVICE_STATE_PUBLISHED_WITH_NAN_BUDGET_PASS
+RESULT::D4C_STATUS_WRITE_DOES_NOT_BLOCK_ON_RUNTIME_LOCK_PASS
+RESULT::D4D_RUN_CYCLE_REPORTS_STATE_FAILURE_THROUGH_PUBLIC_INTERFACE_PASS
+RESULT::D4E_STATUS_WORKERS_DRAIN_ON_NORMAL_PROCESS_EXIT_PASS
+RESULT::D4F_STATUS_WORKER_SHUTDOWN_HAS_ONE_BOUNDED_DEADLINE_PASS
+RESULT::D5_THE_ENGINE_LOOP_CANNOT_EXIT_ON_A_RUN_CYCLE_FAILURE_PASS
+RESULT::E1_SHORT_CSV_WRITE_IS_NOT_SILENTLY_PUBLISHED_PASS
+RESULT::E2_SHORT_JSON_WRITE_IS_NOT_SILENTLY_PUBLISHED_PASS
+RESULT::E3_FAILED_JSON_WRITE_LEAVES_NO_ORPHAN_TMP_PASS
+TOTAL=29 FAILED=0
+
+--- STDERR ---
+[audit_write_failure] order_intents.csv: OSError(28, 'No space left on device')
+[audit_write_failure] errors.csv: OSError(28, 'No space left on device')
+[log_error:process_leader_fill] OSError(28, 'No space left on device') (error log write failed: OSError(28, 'No space left on device'))
+[audit_write_failure] reconciliation.csv: OSError(28, 'No space left on device')
+[audit_write_failure] errors.csv: OSError(28, 'No space left on device')
+[log_error:process_leader_fill_terminal] OSError(28, 'No space left on device') (error log write failed: OSError(28, 'No space left on device'))
+[audit_write_failure] send_attempts.csv: OSError(28, 'No space left on device')
+[audit_write_failure] order_intents.csv: OSError(28, 'No space left on device')
+[audit_write_failure] errors.csv: OSError(28, 'No space left on device')
+[log_error:process_leader_fill] OSError(28, 'No space left on device') (error log write failed: OSError(28, 'No space left on device'))
+[audit_write_failure] reconciliation.csv: OSError(28, 'No space left on device')
+[audit_write_failure] errors.csv: OSError(28, 'No space left on device')
+[log_error:process_leader_fill_terminal] OSError(28, 'No space left on device') (error log write failed: OSError(28, 'No space left on device'))
+[audit_write_failure] reconciliation.csv: OSError(28, 'No space left on device')
+[audit_write_failure] live_integrity_status.json: OSError(28, 'No space left on device')
+[status_write_failure:live-service-state] OSError
+[audit_write_failure] short.csv: OSError('short audit append: wrote 45 of 90 bytes')
+[audit_write_failure] short.json: OSError('short audit json write: 43 of 87 chars')
+[audit_write_failure] orphan.json: OSError(28, 'No space left on device')
