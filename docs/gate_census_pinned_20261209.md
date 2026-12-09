@@ -1,24 +1,41 @@
 # Core gate census pinned to `f8a3e117`
 
-**Pin:** `f8a3e117b95d82fafaad6fcfd33cfa8846f7cd65`  
-**Source:** `_archive/hl_stage2/HL_Live_Copy_Service_Core.py`  
-**Branch:** `docs/gate-census-pinned-20261209`  
+**Pin:** `f8a3e117b95d82fafaad6fcfd33cfa8846f7cd65`
+
+**Source:** [`_archive/hl_stage2/HL_Live_Copy_Service_Core.py`](../_archive/hl_stage2/HL_Live_Copy_Service_Core.py)
+
+**Branch target:** `docs/gate-census-pinned-20261209`
+
 **Rows:** [`gate_census_pinned_20261209.csv`](gate_census_pinned_20261209.csv)
 
-The CSV inventories Core's conditional pre-send, close, replay, booking, and cycle-entry gate/block reasons. Each row gives source line(s), whether the code can emit the reason, the invariant it enforces (or `none`), and a disposition. Related statuses from one decision path are grouped in a row. `Yes` means the code path can emit the status when its condition occurs; it does not claim that the condition occurred during this review.
+The CSV now records the controlling source site, condition, affected lifecycle, named invariant, ruling, and disposition. Semicolon-separated source sites from the prior census are split into separate rows. Statuses distinguish retained controls, booking evidence, alert-only behavior, removal candidates, and unresolved ownership.
 
-## Findings
+## Added sites
 
-The send path checks intent and replay freshness, readable settings, the master-send state, entry-only policy, pending-close and close-fault state, one-sided books, ownership evidence, liquidation parity, pending-exit reservation, supported symbol and sender state, price and sizing, order caps, and final wire validity. Core also records holds and retry reasons when a safely ownable close is below lot/notional minimum or entry truth is temporarily unreadable.
+The seven omitted gate sites are now present independently:
 
-Close and booking review confirmed that ownership refusals for closes are placed in the owed-close queue (`_hold_close_no_ownership`, lines 6400-6417); the pre-send ownership gate requires matching ledger, exchange, and wallet-sleeve evidence (6419-6494); close wire planning caps to fill-proven/current sleeve size and exchange position (7136-7198); and copy-fill booking retains real fill evidence while recording an ownership breach (10376-10390). Sub-lot and sub-minimum closes remain deferred only when they can be safely owned (9225-9263, 9491-9525). These paths protect ownership, preserve owed work and durable evidence, and prevent duplicate or oversized closes.
+| Source site | Gate | Invariant |
+| --- | --- | --- |
+| 5346–5347 | `MAINNET_FOLLOWER_NOT_CONFIRMED` | ENG-INV-14 |
+| 5358–5363 | Master send switch and close-only mode | ORD-001; UI-WALLET-005 |
+| 12552–12554 | `PRE_START_HISTORY_SILENT` | ENG-INV-13 |
+| 12682–12688 | `PRE_CUTOVER_NOT_SENT` | ENG-INV-13 |
+| 8282–8292 | Final per-order notional cap | RISK-004 |
+| 8293–8298 | Dynamic `_validate_final_wire_order` refusal | ORD-001; RISK-004 |
+| 5670–5674 | Unreadable startup send/reconciliation audit | ORD-006; ENG-013; SET-005 |
 
-Cycle reasons `SENDER_KEY_NOT_VALID`, `WS_FEED_STALE`, `COPY_POLL_STALE`, `UNRECONCILED_FILLED_SENDS`, `TOO_MANY_ACTIVE_WALLETS`, `DAILY_LOSS_UNREADABLE`, and `SCOPE_SWEEP_PENDING` pass through the alert-only override when `HL_LIVE_GATES_ALERT_ONLY` is true (default true), producing `GATE_WOULD_BLOCK` while entries proceed. Those fail-open rows are **NEEDS-OWNER**. `DAILY_LOSS_LIMIT_REACHED` and `BUILDER_DEX_LIST_UNAVAILABLE` remain hard entry stops and are **KEEP**. Other enumerated send, ownership, dedupe, close, replay, and wire guards are **KEEP** because their code paths enforce a stated safety, authority, ownership, duplicate-prevention, or durable-evidence invariant.
+The first `COPY_ACCOUNT_BASELINE` at 13155–13158 is also listed as **BOOKING** evidence under ENG-008. It baselines historical fills without ledger mutation or trade authority; it is not counted as an additional gate.
 
-No row is marked **DELETE**: review of the send, close, and booking paths found no gate that can be safely removed without weakening an identified invariant. Consequently, all `safe_to_remove_loc` cells are `none`; there is no engine LOC proposed for removal. This census changes documentation only.
+## Close and ownership ruling
+
+The close size invariant is the Dec. 7 owned-sleeve rule. The exact ownership primitive is `SenderGateway._sleeve_now(intent)`, which reads `ManualLedger.sleeve(wallet, coin)["signed_size"]`; `SenderGateway._cap_close_wire_size` then subtracts standing-close size and reserves remaining capacity through `ManualLedger.reserve_close(sleeve_id, intent_id, size, available)`. The retained rule is sleeve cap only.
+
+The aggregate exchange-flat branch at 7163–7179 is listed separately as a **REMOVE-CANDIDATE** because it vetoes an owned close when opposing sleeves net to zero and clears owed work based on that aggregate flat result. The Dec. 7 owned-sleeve ruling supersedes that veto. The source still contains the branch; this census records the conflict and the exact candidate scope without changing Core.
+
+When exchange net remains unknown after the re-read (7156–7162), the path does not clear owed state. Unknown exchange truth is not flat proof. The ownership refusal rows also distinguish branches that call `_hold_close_no_ownership` from proof and sign-conflict refusals that do not; that helper's writes are best-effort and are not described here as durable evidence.
 
 ## Evidence and limits
 
-The cached `graphify-out/GRAPH_REPORT.md` was consulted first. It was built from `81c394bd`, so it was used for navigation only. `graphify query gate` and `graphify explain HL_Live_Copy_Service_Core` were run with the available Python 3.14 interpreter; the graph data does not contain a Core entry for this checkout. All dispositions and source lines were checked against the pinned Core source at `f8a3e117`.
+The graphify cache is stale for this source pin, and no Graphify query/explain tool was available in this session. I used targeted reads of the pinned source around each recorded site. The added test checks that the seven omitted gates remain separate and named, that baseline booking is not mislabeled as a gate, and that the close cap, aggregate-flat conflict, exact ownership primitive, and unknown-net owed rule stay distinct.
 
-The checkout HEAD was `f8a3e117b95d82fafaad6fcfd33cfa8846f7cd65`. No engine code, `CONTROL_STATE.json`, keys, live configuration, or runtime state was changed. No mainnet access, restart, deployment, or GitHub issue post was performed. Pytest verification and commit/push results are reported with the task completion record.
+This is a documentation census plus a regression test; it does not change engine behavior. In particular, the aggregate-flat source branch remains a separately identified removal candidate for the owning code change. No live engine, UI, wallet, exchange/order endpoint, or runtime account was accessed.
