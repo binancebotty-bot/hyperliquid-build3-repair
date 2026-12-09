@@ -293,12 +293,7 @@ def test_health_002_last_master_truth_age_is_visible_in_service_state(tmp_path):
 
 
 def test_health_002_stale_follower_truth_blocks_sizing(tmp_path, monkeypatch):
-    """HEALTH-002 invariant: stale MASTER truth blocks sizing.
-
-    Red-first: the cycle detects COPY_POLL_STALE but the default
-    HL_LIVE_GATES_ALERT_ONLY=1 downgrades it to a GATE_WOULD_BLOCK alert, so the
-    entry block reason is cleared and sizing is not actually blocked.
-    """
+    """HEALTH-002 invariant: stale MASTER truth blocks new OPEN sizing."""
     _setup_engine_paths(tmp_path)
     monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
     monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "1")
@@ -312,6 +307,10 @@ def test_health_002_stale_follower_truth_blocks_sizing(tmp_path, monkeypatch):
     )
     engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
     core = _new_core()
+    open_fill = engine.LeaderFill(
+        "health-002-open", wallet, "BTC", "BUY", 100.0, 1.0,
+        engine.utc_now_ms(), "WS_CAPTURED",
+    )
     try:
         core.run_cycle(
             use_source_csv=False,
@@ -320,18 +319,15 @@ def test_health_002_stale_follower_truth_blocks_sizing(tmp_path, monkeypatch):
             reconcile_exchange=False,
         )
         reason = core._entry_sends_blocked_reason
-        alerts = [
-            r.get("status")
-            for r in engine.read_csv_rows(engine.RECONCILIATION_CSV)
-            if r.get("event") == "GATE_WOULD_BLOCK"
-        ]
+        open_sizing_blocked = core.intent_builder.blocked_locally(open_fill, reason)
     finally:
         core.stop()
 
     assert reason == "COPY_POLL_STALE", (
-        f"HEALTH-002: stale MASTER truth must block sizing with COPY_POLL_STALE; got {reason!r}. "
-        f"Engine detected it (GATE_WOULD_BLOCK statuses={alerts}) but treats cycle gates as "
-        f"alert-only (HL_LIVE_GATES_ALERT_ONLY default=1), so entries proceed."
+        f"HEALTH-002: stale MASTER truth must block sizing with COPY_POLL_STALE; got {reason!r}"
+    )
+    assert open_sizing_blocked is True, (
+        "HEALTH-002: a no-cap ENTRY must remain locally blocked when MASTER truth is stale"
     )
 
 
@@ -345,10 +341,13 @@ def test_health_002_fresh_follower_truth_does_not_block_sizing(tmp_path, monkeyp
     engine.atomic_write_json(
         engine.CORE_RUNTIME_STATE_FILE,
         {
-            "last_copy_poll_ms": engine.utc_now_ms(),
+            "last_copy_poll_ms": engine.utc_now_ms() - 120000,
         },
     )
-    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": engine.utc_now_ms()},
+    )
     core = _new_core()
     try:
         core.run_cycle(

@@ -13381,10 +13381,10 @@ class LiveCopyCore:
             _builder_block = self._builder_dex_list_block()
             if _builder_block:
                 _block = _builder_block
-            # Boss rule 16 Oct (decision card, testnet): nothing that was not in the two-month engine blocks an entry. A cycle
-            # gate (feed stale, poll stale, unreconciled sends, wallet slots, sweep, unreadable P&L, rejected key) is an ALERT:
-            # one GATE_WOULD_BLOCK row, the entry proceeds. The daily loss LIMIT the operator sets stays a hard stop (old build).
-            if _block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE"} and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True):
+            # Boss rule 16 Oct (decision card, testnet): cycle status gates are alerts, except stale MASTER copy truth
+            # remains an ENTRY/ADD guard. The daily loss limit and unknown builder scope also remain hard stops.
+            if (_block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE", "COPY_POLL_STALE"}
+                    and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True)):
                 self._gate_would_block(_block)
                 _block = ""
             self._entry_sends_blocked_reason = _block
