@@ -1,40 +1,40 @@
 | gate | fires | invariant / ruling | verdict |
 |---|---:|---|---|
-| `SYMBOL_UNAVAILABLE` | 1013 | R13 named skip: coin not on follower network | **KEEP** |
-| `ENTRY_ALLOWED` | 417 | R13 scope: decision after all gates | **KEEP** |
-| `SEND_NOT_ATTEMPTED_NO_MANUAL_POSITION` | 323 | R9 sleeve ownership | **KEEP** |
-| `EXIT_RECOVERY_REQUIRED` | 178 | R5 closes never blocked | **KEEP** |
-| `EXIT_ALLOWED` | 129 | R5 closes never blocked | **KEEP** |
-| `FILLED_AWAITING_COPY_POLL` | 74 | R21 replay | **KEEP** |
-| `ORDER_FILLED` | 74 | R21 replay | **KEEP** |
-| `COPY_FILL_UNMATCHED` | 26 | R21 replay | **KEEP** |
-| `PENDING_CLOSE_DEFERRED` | 20 | R5 closes never blocked | **KEEP** |
-| `EXIT_RECOVERY_ACTIVE` | 11 | R5 closes never blocked | **KEEP** |
-| `SEND_BLOCKED_RISK` | 8 | R23 no mainnet / risk | **KEEP** |
-| `HELD_UNTIL_SENT` | 5 | R21 replay: every fill ends terminal | **KEEP** |
-| `ADD_ALLOWED` | 0 | R13 scope | **KEEP** |
-| `ALERT_ONLY_ENTRIES_PROCEED` | 0 | R21 replay: alert, never block entries | **KEEP** |
+| `SYMBOL_UNAVAILABLE` | 1013 | R13 named skip: coin not on follower network | **KEEP (veto)** |
+| `ENTRY_ALLOWED` | 417 | R13 scope: decision after all gates | **KEEP (veto)** |
+| `SEND_NOT_ATTEMPTED_NO_MANUAL_POSITION` | 323 | R9 sleeve ownership | **KEEP (veto)** |
+| `EXIT_RECOVERY_REQUIRED` | 178 | R5 closes never blocked | **KEEP (veto)** |
+| `EXIT_ALLOWED` | 129 | R5 closes never blocked | **KEEP (veto)** |
+| `FILLED_AWAITING_COPY_POLL` | 74 | R21 replay | **KEEP (veto)** |
+| `ORDER_FILLED` | 74 | R21 replay | **KEEP (veto)** |
+| `COPY_FILL_UNMATCHED` | 26 | R21 replay | **KEEP (veto)** |
+| `PENDING_CLOSE_DEFERRED` | 20 | R5 closes never blocked | **KEEP (veto)** |
+| `EXIT_RECOVERY_ACTIVE` | 11 | R5 closes never blocked | **KEEP (veto)** |
+| `SEND_BLOCKED_RISK` | 8 | R23 no mainnet / risk | **KEEP (veto)** |
+| `HELD_UNTIL_SENT` | 5 | R21 replay: every fill ends terminal | **KEEP (veto)** |
+| `ADD_ALLOWED` | 0 | R13 scope | **KEEP (veto)** |
+| `ALERT_ONLY_ENTRIES_PROCEED` | 0 | R21 replay: alert, never block entries | **KEEP (veto)** |
 | `ARCHIVED_STALE_RESIDUAL_ACTIVE_MANUAL_MATCHES_EXCHANGE` | 0 | none - nothing names it | **DELETE** |
-| `BELOW_SYMBOL_MIN_EXCEEDS_COPY_NOTIONAL` | 0 | R21 named skip | **KEEP** |
-| `BELOW_SYMBOL_MIN_EXCEEDS_MAX_ORDER` | 0 | R21 named skip | **KEEP** |
-| `BLOCKED_DUPLICATE_DEDUPE_STORE` | 0 | none - nothing names it | **DELETE** |
-| `BLOCKED_NO_TERMINAL_RECORDED` | 0 | none - nothing names it | **DELETE** |
-| `BLOCKED_PROCESS_EXCEPTION` | 0 | none - nothing names it | **DELETE** |
-| `BLOCKED_SEND_UNCLASSIFIED` | 0 | none - nothing names it | **DELETE** |
+| `BELOW_SYMBOL_MIN_EXCEEDS_COPY_NOTIONAL` | 0 | R21 named skip | **KEEP (veto)** |
+| `BELOW_SYMBOL_MIN_EXCEEDS_MAX_ORDER` | 0 | R21 named skip | **KEEP (veto)** |
+| `BLOCKED_DUPLICATE_DEDUPE_STORE` | 0 | BOOKING: duplicate fill guard prevents a double-send | **KEEP (booking)** |
+| `BLOCKED_NO_TERMINAL_RECORDED` | 0 | BOOKING: an unrecorded send block is booked | **KEEP (booking)** |
+| `BLOCKED_PROCESS_EXCEPTION` | 0 | BOOKING: an exception is always booked | **KEEP (booking)** |
+| `BLOCKED_SEND_UNCLASSIFIED` | 0 | BOOKING: loud-failure fallback when a send cannot be classified | **KEEP (booking)** |
 | `CATCHUP_NET_ZERO` | 0 | none - nothing names it | **DELETE** |
-| `CLOSE_FAULT` | 0 | R5 closes never blocked | **KEEP** |
-| `CLOSE_RETRY_CONSUMED` | 0 | R5 closes never blocked | **KEEP** |
-| `CLOSE_RETRY_SENT` | 0 | R5 closes never blocked | **KEEP** |
-| `COPY_ACCOUNT_BASELINE` | 0 | none - nothing names it | **DELETE** |
+| `CLOSE_FAULT` | 0 | R5 closes never blocked | **KEEP (veto)** |
+| `CLOSE_RETRY_CONSUMED` | 0 | R5 closes never blocked | **KEEP (veto)** |
+| `CLOSE_RETRY_SENT` | 0 | R5 closes never blocked | **KEEP (veto)** |
+| `COPY_ACCOUNT_BASELINE` | 0 | BOOKING: baseline of pre-existing follower fills | **KEEP (booking)** |
 | `COPY_ACCOUNT_BASELINED` | 0 | none - nothing names it | **DELETE** |
-| `CRITICAL_CLOSE_RESTING_TOO_LONG` | 0 | R8 refused close rests at leader price | **KEEP** |
-| `DUST_BELOW_MIN_NOTIONAL` | 0 | R19 dust rule | **KEEP** |
-| `ENGINE_CLOSE_RETRY_REQUIRED` | 0 | R5 closes never blocked | **KEEP** |
+| `CRITICAL_CLOSE_RESTING_TOO_LONG` | 0 | R8 refused close rests at leader price | **KEEP (veto)** |
+| `DUST_BELOW_MIN_NOTIONAL` | 0 | R19 dust rule | **KEEP (veto)** |
+| `ENGINE_CLOSE_RETRY_REQUIRED` | 0 | R5 closes never blocked | **KEEP (veto)** |
 | `ENTRY_ADD_RATE_LIMIT_RECOVERY_EXPIRED` | 0 | none - nothing names it | **DELETE** |
 | `ENTRY_ADD_RATE_LIMIT_RECOVERY_FAILED` | 0 | none - nothing names it | **DELETE** |
 | `ENTRY_ADD_RECOVERY_RESTING_AWAITING_COPY_POLL` | 0 | none - nothing names it | **DELETE** |
 | `ENTRY_BLOCKED_` | 0 | none - nothing names it | **DELETE** |
-| `ENTRY_BLOCKED_RISK` | 0 | R23 no mainnet / risk | **KEEP** |
+| `ENTRY_BLOCKED_RISK` | 0 | R23 no mainnet / risk | **KEEP (veto)** |
 | `ENTRY_FILLED_AFTER_LEADER_REDUCED` | 0 | none - nothing names it | **DELETE** |
 | `ENTRY_RECOVERY_SAFETY_BLOCK` | 0 | none - nothing names it | **DELETE** |
 | `EXCHANGE_FLAT` | 0 | none - nothing names it | **DELETE** |
@@ -59,7 +59,7 @@
 | `LIQUIDATION_APPLIED` | 0 | none - nothing names it | **DELETE** |
 | `LIQUIDATION_NOT_APPLIED` | 0 | none - nothing names it | **DELETE** |
 | `LIQUIDITY_READ_FAILURE` | 0 | none - nothing names it | **DELETE** |
-| `MANUAL_EXIT_RECOVERY_REQUIRED` | 0 | R5 closes never blocked | **KEEP** |
+| `MANUAL_EXIT_RECOVERY_REQUIRED` | 0 | R5 closes never blocked | **KEEP (veto)** |
 | `MANUAL_REQUIRED_ONLY_IF_UNSAFE` | 0 | none - nothing names it | **DELETE** |
 | `MANUAL_REVIEW` | 0 | none - nothing names it | **DELETE** |
 | `MANUAL_REVIEW_CANCEL_RESTING_ENTRY_ON_STOP` | 0 | none - nothing names it | **DELETE** |
@@ -72,7 +72,7 @@
 | `MASTER_REAL_ORDERS_OFF` | 0 | none - nothing names it | **DELETE** |
 | `MERGED_INTO_HEAD_COPY` | 0 | none - nothing names it | **DELETE** |
 | `MISSED_ENTRY_ALREADY_RESTING` | 0 | none - nothing names it | **DELETE** |
-| `MISSED_ENTRY_LEADER_ALREADY_CLOSED` | 0 | R15 missed entry: rest at leader price | **KEEP** |
+| `MISSED_ENTRY_LEADER_ALREADY_CLOSED` | 0 | R15 missed entry: rest at leader price | **KEEP (veto)** |
 | `MISSED_ENTRY_LEADER_ALREADY_REDUCED` | 0 | none - nothing names it | **DELETE** |
 | `NO_ACTION_CATCHUP_NET_ZERO` | 0 | none - nothing names it | **DELETE** |
 | `NO_ACTION_LEADER_ALREADY_FLAT` | 0 | none - nothing names it | **DELETE** |
@@ -94,7 +94,7 @@
 | `PRE_CUTOVER_NOT_SENT` | 0 | none - nothing names it | **DELETE** |
 | `PRICE_SANITY_REJECTED` | 0 | none - nothing names it | **DELETE** |
 | `QUEUED_NOT_LOST` | 0 | none - nothing names it | **DELETE** |
-| `REDUCE_ALLOWED` | 0 | R6 close beats entry | **KEEP** |
+| `REDUCE_ALLOWED` | 0 | R6 close beats entry | **KEEP (veto)** |
 | `RELEASE_SEND_EXCEPTION` | 0 | none - nothing names it | **DELETE** |
 | `REPLAY_DEFERRED_PAST_LIMIT_ALERT` | 0 | none - nothing names it | **DELETE** |
 | `REPLAY_DEFERRED_PROCESS_EXCEPTION` | 0 | none - nothing names it | **DELETE** |
@@ -109,7 +109,7 @@
 | `SENDER_KEY_NOT_VALID` | 0 | none - nothing names it | **DELETE** |
 | `SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK` | 0 | none - nothing names it | **DELETE** |
 | `SEND_ABANDONED_BY_RESTART` | 0 | none - nothing names it | **DELETE** |
-| `SEND_ALLOWED` | 0 | R13 scope | **KEEP** |
+| `SEND_ALLOWED` | 0 | R13 scope | **KEEP (veto)** |
 | `SEND_NOT_ATTEMPTED_CLOSE_AT_TARGET` | 0 | none - nothing names it | **DELETE** |
 | `SEND_NOT_ATTEMPTED_RISK_BLOCKED` | 0 | none - nothing names it | **DELETE** |
 | `SEND_NOT_ATTEMPTED_SDK_UNAVAILABLE` | 0 | none - nothing names it | **DELETE** |
