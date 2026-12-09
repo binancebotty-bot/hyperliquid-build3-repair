@@ -36,6 +36,14 @@ def _read_reconciliation(audit_dir):
         return []
 
 
+def _read_previous_alerts(audit_dir):
+    try:
+        alerts = json.loads((audit_dir / "watchdog_status.json").read_text(encoding="utf-8")).get("alerts")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    return set(alert for alert in alerts if isinstance(alert, str)) if isinstance(alerts, list) else set()
+
+
 def read_env_values(env_file):
     """Name -> value from the env file. Values stay in memory only; never printed or stored."""
     values = {}
@@ -55,8 +63,9 @@ def env_alerts(values):
     return alerts
 
 
-def write_once(audit_dir, now, env_file=None):
+def write_once(audit_dir, now, env_file=None, alert_sender=None):
     """Compute the checks and write watchdog_status.json atomically. A missing audit or env file is a red alert."""
+    previous_alerts = _read_previous_alerts(audit_dir)
     rows = _read_reconciliation(audit_dir)
     send_rows = [r for r in rows if r.get("terminal_state")]
     try:
@@ -74,6 +83,9 @@ def write_once(audit_dir, now, env_file=None):
     tmp = audit_dir / "watchdog_status.json.tmp"
     tmp.write_text(json.dumps(build_status(alerts, now)), encoding="utf-8")
     os.replace(tmp, audit_dir / "watchdog_status.json")
+    new_alerts = sorted(set(alerts) - previous_alerts)
+    if new_alerts and alert_sender is not None:
+        alert_sender("Engine watchdog RED: " + "; ".join(new_alerts))
 
 
 def main(argv):
