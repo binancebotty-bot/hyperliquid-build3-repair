@@ -13451,9 +13451,14 @@ class LiveCopyCore:
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = (_cursor - LEADER_POLL_OVERLAP_MS if _cursor > 0
-                              else max(0, self.cfg.enabled_at_ms(w) - POLL_OVERLAP_MS))
-                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
+                    if _cursor <= 0:
+                        # PRISTINE (SEED-FIX-B): no persisted cursor for this leader. Seed it at engine time,
+                        # persist it with this cycle's cursor write, and read NO history: fills before this
+                        # moment are never copied (enabled_at is not a backfill anchor).
+                        _cursor_updates[w] = now
+                        continue
+                    _start = _cursor - LEADER_POLL_OVERLAP_MS
+                    if _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
                             action='MANUAL_REVIEW_UNBOUNDED_REPLAY', terminal_state='LEADER_HISTORY_GAP',

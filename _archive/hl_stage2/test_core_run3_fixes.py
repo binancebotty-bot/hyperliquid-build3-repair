@@ -117,6 +117,11 @@ def main() -> None:
         core._idem_accepted.add(f.leader_fill_id)
     new = [fill("BUY", coin="BTC"), fill("SELL", coin="BTC"), fill("BUY", coin="ETH")]
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: ((seen_before + new) if w == A else [], "POLL_OK")
+    # SEED-FIX-B fixture: a pristine leader (no persisted cursor) now seeds its cursor at engine time and reads
+    # no history, so this dispatch test needs a persisted cursor to poll at all. Assertions unchanged.
+    _st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+    _st["last_leader_poll_cursor_ms"] = {A: c.utc_now_ms() - 60000}
+    c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, _st)
     summary = core.run_cycle(use_source_csv=False, poll_live=True)
     check("K2_REPEAT_FILLS_DROPPED_BEFORE_PROCESSING", summary.leader_fills_deduped == 500
           and [h[0] for h in handled] == [f.leader_fill_id for f in new], f"{summary.leader_fills_deduped} {handled}")

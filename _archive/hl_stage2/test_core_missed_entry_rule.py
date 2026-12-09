@@ -337,6 +337,11 @@ def main() -> None:
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
         LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000,
                  "enabled_at_ms": old - 1000}}})
+    # SEED-FIX-B fixture: a pristine leader now reads no history. Persist a cursor just before the old fills
+    # so this test still exercises the closed-late skip in the cycle. Assertions unchanged.
+    _st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+    _st["last_leader_poll_cursor_ms"] = {LEADER: old - 1000}
+    c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, _st)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     handled = []
     core._process_leader_fill = lambda f, summary=None, block="": handled.append(f.leader_fill_id) or (False, "T", None)
