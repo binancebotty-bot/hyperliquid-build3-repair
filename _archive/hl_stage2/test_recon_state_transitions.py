@@ -119,6 +119,13 @@ def main():
     check("TRANSITION_NOT_SUPPRESSED_AFTER_RACE", after_e == before_e + 1, {"before": before_e, "after": after_e,
                                                                            "wrote": other, "last": last_in_file})
 
+    # TWO COINS, ONE INTENT: a gate row is a statement about one coin, so the second must not vanish behind the first.
+    w4 = core.AuditLogWriter()
+    before_coin = len(rows())
+    w4.append_reconciliation("OWNERSHIP_GATE", ST, intent_id="intent-F", coin="BTC", terminal_state=ST)
+    w4.append_reconciliation("OWNERSHIP_GATE", ST, intent_id="intent-F", coin="ETH", terminal_state=ST)
+    check("DIFFERENT_COIN_IS_A_DIFFERENT_FACT", len(rows()) - before_coin == 2, len(rows()) - before_coin)
+
     print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
     return 1 if R.count(False) else 0
 

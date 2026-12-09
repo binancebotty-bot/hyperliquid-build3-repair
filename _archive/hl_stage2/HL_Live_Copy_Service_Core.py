@@ -4335,8 +4335,10 @@ _RECON_STATE_LOCK = threading.Lock()
 
 def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
     """Identity of a reconciliation STATE: (intent_id, event, status, terminal_state)."""
+    # coin is part of the identity as well: a gate row is a statement about one coin, and keying on the intent alone
+    # would silently drop a second coin if one intent could ever produce two.
     return (str(kwargs.get("intent_id") or ""), str(event), str(status),
-            str(kwargs.get("terminal_state") or status))
+            str(kwargs.get("terminal_state") or status), str(canonical_coin_key(kwargs.get("coin") or "")))
 
 
 class _ReconGuard:
