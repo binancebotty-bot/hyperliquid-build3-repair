@@ -983,6 +983,8 @@ def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) ->
     mode = str(raw.get("mode", "OFF")).upper()
     if mode not in {"LIVE", "CLO", "OFF"}:
         mode = "OFF"
+    if str(wallet or "").lower().strip() == USER_WALLET:
+        mode = "OFF"
     explicit_disabled = "enabled" in raw and parse_bool(raw.get("enabled")) is False
     if mode in {"LIVE", "CLO"}:
         if explicit_disabled and not repair:
