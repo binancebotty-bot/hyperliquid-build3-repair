@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $Python = 'C:\Users\wigmore\lanes\_py314\python.exe'
-$Repo = 'C:\Users\wigmore\lanes\launcher-pin'
+$Repo = 'C:\Users\wigmore\lanes\launcher-pin-r2'
 $CoreDir = Join-Path $Repo '_archive\hl_stage2'
 $CorePath = Join-Path $CoreDir 'HL_Live_Copy_Service_Core.py'
 $AppPath = Join-Path $CoreDir 'HL_Copy_App_SSOT.py'

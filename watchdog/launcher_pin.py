@@ -1,14 +1,16 @@
 """Fail-closed interpreter and path pin shared by manual and watchdog starts."""
+import hashlib
 import os
 import sys
 from pathlib import Path
 
 
-PINNED_REPO = Path(r"C:\Users\wigmore\lanes\launcher-pin")
+PINNED_REPO = Path(r"C:\Users\wigmore\lanes\launcher-pin-r2")
 PINNED_PYTHON = Path(r"C:\Users\wigmore\lanes\_py314\python.exe")
 PINNED_VERSION = (3, 14, 0)
 PINNED_CORE_DIR = PINNED_REPO / "_archive" / "hl_stage2"
 PINNED_CORE = PINNED_CORE_DIR / "HL_Live_Copy_Service_Core.py"
+PINNED_CORE_SHA256 = "643e377d760ea6a4b0572bf874a43584f8977754b6470aff4495801b0984ec64"
 PINNED_APP = PINNED_CORE_DIR / "HL_Copy_App_SSOT.py"
 PINNED_DATA_DIR = PINNED_CORE_DIR / "hl_copy_output"
 PINNED_AUDIT_DIR = PINNED_CORE_DIR / "hl_live_copy_audit_testnet"
@@ -39,7 +41,9 @@ def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_f
             mismatches.append(f"{label} path mismatch")
     if not PINNED_CORE.is_file() or not PINNED_APP.is_file():
         mismatches.append("pinned engine or UI file is missing")
-    if not _same_path(__file__, PINNED_REPO / "watchdog" / "launcher_pin.py"):
+    elif hashlib.sha256(PINNED_CORE.read_bytes()).hexdigest() != PINNED_CORE_SHA256:
+        mismatches.append("pinned engine core hash mismatch")
+    if _same_path(__file__, PINNED_REPO / "watchdog" / "launcher_pin.py") is False:
         mismatches.append("launcher pin module location mismatch")
     if mismatches:
         raise LauncherPinError("; ".join(mismatches))
