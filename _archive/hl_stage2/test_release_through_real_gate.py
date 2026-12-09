@@ -16,8 +16,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 tmp = Path(tempfile.mkdtemp(prefix="release_gate_"))
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexistent",
-                   "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet"})
+                   "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet",
+                   "HL_LIVE_HL_PRIVATE_KEY": "mock-sender-configured"})
 import HL_Live_Copy_Service_Core as c
+c.HLAccount = object
+c.HLExchange = object
 
 R = []
 
@@ -72,6 +75,7 @@ def world():
     g._load_asset_universe_snapshot()
     g._ensure_margin_mode = lambda *a, **k: None
     g.sender_key_invalid = False
+    g._get_exchange_client = lambda *a, **k: object()
     g.cfg.send_mode_now = lambda: "ON"
     g.cfg.master_switch_now = lambda: True
     return g
@@ -81,6 +85,7 @@ def mid(coin):
     return MIDS.get(coin, 0.0)
 
 
+c.follower_mid = mid
 g = world()
 ex = Exchange()
 g._place_order = ex

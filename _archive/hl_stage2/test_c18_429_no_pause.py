@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 os.environ.setdefault("HL_LIVE_ENV_FILE", "/nonexistent")
+os.environ.update({"HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet"})
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import HL_Live_Copy_Service_Core as core  # noqa: E402
