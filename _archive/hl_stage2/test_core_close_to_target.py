@@ -1,4 +1,4 @@
-"""Closes send the fill-proven owned size, not clamped to the exchange net (Boss 18 Nov 13:10Z, ops/BOSS_RULES_CHECKLIST.md
+"""Closes send the fill-proven owned size, independent of aggregate exchange net (Boss 18 Nov 13:10Z, ops/BOSS_RULES_CHECKLIST.md
 line 9). Boss 30 Nov 12:38Z: a close may cross zero, is NOT reduce-only, and writes no owed queue; dust and switch-off stay reduce-only. Run (from _archive/hl_stage2): HL_LIVE_ENV_FILE=/nonexistent python -u test_core_close_to_target.py"""
 import os, sys, math
 from types import SimpleNamespace
@@ -15,9 +15,9 @@ class Ledger:
 
 OWED = []
 
-def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, lifecycle_exit=True, sz_dec=2, min_ok=None, env=None, lag=False, gmode="ON"):
+def plan(side, size, led, ex, mode="ON", dust=False, readable=True, fresh=None, lifecycle_exit=True, sz_dec=2, min_ok=None, env=None, lag=False, gmode="ON", clear_calls=None):
     snap = ({"RESOLV": ex}, "") if readable else ({}, "exchange snapshot unavailable")
-    me = SimpleNamespace(_sleeve_now=lambda *a: abs(size), owed=SimpleNamespace(clear=lambda *a: None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
+    me = SimpleNamespace(_sleeve_now=lambda *a: abs(size), owed=SimpleNamespace(clear=lambda *a: clear_calls.append(a) if clear_calls is not None else None, get=lambda *a: None), _with_owed_drain=lambda *a, **k: a[2], _held_resend=lambda *a, **k: 0.0, _settle_owed_drain=lambda *a, **k: None, ledger=Ledger(led), cfg=SimpleNamespace(wallet_mode=lambda w: mode, send_mode_now=lambda: gmode))
     me._fill_proven_owned = lambda *a: abs(size)
     me._is_close_intent = lambda i: lifecycle_exit
     me._persisted_exchange_positions = lambda: snap
@@ -45,12 +45,12 @@ check("AGREEING_CLOSE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, min_ok=OK) == (
 check("CLOSE_ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 5, 5, min_ok=OK) == (False, 10.0, ""))  # edge of line 9 (23:46Z)  # other sleeves net: goes net short 5
 check("ABOVE_NET_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (False, 10.0, ""))  # edge of line 9 (23:46Z)
 r = plan("SELL", 10, 10, 0.0, min_ok=OK)
-check("EXCHANGE_FLAT_SENDS_NOTHING", r[1] == 0.0 and r[2])
+check("EXCHANGE_FLAT_SENDS_OWNED_CLOSE", r == (False, 10.0, ""), str(r))
 r = plan("SELL", 10, 10, -5.0, min_ok=OK)
 check("PAST_TARGET_SENDS_OWNED_SIZE_NOT_CLAMPED", r == (False, 10.0, ""), str(r))  # Boss line 9: net -5 is not flat
 r = plan("SELL", 10, 10, 100.0, min_ok=OK)
 check("NEVER_CLOSES_MORE_THAN_THE_LEADER_CLOSE", r == (False, 10.0, ""), str(r))
-check("STALE_RECORDS_HAND_CLOSED_POSITION_SENDS_NOTHING", plan("SELL", 1, 1, 0.0, min_ok=OK)[1] == 0.0)
+check("AGGREGATE_FLAT_DOES_NOT_VETO_RECORDED_OWNERSHIP", plan("SELL", 1, 1, 0.0, min_ok=OK) == (False, 1.0, ""))
 check("WALLET_CLOSE_ONLY_CLOSE_IS_SIZED_LIKE_ANY_OTHER", plan("SELL", 10, 10, 10, mode="CLO", min_ok=OK) == (False, 10.0, ""))
 check("WALLET_CLOSE_ONLY_CLOSE_ABOVE_NET_SENDS_OWNED", plan("SELL", 10, 5, 5, mode="CLO", min_ok=OK) == (False, 10.0, ""))
 # header CLOSE ONLY control: leader side only (no leader entries); the follower side is sized like any close
@@ -71,10 +71,10 @@ check("OVERSIZED_CLOSE_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 12, 0, 8, min_
 check("SAME_SIDE_CLOSE_PRESERVES_EXISTING_BEHAVIOR", plan("BUY", 5, 20, 10, min_ok=OK) == (False, 5.0, ""))
 # ---- Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z "WE COPY THE LEADER"), pinned exactly ----
 # "A close sends the fill-proven owned size, NOT clamped to the exchange net. Unreadable net: re-read once, then send
-#  the owned size, not reduce-only. Readable flat net: send nothing."
+#  the owned size, not reduce-only. Aggregate flatness does not veto an owned close."
 check("LINE9_ABOVE_NET_EDGE_SENDS_OWNED_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 4, min_ok=OK) == (False, 10.0, ""),
       str(plan("SELL", 10, 10, 4, min_ok=OK)))
-check("LINE9_READABLE_FLAT_NET_SENDS_NOTHING", plan("SELL", 10, 10, 0.0, min_ok=OK)[1] == 0.0)
+check("LINE9_READABLE_FLAT_NET_SENDS_OWNED_SIZE", plan("SELL", 10, 10, 0.0, min_ok=OK) == (False, 10.0, ""))
 check("LINE9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY", plan("SELL", 10, 10, 10, readable=False) == (False, 10.0, ""),
       str(plan("SELL", 10, 10, 10, readable=False)))
 
@@ -126,7 +126,14 @@ r = plan("BUY", 12, -10, -10, min_ok=OK)
 check("SHORT_SIDE_MIRROR_NET10_OWNED12_NOT_REDUCE_ONLY", r == (False, 12.0, "") and OWED == [], str(r))
 del OWED[:]
 r = plan("SELL", 12, 12, 0.0, min_ok=OK)
-check("READABLE_FLAT_NET_STILL_SENDS_NOTHING_AT_EDGE", r[1] == 0.0 and r[2] and OWED == [], str(r))
+check("READABLE_FLAT_NET_STILL_SENDS_OWNED_SIZE_AT_EDGE", r == (False, 12.0, "") and OWED == [], str(r))
+
+# Exact negative proof: an opposing sleeve can make the account net flat while this leader still owns 10.
+flat_net_clears = []
+r = plan("SELL", 10, 0, 0.0, min_ok=OK, clear_calls=flat_net_clears)
+check("AGGREGATE_FLAT_DOES_NOT_VETO_OWNED_CLOSE_OR_CLEAR_OWED",
+      r == (False, 10.0, "") and flat_net_clears == [],
+      f"result={r}, owed_clear_calls={flat_net_clears}")
 
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))

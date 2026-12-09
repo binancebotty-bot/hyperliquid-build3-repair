@@ -101,12 +101,14 @@ def run_checks():
     plan = gw._close_wire_plan(close("SELL", 5.0, "o7"), 5.0, 2, OK, timing, False)
     check("HELD_RESEND_FIRES_ON_LEGACY_ENTRY_CAPPED_AT_SLEEVE", plan == (False, 7.0, "") and abs(timing.get("owed_drain", 0) - 2.0) < 1e-9,
           f"plan={plan} timing={timing}")
-    # H8 (characterisation, existing behaviour kept): a readable flat account clears a held entry (the held part is moot)
+    # Aggregate flatness does not prove this leader's sleeve is flat, so its held close remains queued.
     gw, led = world({LEADER: 1.0}, 0.0)
     gw.owed = c.OwedCloseQueue(tmp / "h8.json")
     gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-h8", c.utc_now_ms(), held=True)
-    gw._close_wire_plan(close("SELL", 1.0, "o8"), 1.0, 2, OK, {}, False)
-    check("FLAT_ACCOUNT_CLEARS_HELD_ENTRY", gw.owed.get(LEADER, "BTC") is None, str(gw.owed.get(LEADER, "BTC")))
+    plan = gw._close_wire_plan(close("SELL", 1.0, "o8"), 1.0, 2, OK, {}, False)
+    entry = gw.owed.get(LEADER, "BTC")
+    check("AGGREGATE_FLAT_PRESERVES_HELD_ENTRY", plan == (False, 1.0, "") and entry is not None and entry.get("held") is True,
+          f"plan={plan} owed={entry}")
     # H6: the other side never drains a held close
     gw, led = world({LEADER: -1.0}, -1.0)
     gw.owed = c.OwedCloseQueue(tmp / "h6.json")

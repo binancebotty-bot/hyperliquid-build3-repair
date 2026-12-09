@@ -147,12 +147,12 @@ def main() -> None:
     _, sz3, reason3 = plan_close(g, fill("gc", GAMMA, "SELL", 100, 1, 9, direction="Close Long"), 1.0)
     check("UNOWNED_EXPOSURE_NEVER_CLOSED", sz3 == 0.0 and led.wallet_coin_position(GAMMA, "BTC") == 0.0, "sent=%s" % sz3)
 
-    # ---- readable flat exchange net: nothing sent even if our sleeve says long (ORD-002 / sleeve truth) ----
+    # ---- readable flat aggregate net does not veto this leader's recorded owned sleeve ----
     led = c.ManualLedger(path=tmp / "flatnet.json")
     apply(led, fill("a1", ALPHA, "BUY", 100, 1, 1), "ia1", "ca1")
     g = gateway(led, ex_net=0.0, name="flatnet")
     _, sz4, reason4 = plan_close(g, fill("ac2", ALPHA, "SELL", 100, 1, 9, direction="Close Long"), 1.0)
-    check("FLAT_EXCHANGE_NET_SENDS_NOTHING", sz4 == 0.0 and "flat" in (reason4 or ""), "sent=%s reason=%s" % (sz4, reason4))
+    check("FLAT_EXCHANGE_NET_SENDS_OWNED_SLEEVE", abs(sz4 - 1.0) < 1e-9, "sent=%s reason=%s" % (sz4, reason4))
 
     # ---- leader fills never change another leader's sleeve on a cross (TN-F17 ledger side) ----
     led = c.ManualLedger(path=tmp / "cross_iso.json")

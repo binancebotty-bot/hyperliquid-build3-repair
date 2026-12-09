@@ -7160,12 +7160,10 @@ class SenderGateway:
             if ex_net is None:
                 planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
-        if abs(ex_net) <= POSITION_EPSILON or abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
-            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat in the exchange or in our sleeve: owed part is moot
+        if abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # this leader's sleeve is flat: its owed part is moot
         if ledger_may_lag:
             # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
-            if abs(ex_net) <= POSITION_EPSILON:
-                return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
             if lag_owned <= 0:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
@@ -7173,10 +7171,7 @@ class SenderGateway:
                                                           SenderGateway._fill_proven_owned(self, intent))
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
-        # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve. A readable flat net sends nothing.
-        if abs(ex_net) <= POSITION_EPSILON:
-            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat: the owed part is moot
-            return False, 0.0, f"readable exchange net is flat (net {ex_net}); nothing to close (this close {delta})"
+        # sleeve cap only (Boss 2026-12-07): an aggregate flat net does not veto this leader's owned close.
         new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
             return False, 0.0, f"owned close rounds to nothing (this close {delta})"
