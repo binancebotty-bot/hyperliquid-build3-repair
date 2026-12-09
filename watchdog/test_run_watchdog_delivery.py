@@ -1,0 +1,164 @@
+"""INV-ALERT-LOCK: watchdog observation and delivery state are independent."""
+import datetime as dt
+import importlib
+import json
+from types import SimpleNamespace
+from pathlib import Path
+
+import run_watchdog
+
+NOW = dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc)
+_USE_DEFAULT_SENDER = object()
+
+
+def _audit(tmp_path, *, stale=True, rows=()):
+    audit = tmp_path / "audit"
+    (audit / "append_only").mkdir(parents=True, exist_ok=True)
+    created = "2020-01-01T00:00:00+00:00" if stale else NOW.isoformat()
+    (audit / "exchange_account_snapshot.json").write_text(
+        json.dumps({"created_at": created, "spot_usdc_read_ok": True}), encoding="utf-8"
+    )
+    content = "intent_id,terminal_state,action,ts\n" + "".join(
+        f"{row.get('intent_id','')},{row.get('terminal_state','')},{row.get('action','')},{row.get('ts','')}\n"
+        for row in rows
+    )
+    (audit / "append_only" / "reconciliation.csv").write_text(content, encoding="utf-8")
+    env_file = tmp_path / "nonexistent.env"
+    env_file.write_text("", encoding="utf-8")
+    return audit, env_file
+
+
+def _run_main(monkeypatch, audit, env_file, sender=_USE_DEFAULT_SENDER, *, cycles=1):
+    sleeps = 0
+    frozen_time = SimpleNamespace(
+        datetime=type("FrozenDateTime", (), {"now": staticmethod(lambda _tz: NOW)}),
+        timezone=dt.timezone,
+    )
+    monkeypatch.setattr(run_watchdog, "dt", frozen_time)
+
+    def stop_after_cycles(_seconds):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= cycles:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_watchdog.time, "sleep", stop_after_cycles)
+    args = ["run_watchdog.py", str(audit), str(env_file)]
+    if sender is _USE_DEFAULT_SENDER:
+        return run_watchdog.main(args)
+    return run_watchdog.main(args, alert_sender=sender)
+
+
+def test_main_delivers_new_red_fault_and_persists_confirmation(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    sent = []
+
+    assert _run_main(monkeypatch, audit, env_file, sent.append) == 0
+
+    status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert status["state"] == "RED"
+    assert status["alerts"]
+    assert len(sent) == 1
+    assert set(delivery["confirmed_faults"]) == set(status["alerts"])
+
+
+def test_main_retries_failed_delivery_without_escaping(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    calls = []
+
+    def flaky_sender(message):
+        calls.append(message)
+        if len(calls) == 1:
+            raise OSError("transport unavailable")
+
+    assert _run_main(monkeypatch, audit, env_file, flaky_sender, cycles=2) == 0
+
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert len(calls) == 2
+    assert set(delivery["confirmed_faults"]) == set(json.loads(
+        (audit / "watchdog_status.json").read_text(encoding="utf-8")
+    )["alerts"])
+
+
+def test_main_retries_sender_that_reports_delivery_failure(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    results = []
+
+    def flaky_sender(_message):
+        results.append(False if not results else True)
+        return results[-1]
+
+    assert _run_main(monkeypatch, audit, env_file, flaky_sender, cycles=2) == 0
+
+    assert results == [False, True]
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert delivery["confirmed_faults"]
+
+
+def test_main_without_sender_keeps_fault_unconfirmed(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+
+    assert _run_main(monkeypatch, audit, env_file, None) == 0
+
+    status = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert status["state"] == "RED"
+    assert delivery["confirmed_faults"] == []
+
+
+def test_main_uses_the_authorized_sender_by_default(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    sent = []
+    monkeypatch.setattr(run_watchdog, "authorized_alert_sender", sent.append, raising=False)
+
+    assert _run_main(monkeypatch, audit, env_file, cycles=1) == 0
+
+    assert len(sent) == 1
+    delivery = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))
+    assert delivery["confirmed_faults"]
+
+
+def test_confirmed_fault_is_once_per_active_period_across_restart(tmp_path, monkeypatch):
+    audit, env_file = _audit(tmp_path)
+    sent = []
+    _run_main(monkeypatch, audit, env_file, sent.append)
+    importlib.reload(run_watchdog)
+    _run_main(monkeypatch, audit, env_file, sent.append)
+    assert len(sent) == 1
+
+    _audit(tmp_path, stale=False)
+    _run_main(monkeypatch, audit, env_file, sent.append)
+    _audit(tmp_path, stale=True)
+    _run_main(monkeypatch, audit, env_file, sent.append)
+    assert len(sent) == 2
+
+
+def test_distinct_send_rows_have_distinct_fault_identities(tmp_path, monkeypatch):
+    audit, env_file = _audit(
+        tmp_path,
+        rows=(
+            {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"},
+            {"intent_id": "intent-b", "terminal_state": "SDK_UNAVAILABLE"},
+        ),
+    )
+    sent = []
+
+    _run_main(monkeypatch, audit, env_file, sent.append)
+
+    alerts = json.loads((audit / "watchdog_status.json").read_text(encoding="utf-8"))["alerts"]
+    assert len([alert for alert in alerts if "SDK_UNAVAILABLE" in alert]) == 2
+    assert "intent-a" in sent[0] and "intent-b" in sent[0]
+
+
+def test_distinct_send_rows_are_observed_as_distinct_faults():
+    from engine_watchdog import check_send_rows
+
+    alerts = check_send_rows([
+        {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"},
+        {"intent_id": "intent-b", "terminal_state": "SDK_UNAVAILABLE"},
+    ])
+
+    assert len(alerts) == 2
+    assert "intent-a" in alerts[0]
+    assert "intent-b" in alerts[1]

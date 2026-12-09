@@ -16,8 +16,12 @@ def core(monkeypatch, tmp_path):
     monkeypatch.setenv("HL_LEADER_NETWORK", "testnet")
     monkeypatch.setenv("HL_FOLLOWER_NETWORK", "testnet")
     monkeypatch.setenv("HL_LIVE_AUDIT_DIR", str(tmp_path / "audit"))
-    monkeypatch.setenv("HL_LIVE_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("HL_LIVE_CONFIG_FILE", "C:/Users/wigmore/lanes/_scratch_cfg/live_config.json")
+    monkeypatch.setenv("HL_LIVE_ENV_FILE", "C:/Users/wigmore/lanes/_scratch_cfg/nonexistent.env")
     monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
+    for name in list(os.environ):
+        if "KEY" in name or "TOKEN" in name or "SECRET" in name or name.startswith("HL_TESTNET_"):
+            monkeypatch.delenv(name, raising=False)
     import HL_Live_Copy_Service_Core as module
     return module
 
