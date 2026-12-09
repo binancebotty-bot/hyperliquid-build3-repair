@@ -29,6 +29,18 @@ class LauncherPinTests(unittest.TestCase):
         with self.assertRaises(launcher_pin.LauncherPinError):
             launcher_pin.validate_runtime(**runtime)
 
+    def test_accepts_pythonw_paired_with_pinned_interpreter(self):
+        runtime = self.valid_runtime()
+        runtime["python_path"] = launcher_pin.PINNED_PYTHONW
+        launcher_pin.validate_runtime(**runtime)
+
+    def test_rejects_pythonw_with_runtime_version_different_from_pin(self):
+        runtime = self.valid_runtime()
+        runtime["python_path"] = launcher_pin.PINNED_PYTHONW
+        runtime["version"] = (3, 13, 9)
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "Python version mismatch"):
+            launcher_pin.validate_runtime(**runtime)
+
     def test_rejects_wrong_core_or_data_paths(self):
         for key in ("core_path", "data_dir", "audit_dir", "env_file"):
             with self.subTest(key=key):

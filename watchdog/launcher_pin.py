@@ -7,6 +7,7 @@ from pathlib import Path
 
 PINNED_REPO = Path(r"C:\Users\wigmore\lanes\launcher-pin-r2")
 PINNED_PYTHON = Path(r"C:\Users\wigmore\lanes\_py314\python.exe")
+PINNED_PYTHONW = PINNED_PYTHON.with_name("pythonw.exe")
 PINNED_VERSION = (3, 14, 0)
 PINNED_CORE_DIR = PINNED_REPO / "_archive" / "hl_stage2"
 PINNED_CORE = PINNED_CORE_DIR / "HL_Live_Copy_Service_Core.py"
@@ -27,7 +28,7 @@ def _same_path(actual, expected):
 
 def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_file):
     mismatches = []
-    if not _same_path(python_path, PINNED_PYTHON):
+    if not any(_same_path(python_path, path) for path in (PINNED_PYTHON, PINNED_PYTHONW)):
         mismatches.append("Python executable path mismatch")
     if tuple(version) != PINNED_VERSION:
         mismatches.append("Python version mismatch (requires 3.14.0)")
