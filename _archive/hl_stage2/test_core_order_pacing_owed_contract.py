@@ -308,9 +308,9 @@ def test_pac002_long_entry_queue_keeps_full_monotonic_interval(monkeypatch):
 
 
 def test_aud004_restart_reader_recovers_after_quoted_multibyte_short_tail(tmp_path):
-    """AUD-004: an interrupted quoted UTF-8 row cannot swallow the next durable row after restart."""
+    """ENG-007 / AUD-004: test_aud004_restart_reader_recovers_after_quoted_multibyte_short_tail keeps restart rows separate."""
     path = tmp_path / "recovery.csv"
-    path.write_bytes('id,value\nbase,ok\npartial,"open café\n'.encode("utf-8"))
+    path.write_bytes('id,value\nbase,ok\npartial,"open cafÃ©\n'.encode("utf-8"))
     core.append_csv(path, ["id", "value"], {"id": "next", "value": "safe"})
 
     rows = core.read_csv_rows(path)
@@ -318,9 +318,11 @@ def test_aud004_restart_reader_recovers_after_quoted_multibyte_short_tail(tmp_pa
 
 
 def test_aud006_reader_recovers_after_partial_utf8_byte(tmp_path):
-    """AUD-006: a short write inside a multibyte code point cannot make restart decoding fail."""
+    """ENG-007 / AUD-006: test_aud006_reader_recovers_after_partial_utf8_byte keeps restart decoding available."""
     path = tmp_path / "utf8-recovery.csv"
-    path.write_bytes('id,value\nbase,ok\npartial,café'.encode("utf-8")[:-1])
+    assert [(row["id"], row["value"]) for row in core.read_csv_rows(path)] == []
+    path.write_bytes('id,value\nbase,ok\npartial,cafÃ©'.encode("utf-8")[:-1])
+    assert [(row["id"], row["value"]) for row in core.read_csv_rows(path)] == [("base", "ok")]
     core.append_csv(path, ["id", "value"], {"id": "next", "value": "safe"})
 
     rows = core.read_csv_rows(path)
@@ -593,3 +595,80 @@ def test_ord001_ioc_retry_has_its_own_prepared_cloid_and_wire_parameters(monkeyp
         attempt_ids[0]: "ORDER_REJECTED", attempt_ids[1]: "ORDER_FILLED",
     }
     assert [float(call[4]["limit_price"]) for call in calls] == [call[2] for call in calls]
+
+
+def test_ord005_changed_price_size_or_tif_persists_distinct_execution_records(monkeypatch, tmp_path):
+    """ORD-005: test_ord005_changed_price_size_or_tif_persists_distinct_execution_records binds each payload to its own cloid."""
+    path = tmp_path / "distinct-attempts.csv"
+    monkeypatch.setattr(core, "SEND_ATTEMPTS_CSV", path)
+    monkeypatch.setattr(core, "_SEND_ROWS_CACHE", {
+        "path": None, "ino": None, "size": 0, "mtime": None, "tail": b"", "fields": None,
+        "rows": None, "recovery": None, "by_oid": None,
+    })
+    gateway, exchange, intent, saved_account, saved_exchange = make_send()
+    try:
+        for size, price, tif in ((1.0, 100.0, "Ioc"), (1.0, 101.0, "Ioc"),
+                                 (0.9, 100.0, "Ioc"), (1.0, 100.0, "Gtc")):
+            gateway._place_order(exchange, "BTC", True, size, price, tif, False,
+                                 timing={}, cloid=core.generate_cloid(intent.intent_id), intent=intent)
+    finally:
+        restore_sdk(saved_account, saved_exchange)
+
+    rows = [row for row in core.read_csv_rows(path)
+            if row.get("intent_id") == intent.intent_id and row.get("status") == "pending_send"]
+    assert len(rows) == 4
+    assert len({row["attempt_id"] for row in rows}) == 4
+    assert len({row["cloid"] for row in rows}) == 4
+    assert {(float(row["copy_size"]), float(row["limit_price"]), row["order_type"]) for row in rows} == {
+        (1.0, 100.0, "PHYSICAL_IOC"), (1.0, 101.0, "PHYSICAL_IOC"),
+        (0.9, 100.0, "PHYSICAL_IOC"), (1.0, 100.0, "PHYSICAL_GTC"),
+    }
+
+
+def test_eng007_partial_ioc_then_gtc_recovery_keeps_distinct_durable_identity(monkeypatch, tmp_path):
+    """ORD-005 / ORD-006 / ENG-007: test_eng007_partial_ioc_then_gtc_recovery_keeps_distinct_durable_identity reserves and recovers separately."""
+    path = tmp_path / "partial-ioc-recovery.csv"
+    monkeypatch.setattr(core, "SEND_ATTEMPTS_CSV", path)
+    monkeypatch.setattr(core, "_SEND_ROWS_CACHE", {
+        "path": None, "ino": None, "size": 0, "mtime": None, "tail": b"", "fields": None,
+        "rows": None, "recovery": None, "by_oid": None,
+    })
+    gateway, exchange, intent, saved_account, saved_exchange = make_send()
+    intent.copy_side = "SELL"
+    intent.reduce_only_intended = True
+    intent.copy_size = 1.0
+    gateway.ledger.sleeve = lambda *_args: {"signed_size": 1.0}
+    gateway.ledger.coin_net = lambda *_args: 0.0
+    gateway.ledger.update_close_attempt = lambda *_args, **_kwargs: None
+    gateway.ledger.record_close_attempt = lambda *_args, **_kwargs: None
+    gateway.cfg.master_switch_now = lambda: True
+    gateway._exit_recovery_exists = lambda *_args: False
+    gateway._resolve_coin = lambda *_args: {"ok": False}
+    gateway._close_wire_plan = lambda _intent, size, *_args, **_kwargs: (False, size, "")
+    gateway._record_placed_order = lambda *_args, **_kwargs: None
+    replies = iter((
+        {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {"totalSz": "0.4", "avgPx": "100", "oid": 41}}
+        ]}}},
+        {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 42}}]}}},
+    ))
+    exchange.order = lambda *_args, **_kwargs: next(replies)
+    timing = {}
+    try:
+        partial = gateway._place_order(exchange, "BTC", False, 1.0, 100.0, "Ioc", True,
+                                       timing=timing, cloid=core.generate_cloid(intent.intent_id),
+                                       lifecycle="EXIT", intent=intent)
+        assert gateway._filled_size(partial) == 0.4
+        gateway._queue_exit_recovery_if_needed(
+            exchange, "BTC", intent, 100.0, 1.0, partial, "partial IOC fill", remainder=0.6, sz_dec=3,
+        )
+    finally:
+        restore_sdk(saved_account, saved_exchange)
+
+    rows = [row for row in core.read_csv_rows(path)
+            if row.get("intent_id") == intent.intent_id and row.get("status") == "pending_send"]
+    assert [(row["order_type"], float(row["copy_size"]), float(row["limit_price"])) for row in rows] == [
+        ("PHYSICAL_IOC", 1.0, 100.0), ("PHYSICAL_GTC", 0.6, 100.0),
+    ]
+    assert len({row["attempt_id"] for row in rows}) == 2
+    assert len({row["cloid"] for row in rows}) == 2
