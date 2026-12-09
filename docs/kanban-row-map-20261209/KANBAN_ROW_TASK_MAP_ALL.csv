@@ -1,0 +1,833 @@
+matrix_id,area,feature,tasks_mentioned_union,done_tasks,done_with_sha,done_with_PASS,sources,status
+ENG-INV-01,ENGINE,Build 3 invariant 1,77,t_f49eb022;t_f2f66393;t_480b3176;t_4ee5b811;t_8995c750;t_0adbe539;t_3395b984;t_99472e6c;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_12bca828;t_e49f22da;t_ade3c935;t_26921cd0;t_656fae81;t_6c568cbd;t_41ed0374;t_bfd5c833;t_a13bc6c9;t_9cc7ed31;t_20e1cb6d;t_c87fc047;t_21383cce;t_43fbb222;t_485c0ee8;t_ebb7a485;t_7366969c;t_69c7f860,2,2,01;03;04;08,DONE_TASK_MENTION
+ENG-INV-02,ENGINE,Build 3 invariant 2,34,t_f2f66393;t_4ee5b811;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_a13bc6c9;t_9cc7ed31;t_43fbb222;t_485c0ee8;t_ebb7a485;t_56844250;t_7366969c;t_04fed626;t_14faeae7;t_b2f04648;t_5974bf48;t_26696bfa;t_cb641f57;t_49179a1d;t_bfa70f97;t_dc3b3b90;t_a640cd06;t_ee010c80;t_cfe91be4;t_593b236f;t_0ac9f8a3,2,2,01;04;08,DONE_TASK_MENTION
+ENG-INV-03,ENGINE,Build 3 invariant 3,62,t_dba690f2;t_480b3176;t_0993489f;t_99472e6c;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_fdf29210;t_26921cd0;t_06df4b60;t_c181c2e7;t_a13bc6c9;t_9cc7ed31;t_20e1cb6d;t_7366969c;t_c0c6649d;t_f30bec9c;t_cb641f57;t_d67de338;t_49179a1d;t_25bebbc7;t_03123cb4;t_f44c3a94;t_d3d5b3ba;t_40aef13a;t_fd8c6306;t_2e5ca583;t_7a2c7775;t_fe6acc6c,0,0,01;03;04;07;08,DONE_TASK_MENTION
+ENG-INV-04,ENGINE,Build 3 invariant 4,39,t_480b3176;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_fdf29210;t_a13bc6c9;t_9cc7ed31;t_cb641f57;t_d67de338;t_03123cb4;t_fd8c6306;t_2e5ca583;t_fe6acc6c;t_ee010c80;t_44063a49;t_3a594e2b;t_d065d3d8;t_593b236f,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-INV-05,ENGINE,Build 3 invariant 5,39,t_480b3176;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_fdf29210;t_a13bc6c9;t_cb641f57;t_d67de338;t_03123cb4;t_fd8c6306;t_2e5ca583;t_fe6acc6c;t_ee010c80;t_105f093d;t_3a594e2b;t_d065d3d8;t_593b236f,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-INV-06,ENGINE,Build 3 invariant 6,48,t_72f0251d;t_3395b984;t_99472e6c;t_53f1f153;t_7e04fba7;t_ff1af604;t_e4d49ba2;t_a13bc6c9;t_9cc7ed31;t_20e1cb6d;t_21383cce;t_43fbb222;t_7366969c;t_69c7f860;t_c0c6649d;t_93599c6b;t_04fed626;t_b2f04648;t_f30bec9c;t_5974bf48;t_26696bfa;t_cb641f57;t_49179a1d;t_bfa70f97;t_dc3b3b90;t_a640cd06;t_ee010c80;t_3a594e2b;t_d065d3d8;t_593b236f,1,1,01;04;07;08,DONE_TASK_MENTION
+ENG-INV-07,ENGINE,Build 3 invariant 7,31,t_4a54d270;t_7e8b0eb9;t_a4c45ae3;t_bb684f9e;t_d46e4c0a;t_7e04fba7;t_e4d49ba2;t_f2e2ac41;t_8f726bc4;t_288bc477;t_d0a0c07f;t_bf266b32;t_ca130b5f;t_6bb57246;t_af345709;t_38569a49;t_ad90c9c9;t_c7f83760;t_d288294c;t_e650c6c1;t_b76482cc,0,0,01;03;04;08,DONE_TASK_MENTION
+ENG-INV-08,ENGINE,Build 3 invariant 8,32,t_4a54d270;t_bb684f9e;t_d46e4c0a;t_7e04fba7;t_e4d49ba2;t_f2e2ac41;t_8f726bc4;t_288bc477;t_aabe03e7;t_7023dfe4;t_b7a11972;t_f6c4ad20;t_af345709;t_628aad24;t_30f98245;t_184ce614;t_40706956;t_e650c6c1;t_b76482cc,0,0,01;04;08,DONE_TASK_MENTION
+ENG-INV-09,ENGINE,Build 3 invariant 9,23,t_72f0251d;t_4a54d270;t_bb684f9e;t_d46e4c0a;t_7e04fba7;t_e4d49ba2;t_f2e2ac41;t_38569a49;t_5eba869b;t_1894b13c;t_63b3ce63;t_718bf336;t_8c25149c;t_ff39dd02;t_e650c6c1,1,1,01;04;08,DONE_TASK_MENTION
+ENG-INV-10,ENGINE,Build 3 invariant 10,30,t_3f6df1ce;t_7e04fba7;t_e4d49ba2;t_f2e2ac41;t_d3d5b3ba;t_8c25149c;t_8af5c02d;t_939156f9;t_3afb57b1;t_c111abcd;t_9807c4fe;t_a2f75003;t_371d6fa1;t_e650c6c1,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-INV-11,ENGINE,Build 3 invariant 11,22,t_ae39db9b;t_fed45ce3;t_63e46446;t_7e04fba7;t_e4d49ba2;t_6461791c;t_4f85c1b6;t_a13bc6c9;t_9cc7ed31;t_f2e2ac41;t_d3d5b3ba;t_8af5c02d;t_351b79a1;t_e650c6c1,0,0,01;04;08,DONE_TASK_MENTION
+ENG-INV-12,ENGINE,Build 3 invariant 12,14,t_7e04fba7;t_e4d49ba2;t_f2e2ac41;t_8af5c02d;t_939156f9;t_a5f12d47;t_498ede00;t_b6606128;t_e650c6c1,0,0,01;04;08,DONE_TASK_MENTION
+ENG-INV-13,ENGINE,Build 3 invariant 13,27,t_ae39db9b;t_7e04fba7;t_e4d49ba2;t_6461791c;t_4f85c1b6;t_a13bc6c9;t_9cc7ed31;t_f2e2ac41;t_8af5c02d;t_3afb57b1;t_6bc593ad;t_e90832ed;t_1cfa7484;t_9807c4fe;t_a2f75003;t_b9d0bd56;t_e650c6c1;t_b76482cc,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-INV-14,ENGINE,Build 3 invariant 14,23,t_3f6df1ce;t_ae39db9b;t_7e04fba7;t_e4d49ba2;t_6461791c;t_4f85c1b6;t_a13bc6c9;t_9cc7ed31;t_f2e2ac41;t_8af5c02d;t_f45049f9;t_9807c4fe;t_a2f75003;t_e6bc364b,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-SEM-B1,ENGINE,Trading authority B1,0,,0,0,,NO_MENTION
+ENG-SEM-B2,ENGINE,Trading authority B2,0,,0,0,,NO_MENTION
+ENG-SEM-B3,ENGINE,Trading authority B3,0,,0,0,,NO_MENTION
+ENG-SEM-B4,ENGINE,Trading authority B4,0,,0,0,,NO_MENTION
+ENG-001,ENGINE,Repeated leader ADDs converge to target,31,t_700ac3f5;t_44ab1a3c;t_84233ea7;t_ae39db9b;t_fed45ce3;t_63e46446;t_7e04fba7;t_4e3d93f0;t_6461791c;t_4f85c1b6;t_3a594e2b;t_d065d3d8,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-002,ENGINE,Proportional mode end-to-end,10,t_700ac3f5;t_ae39db9b;t_7e04fba7;t_4e3d93f0;t_6461791c;t_c036e36f;t_fa3d7a9d,0,0,01;04;08,DONE_TASK_MENTION
+ENG-003,ENGINE,Fixed mode end-to-end,11,t_700ac3f5;t_359d621d;t_1427802a;t_bb684f9e;t_d46e4c0a;t_7e04fba7;t_4e3d93f0;t_4ebd10d7,0,0,01;04,DONE_TASK_MENTION
+ENG-004,ENGINE,Unit semantics target delta -> order size,12,t_ae39db9b;t_7e04fba7;t_4e3d93f0;t_6461791c;t_4f85c1b6;t_09cc3838;t_ce8b676d,0,0,01;04;08,DONE_TASK_MENTION
+ENG-005,ENGINE,Multi-wallet aggregation (account-net),12,t_4c9b5fff;t_c4aa1143;t_7e04fba7;t_4e3d93f0;t_daf98180;t_f49e92b1;t_0af37402,0,0,01;04,DONE_TASK_MENTION
+ENG-006,ENGINE,Multi-DEX / HIP-3 truth,11,t_c4aa1143;t_7e04fba7;t_4e3d93f0;t_deb2c906;t_2c20cb0a;t_981b3788,0,0,01;04;08,DONE_TASK_MENTION
+ENG-007,ENGINE,Restart / gap recovery,22,t_c4aa1143;t_7e04fba7;t_4e3d93f0;t_daf98180;t_c80c70b7;t_f6e0b0d6;t_09cc3838,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-008,ENGINE,Pre-existing unrelated inventory preserved,25,t_c4aa1143;t_7e04fba7;t_4e3d93f0;t_daf98180;t_199e1248;t_3a594e2b;t_d065d3d8,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-009,ENGINE,Event-lineage persistence rules,26,t_c4aa1143;t_7e04fba7;t_4e3d93f0;t_daf98180;t_f49e92b1;t_51ef31b1;t_3a594e2b;t_d065d3d8,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-010,ENGINE,Account-net truth only,27,t_4c9b5fff;t_ba91a61c;t_4ee5b811;t_8995c750;t_7e04fba7;t_4e3d93f0;t_3ef5927e;t_3a594e2b;t_d065d3d8,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-011,ENGINE,In-flight suppression,10,t_ba91a61c;t_8995c750;t_7e04fba7;t_4e3d93f0;t_7b41e545,0,0,01;04,DONE_TASK_MENTION
+ENG-012,ENGINE,Low-latency copy,7,t_7e04fba7;t_4e3d93f0;t_0c8d5827,0,0,01;04,DONE_TASK_MENTION
+ENG-013,ENGINE,Deterministic audit trail,15,t_ba91a61c;t_6b07b48d;t_0f1e6f84;t_a67cf78b;t_0c5cdbbb;t_0dfc8283;t_561a9fce,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-014,ENGINE,Dropped/duplicated/reordered events,20,t_ba91a61c;t_8995c750;t_6b07b48d;t_0f1e6f84;t_8ca6a226;t_c4c1ff7d;t_561a9fce,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-015,ENGINE,Sign flip handling,27,t_c4ea5f03;t_6b07b48d;t_0f1e6f84;t_2feab0db;t_914b5bac;t_44e1a58b;t_3a594e2b;t_d065d3d8,0,0,01;04;07;08,DONE_TASK_MENTION
+ENG-016,ENGINE,Build 4 leftovers on the shared follower account,20,t_c4ea5f03;t_5cf2e6cf;t_6b07b48d;t_0f1e6f84;t_77f54693;t_f2e2ac41;t_f6c4ad20;t_65fc697f;t_50f905ea;t_d065d3d8;t_e8fcf681,0,1,01;04;08,DONE_TASK_MENTION
+PRICE-001,PRICING,Authoritative mark for OPEN/INCREASE/FLIP,23,t_0246c47f;t_5e812878;t_dc69fe0c;t_27a9dafd;t_bb684f9e;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_727e71a7;t_637e866b;t_77f54693;t_d5707b13;t_f47dc8fe;t_51ff97bf,0,0,01;04,DONE_TASK_MENTION
+PRICE-002,PRICING,Public quote freshness,19,t_0246c47f;t_5e812878;t_dc69fe0c;t_bb684f9e;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_77f54693;t_d5707b13;t_654b157f;t_d065d3d8;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+PRICE-003,PRICING,Entry price bound,10,t_0246c47f;t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_b99b4e99,0,0,01;04,DONE_TASK_MENTION
+PRICE-004,PRICING,PRICE_WAIT,9,t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_f2a6194d,0,0,01;04,DONE_TASK_MENTION
+PRICE-005,PRICING,Reduction/close never trapped by entry protection,18,t_0246c47f;t_5e812878;t_dc69fe0c;t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_77f54693;t_f2e2ac41;t_d5707b13;t_ef5a02c9;t_d3d5b3ba,0,0,01;04,DONE_TASK_MENTION
+PRICE-006,PRICING,Adverse-diff measure is meaningful,20,t_0246c47f;t_5e812878;t_dc69fe0c;t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_77f54693;t_d5707b13;t_9d20fc4b;t_d065d3d8;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+PRICE-007,PRICING,Marketable slippage,18,t_0246c47f;t_5e812878;t_dc69fe0c;t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_727e71a7;t_637e866b;t_77f54693;t_d5707b13;t_d7f4198d,0,0,01;04,DONE_TASK_MENTION
+PRICE-008,PRICING,Close adverse diff,13,t_27a9dafd;t_052a66e2;t_d46e4c0a;t_6b07b48d;t_0f1e6f84;t_db2eb210,0,0,01;04,DONE_TASK_MENTION
+ORD-001,ORDER,Single sender / single gate,37,t_a7d41440;t_b9ead0af;t_e9241c2e;t_dc69fe0c;t_93b3c988;t_6b07b48d;t_0f1e6f84;t_cece0703;t_b752700d;t_77f54693;t_d5707b13;t_016a53e1;t_c15ed3fb;t_b018cec5;t_8edb2be0;t_d3d5b3ba;t_6361ffd8;t_78466d98;t_867784f3;t_d7b25219;t_b7b1729f;t_e8fcf681;t_7701a36e;t_7533e48c,0,0,01;04;08,DONE_TASK_MENTION
+ORD-002,ORDER,reduce_only correctness,19,t_a7d41440;t_e9241c2e;t_dc69fe0c;t_d2b53553;t_f47b67bd;t_6b07b48d;t_0f1e6f84;t_cece0703;t_f2e2ac41;t_d5707b13;t_016a53e1;t_b018cec5;t_8905fd01;t_f5f7a924,0,0,01;04;08,DONE_TASK_MENTION
+ORD-003,ORDER,Minimum notional,21,t_a7d41440;t_d2b53553;t_f47b67bd;t_6b07b48d;t_0f1e6f84;t_a67cf78b;t_cece0703;t_016a53e1;t_b018cec5;t_ef5a02c9;t_bf266b32;t_ca130b5f;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_375a8305,0,0,01;04;08,DONE_TASK_MENTION
+ORD-004,ORDER,Size rounding,17,t_d2b53553;t_f47b67bd;t_6b07b48d;t_d7995f62;t_398b380e;t_016a53e1;t_b018cec5;t_ef5a02c9;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_addf5aed,0,0,01;04;08,DONE_TASK_MENTION
+ORD-005,ORDER,Exactly-once execution identity,23,t_a7d41440;t_e9241c2e;t_dc69fe0c;t_d2b53553;t_f47b67bd;t_6b07b48d;t_d7995f62;t_d5707b13;t_016a53e1;t_b018cec5;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_45857516;t_b7b1729f;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+ORD-006,ORDER,Pre-send reservation,19,t_a7d41440;t_b9ead0af;t_e9241c2e;t_dc69fe0c;t_d2b53553;t_f47b67bd;t_6b07b48d;t_d7995f62;t_d5707b13;t_016a53e1;t_b018cec5;t_8edb2be0;t_744c241b;t_51ff97bf;t_7701a36e,0,0,01;04;08,DONE_TASK_MENTION
+ORD-007,ORDER,Per-run send limit,11,t_d2b53553;t_f47b67bd;t_6b07b48d;t_d7995f62;t_016a53e1;t_b018cec5;t_8edb2be0;t_7c1dd657,0,0,01;04,DONE_TASK_MENTION
+ORD-008,ORDER,Exchange preflight,34,t_a7d41440;t_e9241c2e;t_dc69fe0c;t_93b3c988;t_6b07b48d;t_d7995f62;t_d5707b13;t_016a53e1;t_b018cec5;t_8edb2be0;t_d288294c;t_d0a7a232;t_222a46f5;t_561a9fce,0,0,01;04;07;08,DONE_TASK_MENTION
+ORD-009,ORDER,Signing key valid on follower network,8,t_874b36fa;t_7366969c;t_d5707b13;t_d288294c;t_a319a036,0,0,01;04,DONE_TASK_MENTION
+SET-001,SETTLE,ACK is not settlement,19,t_6b07b48d;t_d7995f62;t_bec47982;t_d5f30f3c;t_a6bcef20;t_e1239431;t_d6c9b4f7;t_d3d5b3ba;t_ce1a0bb4;t_7701a36e;t_7533e48c,0,0,01;04;08,DONE_TASK_MENTION
+SET-002,SETTLE,Settlement on MASTER across all DEX scopes,9,t_6b07b48d;t_d7995f62;t_bec47982;t_ba887feb,0,0,01;04;08,DONE_TASK_MENTION
+SET-003,SETTLE,Terminal reject clears safely,11,t_6b07b48d;t_d7995f62;t_bec47982;t_d5f30f3c;t_e1239431;t_6951903b,0,0,01;04;08,DONE_TASK_MENTION
+SET-004,SETTLE,Partial fill,12,t_6b07b48d;t_d7995f62;t_bec47982;t_21839168;t_561a9fce;t_af386f40;t_7701a36e,0,0,01;04;08,DONE_TASK_MENTION
+SET-005,SETTLE,Crash before oid,9,t_6b07b48d;t_d7995f62;t_bec47982;t_126e0e6c,0,0,01;04;08,DONE_TASK_MENTION
+SET-006,SETTLE,Reconciliation gate before authority,12,t_6b07b48d;t_d7995f62;t_bec47982;t_d5f30f3c;t_e1239431;t_71b42b3e;t_7701a36e,0,0,01;04;08,DONE_TASK_MENTION
+SET-007,SETTLE,Testnet entry certification,7,t_6b07b48d;t_d7995f62;t_9cfc3cc2,0,0,01;04,DONE_TASK_MENTION
+SET-008,SETTLE,Testnet exit certification,7,t_6b07b48d;t_d7995f62,0,0,01;04,DONE_TASK_MENTION
+RISK-001,RISK,Global control: Max total live exposure ($),19,t_6b07b48d;t_d7995f62;t_f2e2ac41;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_532283c7;t_6f05a57a;t_31a32b6c,0,0,01;04;08,DONE_TASK_MENTION
+RISK-002,RISK,Global control: Max per-asset directional exposure ($),15,t_6b07b48d;t_d7995f62;t_398b380e;t_0c5cdbbb;t_77f54693;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_043cd569;t_6f05a57a,0,0,01;04;08,DONE_TASK_MENTION
+RISK-003,RISK,Global control: Max per-wallet exposure ($),13,t_82832a6d;t_29841147;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_3af1914a;t_6f05a57a,0,0,01;04;08,DONE_TASK_MENTION
+RISK-004,RISK,Global control: Max per-order notional ($),14,t_82832a6d;t_d5707b13;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_78466d98;t_9d84fc3b;t_6f05a57a,0,0,01;04;08,DONE_TASK_MENTION
+RISK-005,RISK,Global control: Marketable slippage %,14,t_82832a6d;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_9db64dea;t_51ff97bf;t_6f05a57a,0,0,01;04;08,DONE_TASK_MENTION
+RISK-006,RISK,Global control: Adverse close diff %,14,t_82832a6d;t_17ffed38;t_d3d5b3ba;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_d0fd5e0b;t_6f05a57a,0,0,01;04;08,DONE_TASK_MENTION
+RISK-007,RISK,Global control: Symbol allowlist,12,t_82832a6d;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_1d6a7d6b,0,0,01;04,DONE_TASK_MENTION
+RISK-008,RISK,Global control: Symbol blocklist,11,t_82832a6d;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ee010c80;t_4844e62b,0,1,01;04,DONE_TASK_MENTION
+RISK-009,RISK,Per-wallet daily loss limit,16,t_4ab729ae;t_edd330a6;t_d46e4c0a;t_82832a6d;t_ef5a02c9;t_d3d5b3ba;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_90ae5497;t_fb1cd38d,0,0,01;04,DONE_TASK_MENTION
+RISK-010,RISK,Per-wallet max diff %,15,t_4ab729ae;t_1d4d8c50;t_d46e4c0a;t_82832a6d;t_17ffed38;t_ecb22179;t_dd9a62a3;t_6bb57246;t_90ae5497;t_10e647ce,0,0,01;04,DONE_TASK_MENTION
+RISK-011,RISK,Live wallet cap,18,t_4ab729ae;t_1d4d8c50;t_d46e4c0a;t_82832a6d;t_17ffed38;t_bf266b32;t_ca130b5f;t_bfa70f97;t_dd9a62a3;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_90ae5497;t_6932cd3f,0,0,01;04,DONE_TASK_MENTION
+RISK-012,RISK,Global safe stop,16,t_4ab729ae;t_1d4d8c50;t_d46e4c0a;t_82832a6d;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_90ae5497;t_04b8ddbe;t_47aca0b5,0,0,01;04,DONE_TASK_MENTION
+RISK-013,RISK,Live / paper / testnet mode boundaries,13,t_4ab729ae;t_1d4d8c50;t_d46e4c0a;t_82832a6d;t_78466d98;t_867784f3;t_90ae5497;t_8d3e3eaa,0,0,01;04,DONE_TASK_MENTION
+RISK-014,RISK,Stale/uncertain state containment,12,t_82832a6d;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_78466d98;t_7ecb9844,0,0,01;04,DONE_TASK_MENTION
+RISK-015,RISK,Emergency close only where intended,11,t_82832a6d;t_17ffed38;t_bfa70f97;t_dc3b3b90;t_f3b507fa;t_a640cd06;t_ddf4addb,0,0,01;04,DONE_TASK_MENTION
+RISK-016,RISK,Manual order cap,11,t_82832a6d;t_17ffed38;t_78466d98;t_90ae5497;t_5d51c6f5,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-001,WALLET,Add a leader wallet,30,t_c861ee14;t_82832a6d;t_29841147;t_ab7e62e4;t_080cd706;t_b234e4d8;t_ff0cf7e3,0,0,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-002,WALLET,Remove / archive a leader wallet,9,t_7fc73e22;t_4b8fc417;t_289e1d8a;t_9caf2648;t_646589d2,1,0,01;04,DONE_TASK_MENTION
+UI-WALLET-003,WALLET,Enable a leader wallet (LIVE),18,t_4b8fc417;t_9caf2648;t_b4b5609b;t_6ba55115;t_1e84d2cf;t_ab7e62e4;t_29fe5457;t_73dc43bf;t_ff0cf7e3,1,1,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-004,WALLET,Disable a leader wallet,13,t_4b8fc417;t_ab7e62e4;t_18045adc;t_1f0966d8;t_ff0cf7e3,0,0,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-005,WALLET,Close-only a leader wallet (CLO),14,t_4b8fc417;t_242d85e6;t_ff0cf7e3,0,0,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-006,WALLET,Copy model proportional/fixed,7,t_7fc73e22;t_4b8fc417;t_7858e3de,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-007,WALLET,Norm base (N),9,t_4b8fc417;t_ab7e62e4;t_2961c5cc,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-008,WALLET,Fixed notional (F),8,t_7fc73e22;t_4b8fc417;t_ab7e62e4;t_e9818e6a,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-009,WALLET,Leader equity base (B),9,t_4b8fc417;t_ab7e62e4;t_04ba4e3d,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-010,WALLET,Wallet status and position/target representation,10,t_4b8fc417;t_ab7e62e4;t_005a099f;t_fa3d7a9d,0,0,01;04;08,DONE_TASK_MENTION
+UI-WALLET-011,WALLET,Persistence and restart,10,t_4b8fc417;t_ab7e62e4;t_f5b531fb;t_fa3d7a9d,0,0,01;04;08,DONE_TASK_MENTION
+UI-WALLET-012,WALLET,Invalid input handling,19,t_4b8fc417;t_9caf2648;t_b4b5609b;t_6ba55115;t_ab7e62e4;t_e6fc00c2;t_52fda908;t_20d38115,1,1,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-013,WALLET,USER/account wallet can never be enabled,15,t_4b8fc417;t_ab7e62e4;t_a8946b12;t_79917fd4;t_20d38115,0,0,01;04;07;08,DONE_TASK_MENTION
+UI-WALLET-014,WALLET,Two mode writers agree,7,t_7fc73e22;t_4b8fc417;t_9feb3593,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-015,WALLET,PURGE (admin),8,t_7fc73e22;t_4b8fc417;t_ab7e62e4;t_8bea9f2a,0,0,01;04,DONE_TASK_MENTION
+UI-WALLET-016,WALLET,Include in portfolio (INC),14,t_4b8fc417;t_289e1d8a;t_ab7e62e4;t_b56f89ec;t_b7b1729f;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+UI-WALLET-017,WALLET,Wallet meta (tag/colour/note),15,t_23fc77ee;t_de9ee58a;t_14faeae7;t_ab7e62e4;t_a8b7736c;t_b7b1729f;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+UI-WALLET-018,WALLET,Duplicate add / re-add archived,13,t_23fc77ee;t_ab7e62e4;t_dce473f2;t_b7b1729f;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+UI-WALLET-019,WALLET,Wallet subscription coverage,21,t_c861ee14;t_23fc77ee;t_ab7e62e4;t_b0185a76;t_a5dccf22;t_20d38115,0,0,01;04;07;08,DONE_TASK_MENTION
+UI-LCC-HDR-01,UI,Command Centre header: Wallets n / 10,0,,0,0,,NO_MENTION
+UI-LCC-HDR-02,UI,Command Centre header: Mode counts,0,,0,0,,NO_MENTION
+UI-LCC-HDR-03,UI,Command Centre header: Real order sending,0,,0,0,,NO_MENTION
+UI-LCC-HDR-04,UI,Command Centre header: WS overall,0,,0,0,,NO_MENTION
+UI-LCC-HDR-05,UI,Command Centre header: REAL ORDERS safety pill,0,,0,0,,NO_MENTION
+UI-LCC-HDR-06,UI,Command Centre header: Status message line,0,,0,0,,NO_MENTION
+UI-LCC-BTN-01,UI,Command Centre button: Refresh,0,,0,0,,NO_MENTION
+UI-LCC-BTN-02,UI,Command Centre button: Global Controls (toggle),0,,0,0,,NO_MENTION
+UI-LCC-BTN-03,UI,Command Centre button: Add wallet (opens modal),0,,0,0,,NO_MENTION
+UI-LCC-BTN-04,UI,Command Centre button: Global Controls close,0,,0,0,,NO_MENTION
+UI-LCC-BTN-05,UI,Command Centre button: Save Global Controls,0,,0,0,,NO_MENTION
+UI-LCC-CARD-01,UI,Real Account card: Portfolio Value,0,,0,0,,NO_MENTION
+UI-LCC-CARD-02,UI,Real Account card: Unrealized PnL,0,,0,0,,NO_MENTION
+UI-LCC-CARD-03,UI,Real Account card: Realized PnL,0,,0,0,,NO_MENTION
+UI-LCC-CARD-04,UI,Real Account card: Open Positions,0,,0,0,,NO_MENTION
+UI-LCC-CARD-05,UI,Real Account card: Live Exposure,0,,0,0,,NO_MENTION
+UI-LCC-CARD-06,UI,Real Account card: Last Fill,0,,0,0,,NO_MENTION
+UI-LCC-CARD-07,UI,Real Account card: Last Reject,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-01,UI,Live graph control: Account mode,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-02,UI,Live graph control: Selected Wallet PnL mode,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-03,UI,Live graph control: Exposure mode,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-04,UI,Live graph control: 1D,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-05,UI,Live graph control: 7D,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-06,UI,Live graph control: ALL,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-07,UI,Live graph control: Start datetime,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-08,UI,Live graph control: End datetime,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-09,UI,Live graph control: Apply,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-10,UI,Live graph control: Reset,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-11,UI,Live graph control: Total PnL line,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-12,UI,Live graph control: Realized PnL line,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-13,UI,Live graph control: Drawdown line,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-14,UI,Live graph control: Y axis labels,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-15,UI,Live graph control: X axis ticks,0,,0,0,,NO_MENTION
+UI-LCC-GRAPH-16,UI,Live graph control: Subtitle point counts,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-01,UI,Live Copy Wallets column: Wallet (+LIVE COPY/TRACKED/HISTORICAL),0,,0,0,,NO_MENTION
+UI-LCC-WTBL-02,UI,"Live Copy Wallets column: Mode / Health (mode, eligibility, WS pill)",0,,0,0,,NO_MENTION
+UI-LCC-WTBL-03,UI,Live Copy Wallets column: Live PnL R/U/Net + PnL status,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-04,UI,Live Copy Wallets column: Lead<->Copy Diff Total/Avg/Avg bps/Worst bps,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-05,UI,Live Copy Wallets column: Execution filled/exits/rejects/blocks,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-06,UI,Live Copy Wallets column: Risk/Exposure exposure/open pos/DD/MaxDD,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-07,UI,Live Copy Wallets column: Last Fill,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-08,UI,Live Copy Wallets column: Controls mode select,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-09,UI,Live Copy Wallets column: Controls copy model select,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-10,UI,Live Copy Wallets column: Controls F/N/B inputs,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-11,UI,Live Copy Wallets column: Save,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-12,UI,Live Copy Wallets column: CLO,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-13,UI,Live Copy Wallets column: OFF,0,,0,0,,NO_MENTION
+UI-LCC-WTBL-14,UI,Live Copy Wallets column: Archive,0,,0,0,,NO_MENTION
+UI-LCC-DETAIL-01,UI,Wallet detail section: A Live Performance,0,,0,0,,NO_MENTION
+UI-LCC-DETAIL-02,UI,Wallet detail section: B Open Positions (Coin/Side/Size/Entry/Mark/uPnL/Exposure/Exchange match),0,,0,0,,NO_MENTION
+UI-LCC-DETAIL-03,UI,Wallet detail section: C Lead vs Copy / Friction,0,,0,0,,NO_MENTION
+UI-LCC-DETAIL-04,UI,Wallet detail section: D Execution Audit,0,,0,0,,NO_MENTION
+UI-LCC-POS-01,UI,Real Copy Positions column: Coin,0,,0,0,,NO_MENTION
+UI-LCC-POS-02,UI,Real Copy Positions column: Side,0,,0,0,,NO_MENTION
+UI-LCC-POS-03,UI,Real Copy Positions column: Ledger size,0,,0,0,,NO_MENTION
+UI-LCC-POS-04,UI,Real Copy Positions column: Exchange size,0,,0,0,,NO_MENTION
+UI-LCC-POS-05,UI,Real Copy Positions column: Entry px,0,,0,0,,NO_MENTION
+UI-LCC-POS-06,UI,Real Copy Positions column: Mark px,0,,0,0,,NO_MENTION
+UI-LCC-POS-07,UI,Real Copy Positions column: Pos value,0,,0,0,,NO_MENTION
+UI-LCC-POS-08,UI,Real Copy Positions column: Unrealized PnL,0,,0,0,,NO_MENTION
+UI-LCC-POS-09,UI,Real Copy Positions column: Leader wallet,0,,0,0,,NO_MENTION
+UI-LCC-POS-10,UI,Real Copy Positions column: Status,0,,0,0,,NO_MENTION
+UI-LCC-POS-11,UI,Real Copy Positions column: Last OID,0,,0,0,,NO_MENTION
+UI-LCC-POS-12,UI,Real Copy Positions column: Last updated,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-01,UI,Execution Quality column: Time,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-02,UI,Execution Quality column: Wallet,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-03,UI,Execution Quality column: Coin,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-04,UI,Execution Quality column: Side,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-05,UI,Execution Quality column: Status,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-06,UI,Execution Quality column: Limit px,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-07,UI,Execution Quality column: Fill avg px,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-08,UI,Execution Quality column: Size,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-09,UI,Execution Quality column: OID,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-10,UI,Execution Quality column: Fill-vs-limit %,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-11,UI,Execution Quality column: Leader-vs-user %,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-12,UI,Execution Quality column: Market slip %,0,,0,0,,NO_MENTION
+UI-LCC-EXQ-13,UI,Execution Quality column: Error,0,,0,0,,NO_MENTION
+UI-LCC-AUD-01,UI,Order Intents / Audit column: Time,0,,0,0,,NO_MENTION
+UI-LCC-AUD-02,UI,Order Intents / Audit column: Wallet,0,,0,0,,NO_MENTION
+UI-LCC-AUD-03,UI,Order Intents / Audit column: Coin,0,,0,0,,NO_MENTION
+UI-LCC-AUD-04,UI,Order Intents / Audit column: Side,0,,0,0,,NO_MENTION
+UI-LCC-AUD-05,UI,Order Intents / Audit column: Source/Reason,0,,0,0,,NO_MENTION
+UI-LCC-AUD-06,UI,Order Intents / Audit column: Status,0,,0,0,,NO_MENTION
+UI-LCC-AUD-07,UI,Order Intents / Audit column: Decision,0,,0,0,,NO_MENTION
+UI-LCC-AUD-08,UI,Order Intents / Audit column: Decision reason,0,,0,0,,NO_MENTION
+UI-LCC-AUD-09,UI,Order Intents / Audit column: Suggested limit,0,,0,0,,NO_MENTION
+UI-LCC-AUD-10,UI,Order Intents / Audit column: Diff %,0,,0,0,,NO_MENTION
+UI-LCC-AUD-11,UI,Order Intents / Audit column: Manual?,0,,0,0,,NO_MENTION
+UI-LCC-AUD-12,UI,Order Intents / Audit column: Intent note,0,,0,0,,NO_MENTION
+UI-LCC-AUD-13,UI,Order Intents / Audit column: Real order result,0,,0,0,,NO_MENTION
+UI-LCC-REC-01,UI,Reconciliation column: Severity,0,,0,0,,NO_MENTION
+UI-LCC-REC-02,UI,Reconciliation column: Wallet,0,,0,0,,NO_MENTION
+UI-LCC-REC-03,UI,Reconciliation column: Coin,0,,0,0,,NO_MENTION
+UI-LCC-REC-04,UI,Reconciliation column: Issue,0,,0,0,,NO_MENTION
+UI-LCC-REC-05,UI,Reconciliation column: Count,0,,0,0,,NO_MENTION
+UI-LCC-REC-06,UI,Reconciliation column: Manual ledger,0,,0,0,,NO_MENTION
+UI-LCC-REC-07,UI,Reconciliation column: Exchange,0,,0,0,,NO_MENTION
+UI-LCC-REC-08,UI,Reconciliation column: Last intent,0,,0,0,,NO_MENTION
+UI-LCC-REC-09,UI,Reconciliation column: Last oid,0,,0,0,,NO_MENTION
+UI-LCC-REC-10,UI,Reconciliation column: Last updated,0,,0,0,,NO_MENTION
+UI-LCC-REC-11,UI,Reconciliation column: Action: Archive ledger row,0,,0,0,,NO_MENTION
+UI-LCC-WS-01,UI,WS Health column: Wallet,0,,0,0,,NO_MENTION
+UI-LCC-WS-02,UI,WS Health column: Current,0,,0,0,,NO_MENTION
+UI-LCC-WS-03,UI,WS Health column: Grade,0,,0,0,,NO_MENTION
+UI-LCC-WS-04,UI,WS Health column: Thread,0,,0,0,,NO_MENTION
+UI-LCC-WS-05,UI,WS Health column: Reconnect/min,0,,0,0,,NO_MENTION
+UI-LCC-WS-06,UI,WS Health column: Processed,0,,0,0,,NO_MENTION
+UI-LCC-WS-07,UI,WS Health column: Raw msg,0,,0,0,,NO_MENTION
+UI-LCC-WS-08,UI,WS Health column: Parsed,0,,0,0,,NO_MENTION
+UI-LCC-WS-09,UI,WS Health column: Snap seen,0,,0,0,,NO_MENTION
+UI-LCC-WS-10,UI,WS Health column: Snap recovered,0,,0,0,,NO_MENTION
+UI-LCC-WS-11,UI,WS Health column: Ignored,0,,0,0,,NO_MENTION
+UI-LCC-WS-12,UI,WS Health column: Recent errors,0,,0,0,,NO_MENTION
+UI-LCC-WS-13,UI,WS Health column: Lifetime errors,0,,0,0,,NO_MENTION
+UI-LCC-WS-14,UI,WS Health column: Stale ms,0,,0,0,,NO_MENTION
+UI-LCC-WS-15,UI,WS Health column: Data status,0,,0,0,,NO_MENTION
+UI-LCC-WS-16,UI,WS Health column: Last close/error,0,,0,0,,NO_MENTION
+UI-LCC-TAB-01,UI,Tab: Real Copy Positions,0,,0,0,,NO_MENTION
+UI-LCC-TAB-02,UI,Tab: Execution Quality,0,,0,0,,NO_MENTION
+UI-LCC-TAB-03,UI,Tab: Order Intents / Audit,0,,0,0,,NO_MENTION
+UI-LCC-TAB-04,UI,Tab: Reconciliation,0,,0,0,,NO_MENTION
+UI-LCC-TAB-05,UI,Tab: WS Health,0,,0,0,,NO_MENTION
+UI-LCC-ADD-01,UI,Add-wallet modal field: Wallet address,0,,0,0,,NO_MENTION
+UI-LCC-ADD-02,UI,Add-wallet modal field: Initial mode,0,,0,0,,NO_MENTION
+UI-LCC-ADD-03,UI,Add-wallet modal field: Copy model,0,,0,0,,NO_MENTION
+UI-LCC-ADD-04,UI,Add-wallet modal field: Norm base,0,,0,0,,NO_MENTION
+UI-LCC-ADD-05,UI,Add-wallet modal field: Fixed notional,0,,0,0,,NO_MENTION
+UI-LCC-ADD-06,UI,Add-wallet modal field: Leader equity base,0,,0,0,,NO_MENTION
+UI-LCC-ADD-07,UI,Add-wallet modal field: Max diff %,0,,0,0,,NO_MENTION
+UI-LCC-ADD-08,UI,Add-wallet modal field: Daily loss,0,,0,0,,NO_MENTION
+UI-LCC-ADD-09,UI,Add-wallet modal field: Cancel,0,,0,0,,NO_MENTION
+UI-LCC-ADD-10,UI,Add-wallet modal field: Add wallet submit,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-01,UI,Analytics top bar: Normalisation Base,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-02,UI,Analytics top bar: Mode (proportional/fixed),0,,0,0,,NO_MENTION
+UI-SSOT-TOP-03,UI,Analytics top bar: Fixed $,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-04,UI,Analytics top bar: Fee bps,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-05,UI,Analytics top bar: Copy friction bps,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-06,UI,Analytics top bar: Set,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-07,UI,Analytics top bar: Current mode label,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-08,UI,Analytics top bar: Updated timestamp,0,,0,0,,NO_MENTION
+UI-SSOT-TOP-09,UI,Analytics top bar: POLL badge,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-01,UI,Analytics header card: PNL Lead/Copy/Delta,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-02,UI,Analytics header card: REALISED Lead/Copy,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-03,UI,Analytics header card: UNREALISED Lead/Copy,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-04,UI,Analytics header card: DRAWDOWN Lead DD/Copy DD/Copy Max,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-05,UI,Analytics header card: MAX DD Lead/Copy,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-06,UI,Analytics header card: EXPOSURE Open/Max/Base,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-07,UI,Analytics header card: COPYABILITY Avg trade %/$ /Avg pos/Req lev,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-08,UI,Analytics header card: ACTIVITY Fills/Exits/Open pos/Win,0,,0,0,,NO_MENTION
+UI-SSOT-CARD-09,UI,Analytics header card: DB HEALTH status/cache/builds,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-01,UI,Analytics table column: WALLET,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-02,UI,Analytics table column: LEAD EQ,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-03,UI,Analytics table column: COPY EQ,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-04,UI,Analytics table column: LEAD REAL,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-05,UI,Analytics table column: COPY REAL,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-06,UI,Analytics table column: LEAD UNREAL,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-07,UI,Analytics table column: COPY UNREAL,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-08,UI,Analytics table column: LEAD DD,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-09,UI,Analytics table column: COPY DD,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-10,UI,Analytics table column: LEAD MAXDD,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-11,UI,Analytics table column: COPY MAXDD,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-12,UI,Analytics table column: Delta $/%,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-13,UI,Analytics table column: PNL/HR,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-14,UI,Analytics table column: AVG TRADE %,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-15,UI,Analytics table column: WIN%,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-16,UI,Analytics table column: AVG POS $,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-17,UI,Analytics table column: MAX POS $,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-18,UI,Analytics table column: AVG NOTIONAL,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-19,UI,Analytics table column: % >= $10,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-20,UI,Analytics table column: REQ LEV,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-21,UI,Analytics table column: FILLS L/C,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-22,UI,Analytics table column: EXITS L/C,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-23,UI,Analytics table column: POS L/C,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-24,UI,Analytics table column: INC / WALLET MODEL controls,0,,0,0,,NO_MENTION
+UI-SSOT-TBL-25,UI,Analytics table column: Column sort (/sort/{column}),0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-01,UI,Other page/endpoint: /wallet/{wallet} detail page (closed trades + actions tables),0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-02,UI,Other page/endpoint: /wallet-meta/{wallet} editor,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-03,UI,Other page/endpoint: /api/state,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-04,UI,Other page/endpoint: /api/metrics,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-05,UI,Other page/endpoint: /api/trades/{wallet},0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-06,UI,Other page/endpoint: /api/equity/{wallet},0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-07,UI,Other page/endpoint: /api/ui-state GET/POST,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-08,UI,Other page/endpoint: /api/norm,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-09,UI,Other page/endpoint: /api/reset-app-history,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-10,UI,Other page/endpoint: /api/snapshot,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-11,UI,Other page/endpoint: /api/live-config,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-12,UI,Other page/endpoint: /api/global-controls GET,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-13,UI,Other page/endpoint: /api/live-ws-health,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-14,UI,Other page/endpoint: /api/live-audit-summary,0,,0,0,,NO_MENTION
+UI-SSOT-PAGE-15,UI,Other page/endpoint: Contract warning banner (validate_render_contract),0,,0,0,,NO_MENTION
+UI-TRUTH-001,UI,Truth tier and freshness on every value,9,t_66b3c0b6;t_12c34e61;t_9366a8c8;t_ef918248,0,0,01;04,DONE_TASK_MENTION
+UI-TRUTH-002,UI,No cosmetic green,10,t_66b3c0b6;t_2d87df6b;t_12c34e61;t_9366a8c8;t_91fe1ae3,0,0,01;04,DONE_TASK_MENTION
+UI-TRUTH-003,UI,UI is read-only observer,19,t_8fc704ce;t_89aab618;t_14f1889f;t_8a617e09;t_cc9094a9;t_85d9fa61;t_591226df;t_a4471902;t_cd6f9831;t_3f536273;t_21c96523;t_819afcb4;t_a02edb22,0,0,01;04,DONE_TASK_MENTION
+UI-TRUTH-004,UI,"At-a-glance wallet, portfolio and system health",10,t_591226df;t_cd6f9831;t_21c96523;t_819afcb4;t_a02edb22,0,0,01;04,DONE_TASK_MENTION
+UI-TRUTH-005,UI,"Historical Build 3 UI restored, not rebuilt",13,t_1fb73bd2;t_14f1889f;t_b1945c48;t_8a617e09;t_cc9094a9;t_85d9fa61;t_591226df,0,0,01;04,DONE_TASK_MENTION
+LIFE-001,LIFECYCLE,Simple launch/start,11,t_591226df;t_bec47982;t_fa3d7a9d,0,0,01;04;08,DONE_TASK_MENTION
+LIFE-002,LIFECYCLE,Stop,7,t_591226df;t_bec47982;t_d3d5b3ba,0,0,01;04,DONE_TASK_MENTION
+LIFE-003,LIFECYCLE,Clean restart,6,t_591226df;t_bec47982,0,0,01;04,DONE_TASK_MENTION
+LIFE-004,LIFECYCLE,Status,10,t_591226df;t_bec47982;t_b7b1729f;t_e8fcf681,0,0,01;04;08,DONE_TASK_MENTION
+LIFE-005,LIFECYCLE,Version identification,8,t_591226df;t_d5f30f3c;t_a6bcef20;t_e1239431,0,0,01;04,DONE_TASK_MENTION
+LIFE-006,LIFECYCLE,New-version cutover,8,t_591226df;t_d5f30f3c;t_a6bcef20;t_e1239431,0,0,01;04,DONE_TASK_MENTION
+LIFE-007,LIFECYCLE,Rollback / recovery,7,t_591226df;t_bec47982;t_d5f30f3c,0,0,01;04,DONE_TASK_MENTION
+LIFE-008,LIFECYCLE,Configuration migration/compatibility,7,t_591226df;t_bec47982;t_a9926af0,0,0,01;04,DONE_TASK_MENTION
+LIFE-009,LIFECYCLE,Crash / watchdog,23,t_591226df;t_bec47982;t_30c23d84;t_20d38115,0,0,01;04;07;08,DONE_TASK_MENTION
+NET-001,NETWORK,Credential-only mainnet switch,9,t_591226df;t_ee010c80,0,0,01;04,DONE_TASK_MENTION
+NET-002,NETWORK,Signer vs MASTER separation,8,t_591226df;t_ee010c80,0,0,01;04,DONE_TASK_MENTION
+NET-003,NETWORK,Leader and follower networks set independently,8,t_591226df;t_a4471902;t_ee010c80,0,0,01;04,DONE_TASK_MENTION
+NET-006,NETWORK,Mainnet and testnet instances run in parallel,9,t_76bff4bb;t_a6a6ad53;t_d25200d1;t_ee010c80,0,0,01;04,DONE_TASK_MENTION
+NET-007,NETWORK,Certification copies real active mainnet leaders,10,t_76bff4bb;t_ee010c80;t_fa3d7a9d,0,0,01;04;08,DONE_TASK_MENTION
+NET-004,NETWORK,LIVE/mainnet activation gate,10,t_76bff4bb;t_51e258fc;t_ee010c80,0,0,01;04,DONE_TASK_MENTION
+NET-005,NETWORK,Same SHA promotion,13,t_76bff4bb;t_d25200d1;t_51e258fc;t_b636081a;t_ee010c80,0,1,01;04,DONE_TASK_MENTION
+HEALTH-001,HEALTH,WS health visible,35,t_fa4a55d3;t_4f11507b;t_6f66f7d1;t_b1945c48;t_76bff4bb;t_51e258fc;t_4db815dc;t_b7b1729f;t_8fc26ec6;t_5076df9a,0,0,01;04;07;08,DONE_TASK_MENTION
+HEALTH-002,HEALTH,Follower truth freshness visible,20,t_3bc4ebd7;t_fa4a55d3;t_76bff4bb;t_d25200d1;t_48906c82;t_b7b1729f;t_8fc26ec6;t_5076df9a,0,0,01;04;07;08,DONE_TASK_MENTION
+HEALTH-003,HEALTH,Current blocker visible,21,t_3bc4ebd7;t_76bff4bb;t_d25200d1;t_b636081a;t_e6def70a;t_775ba3af;t_68a91e9c;t_5076df9a,0,1,01;04;07;08,DONE_TASK_MENTION
+HEALTH-004,HEALTH,Local failure isolation,17,t_3bc4ebd7;t_76bff4bb;t_aa8f7301;t_5076df9a;t_fc44043c,0,0,01;04;07;08,DONE_TASK_MENTION
+HEALTH-005,HEALTH,Diagnostics never block,17,t_4f11507b;t_6f66f7d1;t_b1945c48;t_76bff4bb;t_d25200d1;t_51e258fc;t_b636081a;t_b7b1729f;t_8fc26ec6,0,1,01;04;08,DONE_TASK_MENTION
+CTRL-I1,CONTROL,Mission Control I1: Authority is logical-role provenance,18,t_d5bc573d;t_76bff4bb;t_d25200d1;t_51e258fc;t_b636081a;t_e6def70a;t_493168b3;t_f0c5bde6,0,1,01;04;08,DONE_TASK_MENTION
+CTRL-I2,CONTROL,Mission Control I2: One canonical project role channel each,8,t_76bff4bb;t_b636081a;t_e6def70a;t_7f3c159a,0,1,01;04,DONE_TASK_MENTION
+CTRL-I3,CONTROL,Mission Control I3: Git is durable truth; chat is an interface,8,t_76bff4bb;t_b636081a;t_e6def70a;t_52ecb2fc,0,1,01;04,DONE_TASK_MENTION
+CTRL-I4,CONTROL,Mission Control I4: Event push is the normal delivery trigger,6,t_76bff4bb,0,0,01;04,DONE_TASK_MENTION
+CTRL-I5,CONTROL,Mission Control I5: Remote-ref absence must be proven,7,t_76bff4bb,0,0,01;04,DONE_TASK_MENTION
+CTRL-I6,CONTROL,Mission Control I6: Deposit is not send; delivery is not consumption,7,t_76bff4bb;t_a6a6ad53;t_18c11b81,0,0,01;04,DONE_TASK_MENTION
+CTRL-I7,CONTROL,"Mission Control I7: One logical message, one semantic execution",9,t_121ce80c;t_5f881b6c;t_6606481d;t_90698a5c;t_9c5c8292,0,0,01;04,DONE_TASK_MENTION
+CTRL-I8,CONTROL,Mission Control I8: Explicit route/type contract,7,t_121ce80c;t_6fbbef40;t_493168b3,0,0,01;04;08,DONE_TASK_MENTION
+CTRL-I9,CONTROL,Mission Control I9: One-shot consumer and singleton ownership,6,t_121ce80c;t_b9fd2f42,0,0,01;04,DONE_TASK_MENTION
+CTRL-I10,CONTROL,Mission Control I10: BUSY requires observable progress,6,t_121ce80c;t_87b55555,0,0,01;04,DONE_TASK_MENTION
+CTRL-I11,CONTROL,Mission Control I11: Stand-down request is never permission,6,t_121ce80c;t_1dc0341f,0,0,01;04,DONE_TASK_MENTION
+CTRL-I12,CONTROL,Mission Control I12: Awaiting ruling survives restart,6,t_121ce80c;t_6d40f400,0,0,01;04,DONE_TASK_MENTION
+CTRL-I13,CONTROL,Mission Control I13: Gate PASS wakes Architect,6,t_121ce80c;t_a1f42011,0,0,01;04,DONE_TASK_MENTION
+CTRL-I14,CONTROL,Mission Control I14: Controller closes tasks; Architect closes phases/projects,6,t_121ce80c;t_a1ac94cd,0,0,01;04,DONE_TASK_MENTION
+CTRL-I15,CONTROL,Mission Control I15: Commit before review,6,t_121ce80c;t_bed7e7a2,0,0,01;04,DONE_TASK_MENTION
+CTRL-I16,CONTROL,Mission Control I16: Graphify is mandatory where contracted,6,t_121ce80c;t_036b2b47,0,0,01;04,DONE_TASK_MENTION
+CTRL-I17,CONTROL,Mission Control I17: One writer,6,t_121ce80c,0,0,01;04,DONE_TASK_MENTION
+CTRL-I18,CONTROL,Mission Control I18: Fail closed,6,t_121ce80c;t_b7a78834,0,0,01;04,DONE_TASK_MENTION
+CTRL-I19,CONTROL,Mission Control I19: Event health is explicit,8,t_121ce80c;t_b7b1729f;t_8fc26ec6,0,0,01;04;08,DONE_TASK_MENTION
+CTRL-I20,CONTROL,Mission Control I20: Live provider push proof is required,6,t_121ce80c;t_a6583c00,0,0,01;04,DONE_TASK_MENTION
+CTRL-I21,CONTROL,Mission Control I21: New blocker admission is bounded,9,t_121ce80c;t_5f881b6c;t_6606481d;t_90698a5c;t_75213a5a,0,0,01;04,DONE_TASK_MENTION
+CTRL-I22,CONTROL,Mission Control I22: Notifications are not authority,9,t_e3846ecf;t_f11ee93a;t_9f136eb4;t_c29707cc;t_59ddfd2f,0,0,01;04,DONE_TASK_MENTION
+CTRL-I23,CONTROL,"Mission Control I23: Model/provider choice is compute routing, not authority",7,t_e3846ecf;t_9f136eb4;t_90720989,0,0,01;04,DONE_TASK_MENTION
+CTRL-GATE0,CONTROL,Gate 0 CONTROL_EVENT_INGRESS,8,t_e3846ecf;t_967fad56;t_ffe011d4,0,0,01;04,DONE_TASK_MENTION
+CTRL-BIND,CONTROL,Controller binding identity,9,t_29202578;t_b7f52cc1;t_e3846ecf;t_59d677a8,0,0,01;04,DONE_TASK_MENTION
+CTRL-HWM,CONTROL,"Gate truth from mailbox, not stale local state",9,t_e3846ecf;t_9f136eb4;t_c29707cc;t_967fad56,0,0,01;04,DONE_TASK_MENTION
+CTRL-EVID,CONTROL,Evidence discipline,9,t_e3846ecf;t_9f136eb4;t_c29707cc;t_967fad56;t_81ac4a36,0,0,01;04,DONE_TASK_MENTION
+CTRL-ESC,CONTROL,Architect escalation tripwires,7,t_e3846ecf;t_967fad56;t_b6424150,0,0,01;04,DONE_TASK_MENTION
+B4-I01,REGRESSION,Build 4 I01 NO_COMMITTED_EVENT_HOLD,0,,0,0,,NO_MENTION
+B4-I02,REGRESSION,Build 4 I02 NO_POSITION_CATCHUP,0,,0,0,,NO_MENTION
+B4-I03,REGRESSION,Build 4 I03 WS_PLUS_REST_EVENT_DISCOVERY,0,,0,0,,NO_MENTION
+B4-I04,REGRESSION,Build 4 I04 NET_EVENT_RECOVERY,0,,0,0,,NO_MENTION
+B4-I05,REGRESSION,Build 4 I05 EVENT_PERSISTENCE,0,,0,0,,NO_MENTION
+B4-I06,REGRESSION,Build 4 I06 EXACTLY_ONCE,0,,0,0,,NO_MENTION
+B4-I07,REGRESSION,Build 4 I07 FRESH_SEND_TIME_TRUTH,0,,0,0,,NO_MENTION
+B4-I08,REGRESSION,Build 4 I08 ONE_SENDER,0,,0,0,,NO_MENTION
+B4-I09,REGRESSION,Build 4 I09 RUNTIME_ACTIVE_SSOT,0,,0,0,,NO_MENTION
+B4-I10,REGRESSION,Build 4 I10 LOCAL_FAILURE_ISOLATION,0,,0,0,,NO_MENTION
+B4-I11,REGRESSION,Build 4 I11 OWNED_SLEEVE_SURVIVAL,0,,0,0,,NO_MENTION
+B4-I12,REGRESSION,Build 4 I12 MODE_SEMANTICS,0,,0,0,,NO_MENTION
+B4-I13,REGRESSION,Build 4 I13 PRESERVE_SIZING,0,,0,0,,NO_MENTION
+B4-I14,REGRESSION,Build 4 I14 FOLLOWER_FILL_EXCLUSION,0,,0,0,,NO_MENTION
+B4-I15,REGRESSION,Build 4 I15 REAL_MARGIN_TRUTH,0,,0,0,,NO_MENTION
+B4-I16,REGRESSION,Build 4 I16 DIAGNOSTICS_NON_BLOCKING,0,,0,0,,NO_MENTION
+B4-I17,REGRESSION,Build 4 I17 WALLET_ADD,0,,0,0,,NO_MENTION
+B4-I18,REGRESSION,Build 4 I18 WALLET_REMOVE,0,,0,0,,NO_MENTION
+B4-I19,REGRESSION,Build 4 I19 WALLET_HOT_RELOAD,0,,0,0,,NO_MENTION
+B4-I20,REGRESSION,Build 4 I20 ENTRY_PRICE_BOUND,0,,0,0,,NO_MENTION
+B4-I21,REGRESSION,Build 4 I21 PRICE_WAIT,0,,0,0,,NO_MENTION
+B4-I22,REGRESSION,Build 4 I22 REDUCTION_CLOSE_NOT_TRAPPED,0,,0,0,,NO_MENTION
+B4-I23,REGRESSION,Build 4 I23 PARTIAL_FILL,0,,0,0,,NO_MENTION
+B4-I24,REGRESSION,Build 4 I24 RECOVERY_CREATES_ZERO_AUTHORITY,0,,0,0,,NO_MENTION
+B4-I25,REGRESSION,Build 4 I25 UNATTRIBUTED_EXPOSURE,0,,0,0,,NO_MENTION
+B4-I26,REGRESSION,Build 4 I26 INDEPENDENT_ORACLE_DISAGREEMENT,0,,0,0,,NO_MENTION
+B4-R01,REGRESSION,Historical regression R01,0,,0,0,,NO_MENTION
+B4-R02,REGRESSION,Historical regression R02,0,,0,0,,NO_MENTION
+B4-R03,REGRESSION,Historical regression R03,0,,0,0,,NO_MENTION
+B4-R04,REGRESSION,Historical regression R04,0,,0,0,,NO_MENTION
+B4-R05,REGRESSION,Historical regression R05,0,,0,0,,NO_MENTION
+B4-R06,REGRESSION,Historical regression R06,0,,0,0,,NO_MENTION
+B4-R07,REGRESSION,Historical regression R07,0,,0,0,,NO_MENTION
+B4-R08,REGRESSION,Historical regression R08,0,,0,0,,NO_MENTION
+B4-R09,REGRESSION,Historical regression R09,0,,0,0,,NO_MENTION
+B4-R10,REGRESSION,Historical regression R10,0,,0,0,,NO_MENTION
+B4-R11,REGRESSION,Historical regression R11,0,,0,0,,NO_MENTION
+B4-R12,REGRESSION,Historical regression R12,0,,0,0,,NO_MENTION
+B4-R13,REGRESSION,Historical regression R13,0,,0,0,,NO_MENTION
+B4-R14,REGRESSION,Historical regression R14,0,,0,0,,NO_MENTION
+B4-R15,REGRESSION,Historical regression R15,0,,0,0,,NO_MENTION
+B4-R16,REGRESSION,Historical regression R16,0,,0,0,,NO_MENTION
+B4-R17,REGRESSION,Historical regression R17,0,,0,0,,NO_MENTION
+B4-R18,REGRESSION,Historical regression R18,0,,0,0,,NO_MENTION
+B4-R19,REGRESSION,Historical regression R19,0,,0,0,,NO_MENTION
+B4-R20,REGRESSION,Historical regression R20,0,,0,0,,NO_MENTION
+B4-R21,REGRESSION,Historical regression R21,0,,0,0,,NO_MENTION
+B4-R22,REGRESSION,Historical regression R22,0,,0,0,,NO_MENTION
+B4-R23,REGRESSION,Historical regression R23,0,,0,0,,NO_MENTION
+B4-R24,REGRESSION,Historical regression R24,0,,0,0,,NO_MENTION
+B4-R25,REGRESSION,Historical regression R25,0,,0,0,,NO_MENTION
+F-ARCH-001,REGRESSION,FAILURES ARCH-001 multiple_position_authorities,0,,0,0,,NO_MENTION
+F-ARCH-002,REGRESSION,FAILURES ARCH-002 engine_owned_its_own_book,0,,0,0,,NO_MENTION
+F-ARCH-003,REGRESSION,FAILURES ARCH-003 copied_trade_events_instead_of_position_state,0,,0,0,,NO_MENTION
+F-ARCH-004,REGRESSION,FAILURES ARCH-004 no_continuous_desired_vs_actual_invariant,0,,0,0,,NO_MENTION
+F-ARCH-005,REGRESSION,FAILURES ARCH-005 shadow_system_could_observe_but_not_control,0,,0,0,,NO_MENTION
+F-ARCH-006,REGRESSION,FAILURES ARCH-006 ui_dashboard_became_state_authority,0,,0,0,,NO_MENTION
+F-ARCH-007,REGRESSION,FAILURES ARCH-007 local_logs_treated_as_truth,0,,0,0,,NO_MENTION
+F-ARCH-008,REGRESSION,FAILURES ARCH-008 per_sleeve_model_conflicted_with_account_net_exchange,0,,0,0,,NO_MENTION
+F-ARCH-009,REGRESSION,FAILURES ARCH-009 multiple_send_paths,0,,0,0,,NO_MENTION
+F-ARCH-010,REGRESSION,FAILURES ARCH-010 recovery_retrofitted_after_live_execution,0,,0,0,,NO_MENTION
+F-ARCH-011,REGRESSION,FAILURES ARCH-011 restart_depended_on_local_replay,0,,0,0,,NO_MENTION
+F-ARCH-012,REGRESSION,FAILURES ARCH-012 premature_scaling_before_single_wallet_invariant,0,,0,0,,NO_MENTION
+F-ARCH-013,REGRESSION,FAILURES ARCH-013 symptom_patch_bloat,0,,0,0,,NO_MENTION
+F-ARCH-014,REGRESSION,FAILURES ARCH-014 patch_constraints_preserved_bad_architecture,0,,0,0,,NO_MENTION
+F-ARCH-015,REGRESSION,FAILURES ARCH-015 no_single_invariant_owner,0,,0,0,,NO_MENTION
+F-LOGIC-001,REGRESSION,FAILURES LOGIC-001 repeated_add_overexposure_loop,0,,0,0,,NO_MENTION
+F-LOGIC-002,REGRESSION,FAILURES LOGIC-002 websocket_mutates_truth_loop,0,,0,0,,NO_MENTION
+F-LOGIC-003,REGRESSION,FAILURES LOGIC-003 synthetic_dedup_key_loop,0,,0,0,,NO_MENTION
+F-LOGIC-004,REGRESSION,FAILURES LOGIC-004 unsafe_reduce_or_exit_loop,0,,0,0,,NO_MENTION
+F-LOGIC-005,REGRESSION,FAILURES LOGIC-005 sub_min_notional_residue_loop,0,,0,0,,NO_MENTION
+F-LOGIC-006,REGRESSION,FAILURES LOGIC-006 opposing_sleeves_account_net_reject_loop,0,,0,0,,NO_MENTION
+F-LOGIC-007,REGRESSION,FAILURES LOGIC-007 hot_reload_subscription_drift_loop,0,,0,0,,NO_MENTION
+F-LOGIC-008,REGRESSION,FAILURES LOGIC-008 local_reconciliation_false_green_loop,0,,0,0,,NO_MENTION
+F-LOGIC-009,REGRESSION,FAILURES LOGIC-009 reconciliation_observes_without_containing_loop,0,,0,0,,NO_MENTION
+F-LOGIC-010,REGRESSION,FAILURES LOGIC-010 recovery_bypass_loop,0,,0,0,,NO_MENTION
+F-LOGIC-011,REGRESSION,FAILURES LOGIC-011 partial_fill_duplicate_delta_loop,0,,0,0,,NO_MENTION
+F-LOGIC-012,REGRESSION,FAILURES LOGIC-012 stale_cache_confidence_loop,0,,0,0,,NO_MENTION
+F-LOGIC-013,REGRESSION,FAILURES LOGIC-013 implementation_confirmation_test_loop,0,,0,0,,NO_MENTION
+F-LOGIC-014,REGRESSION,FAILURES LOGIC-014 one_successful_chain_overclaim_loop,0,,0,0,,NO_MENTION
+F-LOGIC-015,REGRESSION,FAILURES LOGIC-015 unclassified_or_ambiguous_state_loop,0,,0,0,,NO_MENTION
+F-LOGIC-016,REGRESSION,FAILURES LOGIC-016 auto_send_state_pollution_loop,0,,0,0,,NO_MENTION
+F-EXC-001,REGRESSION,FAILURES EXC-001 exchange_snapshot_missing_or_stale,0,,0,0,,NO_MENTION
+F-EXC-002,REGRESSION,FAILURES EXC-002 actual_position_unknown,0,,0,0,,NO_MENTION
+F-EXC-003,REGRESSION,FAILURES EXC-003 desired_actual_mismatch,0,,0,0,,NO_MENTION
+F-EXC-004,REGRESSION,FAILURES EXC-004 open_orders_unknown,0,,0,0,,NO_MENTION
+F-EXC-005,REGRESSION,FAILURES EXC-005 add_when_beyond_target,0,,0,0,,NO_MENTION
+F-EXC-006,REGRESSION,FAILURES EXC-006 wrong_direction_position,0,,0,0,,NO_MENTION
+F-EXC-007,REGRESSION,FAILURES EXC-007 reduce_could_flip,0,,0,0,,NO_MENTION
+F-EXC-008,REGRESSION,FAILURES EXC-008 sub_min_notional_order,0,,0,0,,NO_MENTION
+F-EXC-009,REGRESSION,FAILURES EXC-009 websocket_gap_or_stale,0,,0,0,,NO_MENTION
+F-EXC-010,REGRESSION,FAILURES EXC-010 missing_or_ambiguous_fill_identity,0,,0,0,,NO_MENTION
+F-EXC-011,REGRESSION,FAILURES EXC-011 wallet_subscription_mismatch,0,,0,0,,NO_MENTION
+F-EXC-012,REGRESSION,FAILURES EXC-012 exchange_semantics_violation,0,,0,0,,NO_MENTION
+F-EXC-013,REGRESSION,FAILURES EXC-013 auto_send_disabled,0,,0,0,,NO_MENTION
+F-EXC-014,REGRESSION,FAILURES EXC-014 master_gate_not_dominant,0,,0,0,,NO_MENTION
+F-EXC-015,REGRESSION,FAILURES EXC-015 recovery_requests_direct_send,0,,0,0,,NO_MENTION
+F-EXC-016,REGRESSION,FAILURES EXC-016 ui_value_not_authoritative,0,,0,0,,NO_MENTION
+F-EXC-017,REGRESSION,FAILURES EXC-017 independent_oracle_disagrees,0,,0,0,,NO_MENTION
+F-EXC-018,REGRESSION,FAILURES EXC-018 ownership_or_sleeve_ambiguous,0,,0,0,,NO_MENTION
+F-EXC-019,REGRESSION,FAILURES EXC-019 leader_or_follower_snapshot_stale,0,,0,0,,NO_MENTION
+F-EXC-020,REGRESSION,FAILURES EXC-020 unknown_or_unclassified_event,0,,0,0,,NO_MENTION
+F-UI-001,REGRESSION,FAILURES UI-001 no_truth_tier,0,,0,0,,NO_MENTION
+F-UI-002,REGRESSION,FAILURES UI-002 no_freshness_indicator,0,,0,0,,NO_MENTION
+F-UI-003,REGRESSION,FAILURES UI-003 engine_narrative_displayed_as_truth,0,,0,0,,NO_MENTION
+F-VERIFY-001,REGRESSION,FAILURES VERIFY-001 subsystem_proof_overclaim,0,,0,0,,NO_MENTION
+F-VERIFY-002,REGRESSION,FAILURES VERIFY-002 internal_consistency_not_economic_correctness,0,,0,0,,NO_MENTION
+F-VERIFY-003,REGRESSION,FAILURES VERIFY-003 implementation_derived_tests,0,,0,0,,NO_MENTION
+F-VERIFY-004,REGRESSION,FAILURES VERIFY-004 weakened_or_stale_tests,0,,0,0,,NO_MENTION
+F-VERIFY-005,REGRESSION,FAILURES VERIFY-005 no_strong_live_money_test_ladder,0,,0,0,,NO_MENTION
+F-VERIFY-006,REGRESSION,FAILURES VERIFY-006 no_deterministic_fulfilment_gate,0,,0,0,,NO_MENTION
+F-VERIFY-007,REGRESSION,FAILURES VERIFY-007 examples_instead_of_invariants,0,,0,0,,NO_MENTION
+F-VERIFY-008,REGRESSION,FAILURES VERIFY-008 no_independent_oracle,0,,0,0,,NO_MENTION
+F-PROCESS-001,REGRESSION,FAILURES PROCESS-001 model_responsibility_diffusion,0,,0,0,,NO_MENTION
+F-PROCESS-002,REGRESSION,FAILURES PROCESS-002 accepted_patch_work_after_foundation_declared_unsuitable,0,,0,0,,NO_MENTION
+F-PROCESS-003,REGRESSION,FAILURES PROCESS-003 feature_work_continued_after_truth_failure,0,,0,0,,NO_MENTION
+F-PRODUCT-001,REGRESSION,FAILURES PRODUCT-001 wallet_selection_realised_pnl_bias,0,,0,0,,NO_MENTION
+F-PRODUCT-002,REGRESSION,FAILURES PRODUCT-002 recommendation_fact_confusion,0,,0,0,,NO_MENTION
+F-TEST-001,REGRESSION,FAILURES TEST-001 recorded_production_replay,0,,0,0,,NO_MENTION
+F-TEST-002,REGRESSION,FAILURES TEST-002 repeated_add,0,,0,0,,NO_MENTION
+F-TEST-003,REGRESSION,FAILURES TEST-003 restart_every_lifecycle_point,0,,0,0,,NO_MENTION
+F-TEST-004,REGRESSION,FAILURES TEST-004 dropped_duplicated_reordered_events,0,,0,0,,NO_MENTION
+F-TEST-005,REGRESSION,FAILURES TEST-005 partial_fill_convergence,0,,0,0,,NO_MENTION
+F-TEST-006,REGRESSION,FAILURES TEST-006 opposing_leaders_account_net,0,,0,0,,NO_MENTION
+F-TEST-007,REGRESSION,FAILURES TEST-007 master_gate_dominance,0,,0,0,,NO_MENTION
+F-TEST-008,REGRESSION,FAILURES TEST-008 long_shadow_no_orders,0,,0,0,,NO_MENTION
+F-TEST-009,REGRESSION,FAILURES TEST-009 tiny_capital_canary,0,,0,0,,NO_MENTION
+F-TEST-010,REGRESSION,FAILURES TEST-010 independent_oracle,0,,0,0,,NO_MENTION
+F-GREEN-ONLY-001,REGRESSION,Canonical green condition,0,,0,0,,NO_MENTION
+F25-P01,LIFECYCLE,F25 proof 1,0,,0,0,,NO_MENTION
+F25-P02,LIFECYCLE,F25 proof 2,0,,0,0,,NO_MENTION
+F25-P03,LIFECYCLE,F25 proof 3,0,,0,0,,NO_MENTION
+F25-P04,LIFECYCLE,F25 proof 4,0,,0,0,,NO_MENTION
+F25-P05,LIFECYCLE,F25 proof 5,0,,0,0,,NO_MENTION
+F25-P06,LIFECYCLE,F25 proof 6,0,,0,0,,NO_MENTION
+F25-P07,LIFECYCLE,F25 proof 7,0,,0,0,,NO_MENTION
+F25-P08,LIFECYCLE,F25 proof 8,0,,0,0,,NO_MENTION
+F25-P09,LIFECYCLE,F25 proof 9,0,,0,0,,NO_MENTION
+F25-P10,LIFECYCLE,F25 proof 10,0,,0,0,,NO_MENTION
+F25-X01,LIFECYCLE,F25 automatic fail 1,0,,0,0,,NO_MENTION
+F25-X02,LIFECYCLE,F25 automatic fail 2,0,,0,0,,NO_MENTION
+F25-X03,LIFECYCLE,F25 automatic fail 3,0,,0,0,,NO_MENTION
+F25-X04,LIFECYCLE,F25 automatic fail 4,0,,0,0,,NO_MENTION
+F25-X05,LIFECYCLE,F25 automatic fail 5,0,,0,0,,NO_MENTION
+F25-X06,LIFECYCLE,F25 automatic fail 6,0,,0,0,,NO_MENTION
+F25-X07,LIFECYCLE,F25 automatic fail 7,0,,0,0,,NO_MENTION
+F25-X08,LIFECYCLE,F25 automatic fail 8,0,,0,0,,NO_MENTION
+F-CLAIM-01,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-02,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-03,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-04,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-05,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-06,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-07,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+F-CLAIM-08,REGRESSION,Forbidden claim,0,,0,0,,NO_MENTION
+DONE-01,CONTROL,Measurable DONE 1,8,t_cdba5d5b;t_015c173a,0,0,01;04,DONE_TASK_MENTION
+DONE-02,CONTROL,Measurable DONE 2,8,t_cdba5d5b;t_97aeedc6,0,0,01;04,DONE_TASK_MENTION
+DONE-03,CONTROL,Measurable DONE 3,9,t_cdba5d5b;t_42e0f4e3,0,0,01;04,DONE_TASK_MENTION
+DONE-04,CONTROL,Measurable DONE 4,9,t_dc4b3ab7;t_7dc56d5d,0,0,01;04,DONE_TASK_MENTION
+DONE-05,CONTROL,Measurable DONE 5,8,t_dc4b3ab7;t_021a69fb,0,0,01;04,DONE_TASK_MENTION
+DONE-06,CONTROL,Measurable DONE 6,8,t_dc4b3ab7;t_3be7e3f1,0,0,01;04,DONE_TASK_MENTION
+DONE-07,CONTROL,Measurable DONE 7,12,t_dc4b3ab7;t_69136abf,0,0,01;04,DONE_TASK_MENTION
+DONE-08,CONTROL,Measurable DONE 8,11,t_dc4b3ab7;t_55c9fab6,0,0,01;04,DONE_TASK_MENTION
+DONE-09,CONTROL,Measurable DONE 9,8,t_dc4b3ab7;t_ba323fdd,0,0,01;04,DONE_TASK_MENTION
+DONE-10,CONTROL,Measurable DONE 10,15,t_a8b7b06b;t_b9ead0af;t_aff3260d;t_dc69fe0c;t_fed45ce3;t_63e46446;t_29202578;t_dc4b3ab7;t_a738ea2f,0,0,01;04,DONE_TASK_MENTION
+TN-F01,RISK,Testnet scenario F1: Stale leader capital / oversizing,0,,0,0,,NO_MENTION
+TN-F02,RISK,Testnet scenario F2: Follower materially less liquidation-safe than leader,0,,0,0,,NO_MENTION
+TN-F03,ENGINE,Testnet scenario F3: Configured follower-capital basis / sizing authority,0,,0,0,,NO_MENTION
+TN-F04,ENGINE,Testnet scenario F4: Exit sizing,0,,0,0,,NO_MENTION
+TN-F05,ORDER,Testnet scenario F5: Sub-minimum OPEN/INCREASE escape,0,,0,0,,NO_MENTION
+TN-F06,RISK,Testnet scenario F6: Catastrophic limits used as clamps,0,,0,0,,NO_MENTION
+TN-F07,RISK,Testnet scenario F7: Other-position margin (M_other) omitted,0,,0,0,,NO_MENTION
+TN-F08,RISK,Testnet scenario F8: Unresolved A0 / crossAccountValue,0,,0,0,,NO_MENTION
+TN-F09,SETTLE,Testnet scenario F9: Namespace collision (XYZ:NBIS vs NBIS),0,,0,0,,NO_MENTION
+TN-F10,SETTLE,Testnet scenario F10: Ambiguous intent / 429 storm,0,,0,0,,NO_MENTION
+TN-F11,SETTLE,Testnet scenario F11: Ownership / truth fail-open,0,,0,0,,NO_MENTION
+TN-F12,SETTLE,Testnet scenario F12: Manual reconciliation,0,,0,0,,NO_MENTION
+TN-F13,SETTLE,Testnet scenario F13: Reconciliation tolerance / blind catch-up,0,,0,0,,NO_MENTION
+TN-F14,UI,Testnet scenario F14: UI control looks real but does not govern runtime,0,,0,0,,NO_MENTION
+TN-F15,HEALTH,Testnet scenario F15: Watchdog / supervisor wrong-mode intervention,0,,0,0,,NO_MENTION
+TN-F16,RISK,Testnet scenario F16: Stale risk / account truth at send boundary,0,,0,0,,NO_MENTION
+TN-F17,ENGINE,Testnet scenario F17: Trade direction inferred from position,0,,0,0,,NO_MENTION
+TN-F18,SETTLE,Testnet scenario F18: Duplicate / recovered / out-of-order fills,0,,0,0,,NO_MENTION
+TN-F19,LIFECYCLE,Testnet scenario F19: Startup / restart unintended orders,0,,0,0,,NO_MENTION
+TN-F20,LIFECYCLE,Testnet scenario F20: Sender lease / fencing,0,,0,0,,NO_MENTION
+TN-F21,RISK,Testnet scenario F21: Open-safety failure traps REDUCE/CLOSE,0,,0,0,,NO_MENTION
+TN-F22,UI,Testnet scenario F22: UI minimum / config authority confusion,0,,0,0,,NO_MENTION
+TN-F23,UI,Testnet scenario F23: UI account / position / open-order / risk truth,0,,0,0,,NO_MENTION
+TN-F24,NETWORK,Testnet scenario F24: Shared rate-limit / 429 regression,0,,0,0,,NO_MENTION
+TN-F25,LIFECYCLE,Testnet scenario F25: Deployment / control-plane identity,0,,0,0,,NO_MENTION
+TN-F26,RISK,Testnet scenario F26: Allocation / risk-budget enforcement,0,,0,0,,NO_MENTION
+TN-F27,RISK,Testnet scenario F27: Margin-state divergence without a fill,0,,0,0,,NO_MENTION
+TN-PS1,RISK,Resulting portfolio safety,0,,0,0,,NO_MENTION
+TN-CAMP-01,CONTROL,Testnet campaign: Bounds frozen before first order,0,,0,0,,NO_MENTION
+TN-CAMP-02,CONTROL,Testnet campaign: Flat start,0,,0,0,,NO_MENTION
+TN-CAMP-03,CONTROL,Testnet campaign: Market allowlist,0,,0,0,,NO_MENTION
+TN-CAMP-04,CONTROL,Testnet campaign: Ambiguous-submission stop,0,,0,0,,NO_MENTION
+TN-CAMP-05,CONTROL,Testnet campaign: Cleanup scope,0,,0,0,,NO_MENTION
+TN-CAMP-06,CONTROL,Testnet campaign: Abort conditions,0,,0,0,,NO_MENTION
+TN-CAMP-07,CONTROL,Testnet campaign: Proof environment identity,0,,0,0,,NO_MENTION
+TN-CAMP-08,CONTROL,Testnet campaign: Per-class exchange parity,0,,0,0,,NO_MENTION
+TN-CAMP-09,CONTROL,Testnet campaign: Testnet coverage gaps,0,,0,0,,NO_MENTION
+TN-T1,NETWORK,Testnet transport T1,0,,0,0,,NO_MENTION
+TN-T2,NETWORK,Testnet transport T2,0,,0,0,,NO_MENTION
+TN-T3,NETWORK,Testnet transport T3,0,,0,0,,NO_MENTION
+TN-T4,NETWORK,Testnet transport T4,0,,0,0,,NO_MENTION
+TN-T5,NETWORK,Testnet transport T5,0,,0,0,,NO_MENTION
+TN-T6,NETWORK,Testnet transport T6,0,,0,0,,NO_MENTION
+TN-T7,NETWORK,Testnet transport T7,0,,0,0,,NO_MENTION
+TN-T8,NETWORK,Testnet transport T8,0,,0,0,,NO_MENTION
+TN-T9,NETWORK,Testnet transport T9,0,,0,0,,NO_MENTION
+TN-T10,NETWORK,Testnet transport T10,0,,0,0,,NO_MENTION
+TN-T11,NETWORK,Testnet transport T11,0,,0,0,,NO_MENTION
+TN-T12,NETWORK,Testnet transport T12,0,,0,0,,NO_MENTION
+TN-T13,NETWORK,Testnet transport T13,0,,0,0,,NO_MENTION
+TN-T14,NETWORK,Testnet transport T14,0,,0,0,,NO_MENTION
+TN-T15,NETWORK,Testnet transport T15,0,,0,0,,NO_MENTION
+TN-T16,NETWORK,Testnet transport T16,0,,0,0,,NO_MENTION
+TN-T17,NETWORK,Testnet transport T17,0,,0,0,,NO_MENTION
+TN-A1,NETWORK,Transport attack case A1,0,,0,0,,NO_MENTION
+TN-A2,NETWORK,Transport attack case A2,0,,0,0,,NO_MENTION
+TN-A3,NETWORK,Transport attack case A3,0,,0,0,,NO_MENTION
+TN-A4,NETWORK,Transport attack case A4,0,,0,0,,NO_MENTION
+TN-A5,NETWORK,Transport attack case A5,0,,0,0,,NO_MENTION
+TN-A6,NETWORK,Transport attack case A6,0,,0,0,,NO_MENTION
+TN-A7,NETWORK,Transport attack case A7,0,,0,0,,NO_MENTION
+TN-A8,NETWORK,Transport attack case A8,0,,0,0,,NO_MENTION
+HARN-01,CONTROL,No direct order calls in the harness,7,t_77665890,0,0,01;04,DONE_TASK_MENTION
+HARN-02,CONTROL,Order-site census covers every executable file,10,t_77665890;t_46443a25;t_0ac9f8a3,0,0,01;04;08,DONE_TASK_MENTION
+HARN-03,CONTROL,One engine for testnet and mainnet,5,t_77665890,0,0,01;04,DONE_TASK_MENTION
+HARN-04,CONTROL,Secrets never leak,9,t_77665890;t_46443a25,0,0,01;04;08,DONE_TASK_MENTION
+HARN-05,CONTROL,Evidence states only what ran,7,t_77665890,0,0,01;04,DONE_TASK_MENTION
+HARN-06,CONTROL,False-control census,8,t_77665890;t_25692bff;t_46443a25,0,0,01;04;08,DONE_TASK_MENTION
+HARN-07,CONTROL,Agents do not share a worktree,11,t_0073c52e;t_74de9019,0,0,01;04,DONE_TASK_MENTION
+ENG-VAL-01,ENGINE,No fabricated defaults,0,,0,0,,NO_MENTION
+ENG-VAL-02,ENGINE,Non-finite values rejected,0,,0,0,,NO_MENTION
+ENG-VAL-03,ENGINE,Malformed exchange data rejected,0,,0,0,,NO_MENTION
+ENG-VAL-04,ENGINE,Maintenance margin from exchange tables,0,,0,0,,NO_MENTION
+INC-01,REGRESSION,Large exchange position visible,10,t_4f11507b;t_dc69fe0c;t_3cc5bffa;t_310e6820;t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-02,REGRESSION,Shared-symbol exposure counted,6,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-03,REGRESSION,Account vs engine position diff surfaced,13,t_4f11507b;t_dc69fe0c;t_3cc5bffa;t_310e6820;t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-04,REGRESSION,Ledger rows unsupported by exchange,11,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-05,REGRESSION,External and residual exposure categorised,6,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-06,REGRESSION,No duplicate live fills,6,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-07,REGRESSION,HIP-3 namespace consistent,7,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-08,REGRESSION,HIP-3 price from its own book,7,t_0073c52e,0,0,01;04,DONE_TASK_MENTION
+INC-09,REGRESSION,Unknown spot/asset meta fails closed,9,t_0073c52e;t_e6bc92c5;t_714d45da;t_27d2a1b9,0,0,01;04,DONE_TASK_MENTION
+INC-10,REGRESSION,Unproven send is ACTIVE_RED,10,t_4f11507b;t_dc69fe0c;t_0073c52e;t_74de9019,0,0,01;04,DONE_TASK_MENTION
+INC-11,HEALTH,Engine death is visible,14,t_fa4a55d3;t_6f66f7d1;t_86fd9609;t_8c2de538;t_6e53ba2b;t_e38666ac,0,0,01;04,DONE_TASK_MENTION
+INC-12,REGRESSION,Minimum notional for every lifecycle,15,t_86fd9609;t_6e53ba2b;t_e38666ac;t_48872077;t_714d45da;t_27d2a1b9,0,0,01;04,DONE_TASK_MENTION
+INC-13,UI,Displayed target is the gated target,11,t_86fd9609;t_6e53ba2b;t_e38666ac;t_5f5341cd,0,0,01;04,DONE_TASK_MENTION
+INC-14,UI,No false budget or decorative input,8,t_86fd9609;t_6e53ba2b;t_e38666ac;t_f155ec1a,0,0,01;04,DONE_TASK_MENTION
+INC-15,UI,Close-only with open exposure is visible,8,t_86fd9609;t_6e53ba2b;t_e38666ac;t_6f0c20b0,0,0,01;04,DONE_TASK_MENTION
+INC-16,UI,Metric source and freshness shown,8,t_86fd9609;t_6e53ba2b;t_e38666ac;t_dd0ab000,0,0,01;04,DONE_TASK_MENTION
+INC-17,UI,PnL fee basis labelled,8,t_86fd9609;t_6e53ba2b;t_e38666ac;t_42be8ff6,0,0,01;04,DONE_TASK_MENTION
+INC-18,LIFECYCLE,Operator control resolves to the running release,15,t_b74affa7;t_3cdb4e1a;t_86fd9609;t_6e53ba2b;t_e38666ac;t_3852fd17,0,0,01;04,DONE_TASK_MENTION
+UI-FP-001,UI,Header / Safety: Wallets header,14,t_74cda5e9;t_b9d358f4;t_86fd9609;t_6e53ba2b;t_e38666ac;t_1e84d2cf;t_d3e65778;t_a7eaf165;t_9ed7bcbf,0,0,01;04,DONE_TASK_MENTION
+UI-FP-002,UI,Header / Safety: LIVE mode count,9,t_86fd9609;t_6e53ba2b;t_e38666ac;t_a9e9a58c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-003,UI,Header / Safety: CLO mode count,9,t_86fd9609;t_6e53ba2b;t_e38666ac;t_78d40ca3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-004,UI,Header / Safety: OFF mode count,9,t_86fd9609;t_6e53ba2b;t_e38666ac;t_9adb33bf,0,0,01;04,DONE_TASK_MENTION
+UI-FP-005,UI,Header / Safety: Real order sending header,9,t_86fd9609;t_6e53ba2b;t_e38666ac;t_3c34397d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-006,UI,Header / Safety: WS header,9,t_86fd9609;t_6e53ba2b;t_e38666ac;t_27a12cd8,0,0,01;04,DONE_TASK_MENTION
+UI-FP-007,UI,Header / Safety: REAL ORDERS safety strip,13,t_86fd9609;t_8c2de538;t_6e53ba2b;t_e38666ac;t_6a799694,0,0,01;04,DONE_TASK_MENTION
+UI-FP-008,UI,Header / Safety: Restart caveat,14,t_65aa985e;t_c1bf8ec5;t_6bde87f8;t_4c1478a5;t_bea98740;t_6824a32f,0,0,01;04,DONE_TASK_MENTION
+UI-FP-009,UI,Live Copy Status cards: LIVE INTEGRITY,12,t_c1bf8ec5;t_6bde87f8;t_4c1478a5;t_94db2b4f;t_399c9146;t_074548ae,0,0,01;04,DONE_TASK_MENTION
+UI-FP-010,UI,Live Copy Status cards: WS status,9,t_c1bf8ec5;t_6bde87f8;t_4c1478a5;t_67b24d13,0,0,01;04,DONE_TASK_MENTION
+UI-FP-011,UI,Live Copy Status cards: Copy Poll,9,t_c1bf8ec5;t_6bde87f8;t_4c1478a5;t_3417cc24,0,0,01;04,DONE_TASK_MENTION
+UI-FP-012,UI,Live Copy Status cards: MASTER REAL ORDERS,15,t_c1bf8ec5;t_2b312d5c;t_70f4d68b;t_495f69f1;t_c0666e03;t_986e87d5;t_0807e043;t_a40e5af7;t_4c1478a5;t_054ae800,0,0,01;04,DONE_TASK_MENTION
+UI-FP-013,UI,Live Copy Status cards: Active/subscribed wallets,15,t_c1bf8ec5;t_2b312d5c;t_495f69f1;t_986e87d5;t_a40e5af7;t_4c1478a5;t_94db2b4f;t_399c9146;t_02db4113,0,0,01;04,DONE_TASK_MENTION
+UI-FP-014,UI,Live Copy Status cards: Last send,12,t_c1bf8ec5;t_2b312d5c;t_495f69f1;t_986e87d5;t_a40e5af7;t_4c1478a5;t_061e5621,0,0,01;04,DONE_TASK_MENTION
+UI-FP-015,UI,Live Copy Status cards: Last fill,8,t_4c1478a5;t_0ec4b944,0,0,01;04,DONE_TASK_MENTION
+UI-FP-016,UI,Live Copy Status cards: Last reject,8,t_4c1478a5;t_a5bd46c0,0,0,01;04,DONE_TASK_MENTION
+UI-FP-017,UI,Live Copy Status cards: Last latency warning,12,t_c1bf8ec5;t_2b312d5c;t_495f69f1;t_986e87d5;t_a40e5af7;t_4c1478a5;t_54fe6eb0,0,0,01;04,DONE_TASK_MENTION
+UI-FP-018,UI,Real Account cards: Portfolio Value,11,t_4c1478a5;t_94db2b4f;t_399c9146;t_6a58b1ed,0,0,01;04,DONE_TASK_MENTION
+UI-FP-019,UI,Real Account cards: Unrealized PnL,8,t_4c1478a5;t_d210a9f3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-020,UI,Real Account cards: Realized PnL,8,t_4c1478a5;t_414b428a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-021,UI,Real Account cards: Open Positions,8,t_4c1478a5;t_5458bde3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-022,UI,Real Account cards: Live Exposure,9,t_4c1478a5;t_bea98740;t_a246c0c6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-023,UI,Real Account cards: Last Fill,14,t_2d521fd7;t_ab67f042;t_bae1ce13;t_c5197f07;t_6cd6fd7d;t_cdb23f60;t_f9132a18;t_39b55ddc,0,0,01;04,DONE_TASK_MENTION
+UI-FP-024,UI,Real Account cards: Last Reject,8,t_2d521fd7;t_0ac46d2d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-025,UI,Graph: Account graph total PnL,12,t_c1bf8ec5;t_2b312d5c;t_495f69f1;t_986e87d5;t_a40e5af7;t_2d521fd7;t_fab5b011,0,0,01;04,DONE_TASK_MENTION
+UI-FP-026,UI,Graph: Account graph realized PnL,8,t_2d521fd7;t_ad89f42a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-027,UI,Graph: Account graph drawdown,8,t_2d521fd7;t_38c76b43,0,0,01;04,DONE_TASK_MENTION
+UI-FP-028,UI,Graph: Selected wallet PnL graph,7,t_2d521fd7;t_3debb982,0,0,01;04,DONE_TASK_MENTION
+UI-FP-029,UI,Graph: Selected wallet exposure graph,12,t_c1bf8ec5;t_2b312d5c;t_495f69f1;t_986e87d5;t_a40e5af7;t_2d521fd7;t_bae75a31,0,0,01;04,DONE_TASK_MENTION
+UI-FP-030,UI,Graph controls: Graph range controls,11,t_c1bf8ec5;t_ab0d0f07;t_2016d9f8;t_a78e24ee;t_2d521fd7;t_324dae8e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-031,UI,Live Copy Wallets row: Wallet,8,t_2d521fd7;t_be6c6d48,0,0,01;04,DONE_TASK_MENTION
+UI-FP-032,UI,Live Copy Wallets row: Mode,8,t_2d521fd7;t_4ed2f597,0,0,01;04,DONE_TASK_MENTION
+UI-FP-033,UI,Live Copy Wallets row: Eligibility,8,t_2d521fd7;t_deca6e68,0,0,01;04,DONE_TASK_MENTION
+UI-FP-034,UI,Live Copy Wallets row: Connection pill,8,t_2d521fd7;t_0595b822,0,0,01;04,DONE_TASK_MENTION
+UI-FP-035,UI,Live Copy Wallets row: Live PnL realized,8,t_2d521fd7;t_79ec6f13,0,0,01;04,DONE_TASK_MENTION
+UI-FP-036,UI,Live Copy Wallets row: Live PnL unrealized,8,t_2d521fd7;t_1510dc44,0,0,01;04,DONE_TASK_MENTION
+UI-FP-037,UI,Live Copy Wallets row: Live PnL net,13,t_2d521fd7;t_ab67f042;t_bae1ce13;t_c5197f07;t_6cd6fd7d;t_cdb23f60;t_c493af4b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-038,UI,Live Copy Wallets row: PnL status,11,t_3f0a8f52;t_f84ce8ce;t_34cd0247;t_25fb9a97;t_9dffdf37,0,0,01;04,DONE_TASK_MENTION
+UI-FP-039,UI,Live Copy Wallets row: Lead-copy total diff,8,t_3f0a8f52;t_e3051b98,0,0,01;04,DONE_TASK_MENTION
+UI-FP-040,UI,Live Copy Wallets row: Lead-copy avg diff,8,t_3f0a8f52;t_247c950e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-041,UI,Live Copy Wallets row: Lead-copy avg bps,10,t_c1bf8ec5;t_ab0d0f07;t_a78e24ee;t_3f0a8f52;t_f6020b9d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-042,UI,Live Copy Wallets row: Lead-copy worst bps,11,t_3f0a8f52;t_64d47515,1,0,01;04,DONE_TASK_MENTION
+UI-FP-043,UI,Live Copy Wallets row: Filled count,11,t_3f0a8f52;t_886bdbb7,0,0,01;04,DONE_TASK_MENTION
+UI-FP-044,UI,Live Copy Wallets row: Exit count,7,t_3f0a8f52,0,0,01;04,DONE_TASK_MENTION
+UI-FP-045,UI,Live Copy Wallets row: Recent rejects,7,t_3f0a8f52;t_b9158ae0,0,0,01;04,DONE_TASK_MENTION
+UI-FP-046,UI,Live Copy Wallets row: Recent blocks,7,t_3f0a8f52;t_2daaf0f3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-047,UI,Live Copy Wallets row: Exposure,7,t_3f0a8f52;t_7b07fb49,0,0,01;04,DONE_TASK_MENTION
+UI-FP-048,UI,Live Copy Wallets row: Open pos,10,t_c1bf8ec5;t_ab0d0f07;t_a78e24ee;t_3f0a8f52;t_5ecf22b3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-049,UI,Live Copy Wallets row: DD,7,t_3f0a8f52;t_155dc224,0,0,01;04,DONE_TASK_MENTION
+UI-FP-050,UI,Live Copy Wallets row: MaxDD,7,t_3f0a8f52;t_c7f28ebd,0,0,01;04,DONE_TASK_MENTION
+UI-FP-051,UI,Live Copy Wallets row: Last fill,7,t_3f0a8f52;t_653433db,0,0,01;04,DONE_TASK_MENTION
+UI-FP-052,UI,Live Copy Wallets row: Controls mode,13,t_c1bf8ec5;t_ab0d0f07;t_a78e24ee;t_3f0a8f52;t_f84ce8ce;t_34cd0247;t_25fb9a97;t_8139692e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-053,UI,Live Copy Wallets row: Controls copy model,11,t_4a4bbc23;t_49ced09c;t_87f87d2b;t_773d2803;t_0cb8250b,1,1,01;04,DONE_TASK_MENTION
+UI-FP-054,UI,Live Copy Wallets row: Controls fixed notional,10,t_c1bf8ec5;t_ab0d0f07;t_a78e24ee;t_4a4bbc23;t_e0c1dd75,0,0,01;04,DONE_TASK_MENTION
+UI-FP-055,UI,Live Copy Wallets row: Controls norm base,10,t_c1bf8ec5;t_ab0d0f07;t_a78e24ee;t_4a4bbc23;t_6f6cce83,0,0,01;04,DONE_TASK_MENTION
+UI-FP-056,UI,Live Copy Wallets row: Controls leader equity base,10,t_4a4bbc23;t_87f87d2b;t_773d2803;t_bbc85dad,1,1,01;04,DONE_TASK_MENTION
+UI-FP-057,UI,Wallet expanded detail A: Detail realized PnL,7,t_4a4bbc23;t_d1f577df,0,0,01;04,DONE_TASK_MENTION
+UI-FP-058,UI,Wallet expanded detail A: Detail unrealized PnL,7,t_4a4bbc23;t_feaf1d5a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-059,UI,Wallet expanded detail A: Detail net PnL,7,t_4a4bbc23;t_77487171,0,0,01;04,DONE_TASK_MENTION
+UI-FP-060,UI,Wallet expanded detail A: Detail exposure,9,t_c1bf8ec5;t_95515f5a;t_4a4bbc23;t_00e9a9a5,0,0,01;04,DONE_TASK_MENTION
+UI-FP-061,UI,Wallet expanded detail A: Detail DD,7,t_4a4bbc23;t_db0c5b12,0,0,01;04,DONE_TASK_MENTION
+UI-FP-062,UI,Wallet expanded detail A: Detail MaxDD,7,t_4a4bbc23;t_d0246973,0,0,01;04,DONE_TASK_MENTION
+UI-FP-063,UI,Wallet expanded detail A: Detail PnL status,7,t_4a4bbc23;t_2d2ec807,0,0,01;04,DONE_TASK_MENTION
+UI-FP-064,UI,Wallet expanded detail A: Detail attribution,7,t_4a4bbc23;t_feaaf8e5,0,0,01;04,DONE_TASK_MENTION
+UI-FP-065,UI,Wallet expanded detail A: Detail confirmed realized match,7,t_4a4bbc23;t_eaddd431,0,0,01;04,DONE_TASK_MENTION
+UI-FP-066,UI,Wallet expanded detail A: Detail cumulative rejects/blocks/previews,7,t_4a4bbc23;t_55ac2921,0,0,01;04,DONE_TASK_MENTION
+UI-FP-067,UI,Wallet expanded detail B Open Positions: Open coin,8,t_4a4bbc23;t_49ced09c;t_24e664e4,0,0,01;04,DONE_TASK_MENTION
+UI-FP-068,UI,Wallet expanded detail B Open Positions: Open side,11,t_21691f27;t_6acfd60b;t_5e656bd7;t_a2460b1f;t_8e3a2b30;t_4a3059ac,1,0,01;04,DONE_TASK_MENTION
+UI-FP-069,UI,Wallet expanded detail B Open Positions: Open size,7,t_21691f27;t_b836a458,0,0,01;04,DONE_TASK_MENTION
+UI-FP-070,UI,Wallet expanded detail B Open Positions: Open entry px,7,t_21691f27;t_c66c91b1,0,0,01;04,DONE_TASK_MENTION
+UI-FP-071,UI,Wallet expanded detail B Open Positions: Open mark px,7,t_21691f27;t_bb14114f,0,0,01;04,DONE_TASK_MENTION
+UI-FP-072,UI,Wallet expanded detail B Open Positions: Open unrealized PnL,7,t_21691f27;t_de3b8427,0,0,01;04,DONE_TASK_MENTION
+UI-FP-073,UI,Wallet expanded detail B Open Positions: Open exposure,7,t_21691f27;t_2ed300de,0,0,01;04,DONE_TASK_MENTION
+UI-FP-074,UI,Wallet expanded detail B Open Positions: Open exchange match,7,t_21691f27;t_c6c7becc,0,0,01;04,DONE_TASK_MENTION
+UI-FP-075,UI,Wallet expanded detail C Friction: Friction time,8,t_21691f27;t_8e3a2b30;t_4b24f142,1,0,01;04,DONE_TASK_MENTION
+UI-FP-076,UI,Wallet expanded detail C Friction: Friction coin,10,t_770ce423;t_95515f5a;t_21691f27;t_175900ec,0,0,01;04,DONE_TASK_MENTION
+UI-FP-077,UI,Wallet expanded detail C Friction: Friction side,10,t_21691f27;t_69b857e1,0,0,01;04,DONE_TASK_MENTION
+UI-FP-078,UI,Wallet expanded detail C Friction: Leader/ref px,13,t_770ce423;t_95515f5a;t_21691f27;t_d85ea152,0,0,01;04,DONE_TASK_MENTION
+UI-FP-079,UI,Wallet expanded detail C Friction: Our fill px,10,t_770ce423;t_95515f5a;t_21691f27;t_e540ea03,0,0,01;04,DONE_TASK_MENTION
+UI-FP-080,UI,Wallet expanded detail C Friction: Friction size,7,t_21691f27;t_e5081087,0,0,01;04,DONE_TASK_MENTION
+UI-FP-081,UI,Wallet expanded detail C Friction: Diff $,7,t_21691f27;t_46df8083,0,0,01;04,DONE_TASK_MENTION
+UI-FP-082,UI,Wallet expanded detail C Friction: Diff bps,10,t_21691f27;t_6acfd60b;t_5e656bd7;t_a2460b1f;t_f4fde353,0,0,01;04,DONE_TASK_MENTION
+UI-FP-083,UI,Wallet expanded detail C Friction: Limit px,8,t_39e8fa87;t_fd7e620d;t_873f8b25,0,0,01;04,DONE_TASK_MENTION
+UI-FP-084,UI,Wallet expanded detail C Friction: Fill-vs-limit bps,10,t_770ce423;t_95515f5a;t_39e8fa87;t_148bca02,0,0,01;04,DONE_TASK_MENTION
+UI-FP-085,UI,Wallet expanded detail C Friction: Friction OID,7,t_39e8fa87;t_8dde075c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-086,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned wallet,7,t_39e8fa87;t_47e753a0,0,0,01;04,DONE_TASK_MENTION
+UI-FP-087,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned coin,7,t_39e8fa87;t_9ed6feaf,0,0,01;04,DONE_TASK_MENTION
+UI-FP-088,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned side,10,t_770ce423;t_95515f5a;t_39e8fa87;t_0606ff4e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-089,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned signed size,10,t_770ce423;t_1f5c705a;t_39e8fa87;t_d4d96504,0,0,01;04,DONE_TASK_MENTION
+UI-FP-090,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned avg entry,10,t_770ce423;t_1f5c705a;t_39e8fa87;t_23b302f6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-091,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned ledger/exchange,7,t_39e8fa87;t_d387ef88,0,0,01;04,DONE_TASK_MENTION
+UI-FP-092,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned exchange size,7,t_39e8fa87;t_976f6669,0,0,01;04,DONE_TASK_MENTION
+UI-FP-093,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned last copy fill,7,t_39e8fa87;t_547c9a66,0,0,01;04,DONE_TASK_MENTION
+UI-FP-094,UI,Real User Copy Positions / OWNED COPY POSITIONS: Owned last updated,7,t_39e8fa87;t_02931381,0,0,01;04,DONE_TASK_MENTION
+UI-FP-095,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan coin,7,t_39e8fa87,0,0,01;04,DONE_TASK_MENTION
+UI-FP-096,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan exchange size,7,t_39e8fa87,0,0,01;04,DONE_TASK_MENTION
+UI-FP-097,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan entry px,8,t_39e8fa87;t_fd7e620d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-098,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan mark px,8,t_3319351b;t_525fc82a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-099,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan unrealized PnL,7,t_3319351b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-100,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan status,10,t_b9d358f4;t_3319351b;t_2341ec44;t_8961af12,0,0,01;04,DONE_TASK_MENTION
+UI-FP-101,UI,Real User Copy Positions / ACCOUNT-LEVEL ORPHAN EXCHANGE: Orphan context,9,t_3319351b;t_2341ec44,0,0,01;04,DONE_TASK_MENTION
+UI-FP-102,UI,Positions tab: Shared-symbol residual row visibility,7,t_3319351b;t_3e8921ec,0,0,01;04,DONE_TASK_MENTION
+UI-FP-103,UI,Execution Quality table: Time,7,t_3319351b;t_fd4c5fcd,0,0,01;04,DONE_TASK_MENTION
+UI-FP-104,UI,Execution Quality table: Wallet,7,t_3319351b;t_e7fc6d63,0,0,01;04,DONE_TASK_MENTION
+UI-FP-105,UI,Execution Quality table: Coin,7,t_3319351b;t_1459a5ae,0,0,01;04,DONE_TASK_MENTION
+UI-FP-106,UI,Execution Quality table: Side,7,t_3319351b;t_ebab42de,0,0,01;04,DONE_TASK_MENTION
+UI-FP-107,UI,Execution Quality table: Status,10,t_770ce423;t_1f5c705a;t_3319351b;t_cedd28fe,0,0,01;04,DONE_TASK_MENTION
+UI-FP-108,UI,Execution Quality table: Terminal state,7,t_3319351b;t_a96cf081,0,0,01;04,DONE_TASK_MENTION
+UI-FP-109,UI,Execution Quality table: Operator action,10,t_770ce423;t_1f5c705a;t_3319351b;t_801db0c3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-110,UI,Execution Quality table: Reject category,10,t_770ce423;t_1f5c705a;t_3319351b;t_182a26fa,0,0,01;04,DONE_TASK_MENTION
+UI-FP-111,UI,Execution Quality table: OID,7,t_3319351b;t_731c1b3d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-112,UI,Execution Quality table: Fill avg px,11,t_3319351b;t_525fc82a;t_2c4988a6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-113,UI,Execution Quality table: Size,15,t_28b06c09;t_0b272443;t_cbb9fb32;t_11e3079e;t_020a0fd6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-114,UI,Execution Quality table: Pos before -> after,7,t_28b06c09;t_84fc3ea2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-115,UI,Execution Quality table: Leader?send ms,10,t_770ce423;t_1f5c705a;t_28b06c09;t_c48d49c4,0,0,01;04,DONE_TASK_MENTION
+UI-FP-116,UI,Execution Quality table: Total ms,7,t_28b06c09;t_bb11e775,0,0,01;04,DONE_TASK_MENTION
+UI-FP-117,UI,Execution Quality table: Symbol ms,7,t_28b06c09;t_0bb35c48,0,0,01;04,DONE_TASK_MENTION
+UI-FP-118,UI,Execution Quality table: SDK ms,7,t_28b06c09;t_f0ecb782,0,0,01;04,DONE_TASK_MENTION
+UI-FP-119,UI,Execution Quality table: Exchange ms,10,t_770ce423;t_9dee8e17;t_28b06c09;t_5e0a1a61,0,0,01;04,DONE_TASK_MENTION
+UI-FP-120,UI,Execution Quality table: Error,10,t_770ce423;t_9dee8e17;t_28b06c09;t_8df407e2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-121,UI,Order Intents / Audit table: Time,7,t_28b06c09;t_1c11fde1,0,0,01;04,DONE_TASK_MENTION
+UI-FP-122,UI,Order Intents / Audit table: Wallet,7,t_28b06c09;t_d6f8c863,0,0,01;04,DONE_TASK_MENTION
+UI-FP-123,UI,Order Intents / Audit table: Coin,7,t_28b06c09;t_5d65dea3,0,0,01;04,DONE_TASK_MENTION
+UI-FP-124,UI,Order Intents / Audit table: Side,7,t_28b06c09;t_ab576fe4,0,0,01;04,DONE_TASK_MENTION
+UI-FP-125,UI,Order Intents / Audit table: Source/Reason,7,t_28b06c09;t_c30caa30,0,0,01;04,DONE_TASK_MENTION
+UI-FP-126,UI,Order Intents / Audit table: Status,7,t_28b06c09;t_ad4b9dc2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-127,UI,Order Intents / Audit table: Decision,9,t_28b06c09;t_0b272443;t_cbb9fb32;t_1d2a607a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-128,UI,Order Intents / Audit table: Decision reason,8,t_77dafd26;t_43f59471;t_4b51b794,0,0,01;04,DONE_TASK_MENTION
+UI-FP-129,UI,Order Intents / Audit table: Suggested limit,7,t_77dafd26;t_1f283be4,0,0,01;04,DONE_TASK_MENTION
+UI-FP-130,UI,Order Intents / Audit table: Diff %,7,t_77dafd26;t_1430778a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-131,UI,Order Intents / Audit table: Manual?,7,t_77dafd26;t_7a5c127c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-132,UI,Order Intents / Audit table: Intent note,7,t_77dafd26;t_a58e734e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-133,UI,Order Intents / Audit table: Real order result,10,t_770ce423;t_9dee8e17;t_77dafd26;t_cf1c54b5,0,0,01;04,DONE_TASK_MENTION
+UI-FP-134,UI,Reconciliation / Actionable Critical Items: Event,7,t_77dafd26;t_dd3c85ec,0,0,01;04,DONE_TASK_MENTION
+UI-FP-135,UI,Reconciliation / Actionable Critical Items: Status,7,t_77dafd26;t_f4519a57,0,0,01;04,DONE_TASK_MENTION
+UI-FP-136,UI,Reconciliation / Actionable Critical Items: Action,7,t_77dafd26;t_1b5468c2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-137,UI,Reconciliation / Actionable Critical Items: Reject category,10,t_770ce423;t_9dee8e17;t_77dafd26;t_fcca2845,0,0,01;04,DONE_TASK_MENTION
+UI-FP-138,UI,Reconciliation / Actionable Critical Items: Terminal state,7,t_77dafd26;t_cd681b60,0,0,01;04,DONE_TASK_MENTION
+UI-FP-139,UI,Reconciliation / Actionable Critical Items: Coin,10,t_770ce423;t_9dee8e17;t_77dafd26;t_bde8e14c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-140,UI,Reconciliation / Actionable Critical Items: Wallet,10,t_770ce423;t_9dee8e17;t_77dafd26;t_d63a2847,0,0,01;04,DONE_TASK_MENTION
+UI-FP-141,UI,Reconciliation / Actionable Critical Items: Intent,7,t_77dafd26;t_99379d33,0,0,01;04,DONE_TASK_MENTION
+UI-FP-142,UI,Reconciliation / Actionable Critical Items: Notes,8,t_77dafd26;t_43f59471;t_3b5d8ef9,0,0,01;04,DONE_TASK_MENTION
+UI-FP-143,UI,Reconciliation / Warnings: Event,12,t_9050aeaf;t_6a14e07a;t_4f5af2e9;t_9691cbb6;t_24186f2f,1,1,01;04,DONE_TASK_MENTION
+UI-FP-144,UI,Reconciliation / Warnings: Status,8,t_9050aeaf;t_a145c55b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-145,UI,Reconciliation / Warnings: Action,10,t_674c5537;t_9050aeaf;t_488a51c8,0,0,01;04,DONE_TASK_MENTION
+UI-FP-146,UI,Reconciliation / Warnings: Reject category,8,t_9050aeaf;t_b5ff369c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-147,UI,Reconciliation / Warnings: Terminal state,13,t_9050aeaf;t_8bc45b0d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-148,UI,Reconciliation / Warnings: Coin,11,t_9050aeaf;t_520c1a44,0,0,01;04,DONE_TASK_MENTION
+UI-FP-149,UI,Reconciliation / Warnings: Wallet,11,t_3cdb4e1a;t_674c5537;t_9050aeaf;t_b3cdb2e2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-150,UI,Reconciliation / Warnings: Intent,11,t_3cdb4e1a;t_674c5537;t_9050aeaf;t_a6c24cc2,0,0,01;04,DONE_TASK_MENTION
+UI-FP-151,UI,Reconciliation / Warnings: Notes,8,t_9050aeaf;t_eb1b8308,0,0,01;04,DONE_TASK_MENTION
+UI-FP-152,UI,Reconciliation / Historical / Legacy Items: Status,8,t_9050aeaf;t_c271c006,0,0,01;04,DONE_TASK_MENTION
+UI-FP-153,UI,Reconciliation / Historical / Legacy Items: Wallet,8,t_9050aeaf;t_89432ccd,0,0,01;04,DONE_TASK_MENTION
+UI-FP-154,UI,Reconciliation / Historical / Legacy Items: Coin,8,t_9050aeaf;t_e0c51651,0,0,01;04,DONE_TASK_MENTION
+UI-FP-155,UI,Reconciliation / Historical / Legacy Items: Intent,8,t_9050aeaf;t_31b48680,0,0,01;04,DONE_TASK_MENTION
+UI-FP-156,UI,Reconciliation / Historical / Legacy Items: Issue,8,t_9050aeaf;t_064f1eea,0,0,01;04,DONE_TASK_MENTION
+UI-FP-157,UI,Reconciliation / Account-Level Orphan Context: Severity,9,t_9050aeaf;t_4f5af2e9,0,0,01;04,DONE_TASK_MENTION
+UI-FP-158,UI,Reconciliation / Account-Level Orphan Context: Wallet,8,t_44e1f79d;t_8daf8e9c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-159,UI,Reconciliation / Account-Level Orphan Context: Coin,7,t_44e1f79d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-160,UI,Reconciliation / Account-Level Orphan Context: Issue,7,t_44e1f79d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-161,UI,Reconciliation / Account-Level Orphan Context: Manual ledger,7,t_44e1f79d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-162,UI,Reconciliation / Account-Level Orphan Context: Exchange,7,t_44e1f79d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-163,UI,Reconciliation / Account-Level Orphan Context: Action,7,t_44e1f79d,0,0,01;04,DONE_TASK_MENTION
+UI-FP-164,UI,WS Health Detail: Wallet,7,t_44e1f79d;t_028544b1,0,0,01;04,DONE_TASK_MENTION
+UI-FP-165,UI,WS Health Detail: Current,10,t_3cdb4e1a;t_674c5537;t_44e1f79d;t_44831679,0,0,01;04,DONE_TASK_MENTION
+UI-FP-166,UI,WS Health Detail: Grade,7,t_44e1f79d;t_85dec45a,0,0,01;04,DONE_TASK_MENTION
+UI-FP-167,UI,WS Health Detail: Thread,11,t_3cdb4e1a;t_2893eca2;t_674c5537;t_310e6820;t_44e1f79d;t_2a2df980,0,0,01;04,DONE_TASK_MENTION
+UI-FP-168,UI,WS Health Detail: Reconnect/min,11,t_3cdb4e1a;t_2893eca2;t_674c5537;t_310e6820;t_44e1f79d;t_c2f0a2fa,0,0,01;04,DONE_TASK_MENTION
+UI-FP-169,UI,WS Health Detail: Processed,7,t_44e1f79d;t_99d3b503,0,0,01;04,DONE_TASK_MENTION
+UI-FP-170,UI,WS Health Detail: Raw msg,7,t_44e1f79d;t_60f9b772,0,0,01;04,DONE_TASK_MENTION
+UI-FP-171,UI,WS Health Detail: Parsed,7,t_44e1f79d;t_48339a2c,0,0,01;04,DONE_TASK_MENTION
+UI-FP-172,UI,WS Health Detail: Snap seen,8,t_44e1f79d;t_8daf8e9c;t_1e7f15b6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-173,UI,WS Health Detail: Snap recovered,10,t_f44fcf64;t_68efee59;t_1c4509ec;t_2ccec577;t_339f42bb,0,0,01;04,DONE_TASK_MENTION
+UI-FP-174,UI,WS Health Detail: Ignored,7,t_f44fcf64;t_def26a65,0,0,01;04,DONE_TASK_MENTION
+UI-FP-175,UI,WS Health Detail: Recent errors,11,t_f707eb6b;t_9d8c6a22;t_f44fcf64;t_1e84d2cf;t_d3e65778;t_65040dbb,0,0,01;04,DONE_TASK_MENTION
+UI-FP-176,UI,WS Health Detail: Lifetime errors,7,t_f44fcf64;t_82974b9b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-177,UI,WS Health Detail: Stale ms,7,t_f44fcf64;t_ad92d68b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-178,UI,WS Health Detail: Data status,9,t_f707eb6b;t_9d8c6a22;t_f44fcf64;t_f5ec86b4,0,0,01;04,DONE_TASK_MENTION
+UI-FP-179,UI,WS Health Detail: Last close/error,9,t_f707eb6b;t_9d8c6a22;t_f44fcf64,0,0,01;04,DONE_TASK_MENTION
+UI-FP-180,UI,Controls: Max total live exposure,8,t_f44fcf64;t_1c4509ec;t_6ae14dcc,0,0,01;04,DONE_TASK_MENTION
+UI-FP-181,UI,Controls: Max per-asset directional exposure,9,t_f707eb6b;t_9d8c6a22;t_f44fcf64;t_829665b6,0,0,01;04,DONE_TASK_MENTION
+UI-FP-182,UI,Controls: Max per-wallet exposure,12,t_f707eb6b;t_9d8c6a22;t_f44fcf64;t_29d42175,0,0,01;04,DONE_TASK_MENTION
+UI-FP-183,UI,Controls: Max per-order notional,12,t_f707eb6b;t_9d8c6a22;t_f44fcf64;t_ce03b11f,0,0,01;04,DONE_TASK_MENTION
+UI-FP-184,UI,Controls: Marketable slippage %,11,t_91e9c7f2;t_e9622833;t_f262b6dc;t_19feb4f3;t_f44fcf64;t_cde2597d,1,0,01;04,DONE_TASK_MENTION
+UI-FP-185,UI,Controls: Adverse close diff %,10,t_91e9c7f2;t_e9622833;t_f262b6dc;t_f44fcf64,0,0,01;04,DONE_TASK_MENTION
+UI-FP-186,UI,Controls: Symbol allowlist,10,t_91e9c7f2;t_e9622833;t_f262b6dc;t_f44fcf64;t_153200fc,0,0,01;04,DONE_TASK_MENTION
+UI-FP-187,UI,Controls: Symbol blocklist,13,t_91e9c7f2;t_e9622833;t_f262b6dc;t_f44fcf64;t_68efee59;t_1c4509ec;t_2ccec577;t_e0a5a555,0,0,01;04,DONE_TASK_MENTION
+UI-FP-188,UI,Controls: Add wallet address,8,t_bf3ecb90;t_013c681f;t_12000c7e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-189,UI,Controls: Add initial mode,7,t_bf3ecb90;t_9cb5505e,0,0,01;04,DONE_TASK_MENTION
+UI-FP-190,UI,Controls: Add copy model,10,t_91e9c7f2;t_e9622833;t_f262b6dc;t_bf3ecb90;t_345775bc,0,0,01;04,DONE_TASK_MENTION
+UI-FP-191,UI,Controls: Add norm base,7,t_bf3ecb90;t_eeb428eb,0,0,01;04,DONE_TASK_MENTION
+UI-FP-192,UI,Controls: Add fixed notional,10,t_91e9c7f2;t_e9622833;t_f262b6dc;t_bf3ecb90;t_8bdf271b,0,0,01;04,DONE_TASK_MENTION
+UI-FP-193,UI,Controls: Add leader equity base,11,t_993c678c;t_2893eca2;t_c4a2c0a2;t_310e6820;t_bf3ecb90;t_604ca5dd,0,0,01;04,DONE_TASK_MENTION
+UI-FP-194,UI,Controls: Add max diff %,7,t_bf3ecb90;t_d8e27879,0,0,01;04,DONE_TASK_MENTION
+UI-FP-195,UI,Controls: Add daily loss,7,t_bf3ecb90;t_26a33f12,0,0,01;04,DONE_TASK_MENTION
+UI-FP-196,UI,Main/model dashboard: Normalised model dollar fields,7,t_bf3ecb90;t_5fcffe27,0,0,01;04,DONE_TASK_MENTION
+UI-FP-197,UI,Live-copy performance: Friction isolation from account truth,9,t_bf3ecb90;t_013c681f;t_0b94ca57,0,0,01;04,DONE_TASK_MENTION
+ENG-018,ENGINE,Leaders trading opposite ways in one coin,7,t_874b36fa;t_bd6b2b84;t_2c20cb0a,0,0,01;04;08,DONE_TASK_MENTION
+ENG-019,ENGINE,Main loop keeps up with 10 very busy leaders,7,t_874b36fa;t_87893b13;t_2c20cb0a,0,0,01;04;08,DONE_TASK_MENTION
+ORD-010,ORDER,Leader-to-send delay measured; stale entries take the missed-entry path,7,t_874b36fa;t_3d5e0a44,0,0,01;04,DONE_TASK_MENTION
+SET-009,SETTLE,Ledger never diverges from the exchange,11,t_874b36fa;t_7366969c;t_4b935af9;t_bd6b2b84,0,0,01;04,DONE_TASK_MENTION
+ENG-017,ENGINE,Missed leader entry or add,11,t_874b36fa;t_7366969c;t_3d5e0a44;t_1181de5a,0,0,01;04,DONE_TASK_MENTION
+UI-DIFF-01,UI,Diffs are reported in the live UI,6,t_874b36fa;t_7366969c;t_28ac7120,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-01,UI,Endpoint GET /,6,t_874b36fa;t_7366969c;t_dcf36b41,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-02,UI,Endpoint GET /model,5,t_874b36fa;t_9a8559ba,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-03,UI,Endpoint GET /legacy-model,5,t_874b36fa;t_cfdef461,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-04,UI,Endpoint GET /api/model-cache-status,5,t_874b36fa;t_2ccbd573,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-05,UI,Endpoint GET /api/state,5,t_874b36fa,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-06,UI,Endpoint GET /api/metrics,4,t_effc270b,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-07,UI,Endpoint GET /api/trades/{wallet},4,t_90311c41,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-08,UI,Endpoint GET /api/equity/{wallet},4,t_345fd68a,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-09,UI,Endpoint POST /api/wallet-include,4,t_02d7d28f,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-10,UI,Endpoint POST /api/wallet-config,4,t_b97d3b75,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-11,UI,Endpoint GET /wallet-meta/{wallet},4,t_b2641eac,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-12,UI,Endpoint POST /api/wallet-meta,4,t_039112f9,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-13,UI,Endpoint POST /api/admin/purge-wallet,4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-14,UI,Endpoint GET /wallet/{wallet},4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-15,UI,Endpoint GET /api/ui-state,4,t_2173e59f,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-16,UI,Endpoint POST /api/ui-state,4,t_f5242d92,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-17,UI,Endpoint POST /api/norm,4,t_dbd0c79f,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-18,UI,Endpoint POST /api/set-wallet-mode,4,t_38cdd70b,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-19,UI,Endpoint POST /api/set-all-modes,7,t_ed0e8026,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-20,UI,Endpoint POST /api/reset-app-history,7,t_66a93245,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-21,UI,Endpoint POST /api/snapshot,4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-22,UI,Endpoint GET /sort/{column},4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-23,UI,Endpoint GET /api/live-config,4,t_6eb3681d,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-24,UI,Endpoint GET /live-copy,4,t_f0bf1b73,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-25,UI,Endpoint GET /live-copy.json,4,t_4ee938f2,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-26,UI,Endpoint GET /api/live-copy-summary,4,t_00e7d1b5,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-27,UI,Endpoint GET /api/global-controls,4,t_11b68d0d,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-28,UI,Endpoint POST /api/global-controls,4,t_b40721e8,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-29,UI,Endpoint GET /api/live-ws-health,4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-30,UI,Endpoint GET /api/live-audit-summary,4,,0,0,01;04,MENTION_NO_DONE
+UI-ROUTE-31,UI,Endpoint POST /api/live-config/add-wallet,4,t_ff5741a7,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-32,UI,Endpoint POST /api/live-config/set-wallet,4,t_0ab1eee8,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-33,UI,Endpoint POST /api/live-config/remove-wallet,4,t_f3c29aa2,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-34,UI,Endpoint POST /api/live-config/set-mode,4,t_da67696e,0,0,01;04,DONE_TASK_MENTION
+UI-ROUTE-35,UI,Endpoint POST /api/manual-reconciliation/archive-ledger-row,7,t_b89edcc1,0,0,01;04,DONE_TASK_MENTION
