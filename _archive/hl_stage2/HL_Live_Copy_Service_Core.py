@@ -5603,19 +5603,34 @@ class SenderGateway:
                     out.append((dex, o))
         return True, out, f"read {read_dexes}/{len(dexes)} dexes"
 
-    def terminalise_unresolved_sends_at_startup(self) -> Dict[str, Any]:
-        """Book every send whose process is gone as an explicit UNKNOWN outcome.
+    def terminalise_unresolved_sends_at_startup(self, boot_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Book every send left behind by a PREVIOUS process as an explicit UNKNOWN outcome.
 
         A send_attempts row at pending_send is written BEFORE the physical order call on purpose (T1a): it is the crash
         record. Nothing ever closed those records, so an abandoned send was indistinguishable from one still in flight,
-        forever. This writes the outcome the engine actually has - unknown - and sends nothing. It is bookkeeping, never
-        a repair and never a retry: exact books, plus a loud row.
+        forever. This writes the outcome the engine actually has - unknown - and sends nothing: bookkeeping, never a
+        repair, never a retry.
+
+        Two limits keep the claim honest:
+          - only rows created BEFORE this boot are candidates; a row written after we started belongs to a live process
+            (a second engine), and calling that abandoned would be a false statement about a running send;
+          - an attempt already booked in the shared ledger is skipped, so two engines starting at once cannot double-book
+            the same attempt (the in-process dedupe guard cannot see another process).
         """
+        boot = int(boot_ms if boot_ms is not None else utc_now_ms())
+        tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
         try:
-            rows = read_csv_tail_rows(SEND_ATTEMPTS_CSV, int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024)))
+            rows = read_csv_tail_rows(SEND_ATTEMPTS_CSV, tail)
+            recon = read_csv_tail_rows(RECONCILIATION_CSV, tail)
         except Exception as exc:
             log_error("startup_unresolved_sends_read", exc)
-            return {"ok": False, "count": 0, "detail": "send_attempts unreadable: %r" % (exc,)}
+            return {"ok": False, "count": 0, "detail": "audit files unreadable: %r" % (exc,)}
+        already: set = set()
+        for r in recon:
+            if str(r.get("terminal_state") or "") == "SEND_ABANDONED_BY_RESTART":
+                m = re.search(r"attempt (\S+) ", str(r.get("notes") or ""))
+                if m:
+                    already.add(m.group(1))
         newest: Dict[str, Dict[str, str]] = {}
         for r in rows:
             aid = str(r.get("attempt_id") or "").strip()
@@ -5624,9 +5639,15 @@ class SenderGateway:
             prev = newest.get(aid)
             if prev is None or fnum(r.get("created_at_ms"), 0) >= fnum(prev.get("created_at_ms"), 0):
                 newest[aid] = r
-        written, coins = 0, set()
+        written, coins, skipped_live, skipped_booked = 0, set(), 0, 0
         for aid, r in newest.items():
             if str(r.get("status") or "") != "pending_send":
+                continue
+            if int(fnum(r.get("created_at_ms"), 0)) >= boot - 2000:
+                skipped_live += 1  # written by a process that is (or may be) still alive: not ours to judge
+                continue
+            if aid in already:
+                skipped_booked += 1
                 continue
             try:
                 self.audit.append_reconciliation(
@@ -5644,7 +5665,9 @@ class SenderGateway:
             except Exception as exc:
                 log_error("startup_unresolved_sends_write", exc)
         return {"ok": True, "count": written, "coins": sorted(coins),
-                "detail": "%d unresolved send(s) terminalised as SEND_ABANDONED_BY_RESTART" % written}
+                "skipped_live": skipped_live, "skipped_booked": skipped_booked,
+                "detail": "%d unresolved send(s) terminalised as SEND_ABANDONED_BY_RESTART; %d left to a live process, "
+                          "%d already booked" % (written, skipped_live, skipped_booked)}
 
     def startup_orphan_order_check(self) -> Dict[str, Any]:
         """T1b: before arming, read the follower's open orders on every dex the engine reads. Each order is
