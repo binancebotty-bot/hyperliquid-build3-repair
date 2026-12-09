@@ -4320,44 +4320,64 @@ _DURABLE_FILL_CACHE: Dict[str, Any] = {}
 _DURABLE_FILL_CACHE_LOCK = threading.RLock()
 
 
-_RECON_SEEN_STATE: Dict[str, Any] = {"path": None, "keys": set()}
-_RECON_SEEN_LOCK = threading.Lock()
+_RECON_LAST_STATE: Dict[str, Any] = {"path": None, "last": {}}
+_RECON_STATE_LOCK = threading.Lock()
 
 
 def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
-    """Identity of a reconciliation STATE. Re-observing the same state is not a new event."""
+    """Identity of a reconciliation STATE: (intent_id, event, status, terminal_state)."""
     return (str(kwargs.get("intent_id") or ""), str(event), str(status),
             str(kwargs.get("terminal_state") or status))
 
 
-def _recon_state_seen(key: tuple) -> bool:
-    """True when this intent has already been recorded in this state (hydrated from the ledger once per path)."""
-    if not key[0]:
-        return False  # no intent identity: never deduped
-    with _RECON_SEEN_LOCK:
-        path = str(RECONCILIATION_CSV)
-        if _RECON_SEEN_STATE["path"] != path:
-            seen = set()
-            try:
-                if RECONCILIATION_CSV.exists():
-                    with open(RECONCILIATION_CSV, newline="", encoding="utf-8") as fh:
-                        for row in csv.DictReader(fh):
-                            if row.get("intent_id"):
-                                seen.add((str(row.get("intent_id")), str(row.get("event") or ""),
-                                          str(row.get("status") or ""), str(row.get("terminal_state") or "")))
-            except Exception:
-                seen = set()
-            _RECON_SEEN_STATE["path"] = path
-            _RECON_SEEN_STATE["keys"] = seen
-        return key in _RECON_SEEN_STATE["keys"]
+def _recon_hydrate(path: str) -> None:
+    """Last recorded state per intent, read once per ledger path. The LAST row wins: a state that changed and changed
+    back is a real transition and must be allowed to write again."""
+    last: Dict[str, tuple] = {}
+    try:
+        if RECONCILIATION_CSV.exists():
+            with open(RECONCILIATION_CSV, newline="", encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    iid = str(row.get("intent_id") or "")
+                    if iid:
+                        last[iid] = (str(row.get("event") or ""), str(row.get("status") or ""),
+                                     str(row.get("terminal_state") or ""))
+    except Exception:
+        last = {}
+    _RECON_LAST_STATE["path"] = path
+    _RECON_LAST_STATE["last"] = last
 
 
-def _recon_state_add(key: tuple) -> None:
+def _recon_begin(key: tuple) -> tuple:
+    """Claim the right to write this state. Returns (suppress, previous_state).
+
+    Suppress only when the intent's LAST recorded state is this exact state: a per-cycle re-observation of an unchanged
+    state is not an event, but blocked -> resolved -> blocked again IS, and must survive. The claim is taken inside the
+    lock so two threads cannot both pass the check; _recon_rollback releases it if the write itself fails.
+    """
     if not key[0]:
+        return False, None  # no intent identity: never deduped
+    iid, state = key[0], key[1:]
+    with _RECON_STATE_LOCK:
+        if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
+            _recon_hydrate(str(RECONCILIATION_CSV))
+        prev = _RECON_LAST_STATE["last"].get(iid)
+        if prev == state:
+            return True, prev
+        _RECON_LAST_STATE["last"][iid] = state
+        return False, prev
+
+
+def _recon_rollback(iid: str, prev: Any) -> None:
+    if not iid:
         return
-    with _RECON_SEEN_LOCK:
-        if _RECON_SEEN_STATE["path"] == str(RECONCILIATION_CSV):
-            _RECON_SEEN_STATE["keys"].add(key)
+    with _RECON_STATE_LOCK:
+        if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
+            return
+        if prev is None:
+            _RECON_LAST_STATE["last"].pop(iid, None)
+        else:
+            _RECON_LAST_STATE["last"][iid] = prev
 
 
 class AuditLogWriter:
@@ -4500,19 +4520,23 @@ class AuditLogWriter:
 
     def append_reconciliation(self, event: str, status: str, **kwargs: Any) -> None:
         _key = _recon_state_key(kwargs, event, status)
-        if _recon_state_seen(_key):
-            return  # this intent is already recorded in this state; a re-observation per cycle is not a new event
-        row = {
-            "created_at": utc_now_iso(),
-            "created_at_ms": utc_now_ms(),
-            "event": event,
-            "status": status,
-            **kwargs,
-        }
-        append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
-        self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
-        self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
-        _recon_state_add(_key)
+        _suppress, _prev = _recon_begin(_key)
+        if _suppress:
+            return  # this intent's last recorded state is this one; a re-observation per cycle is not a new event
+        try:
+            row = {
+                "created_at": utc_now_iso(),
+                "created_at_ms": utc_now_ms(),
+                "event": event,
+                "status": status,
+                **kwargs,
+            }
+            append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
+            self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+            self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+        except Exception:
+            _recon_rollback(_key[0], _prev)  # the claim must not outlive a write that never happened
+            raise
 
 
 class IntentBuilder:
