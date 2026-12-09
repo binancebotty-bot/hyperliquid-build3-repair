@@ -2985,8 +2985,10 @@ class _LatestStatusWriteWorker:
         with _STATUS_WRITE_WORKERS_LOCK:
             _STATUS_WRITE_WORKERS.append(self)
 
-    def submit(self, fn: Callable[..., Any], *args: Any) -> None:
+    def submit(self, fn: Callable[..., Any], *args: Any, stop_event: Optional[threading.Event] = None) -> None:
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return  # heartbeat admission is closed, including a delayed submit
             self._pending = (fn, args)
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -3018,8 +3020,12 @@ class _LatestStatusWriteWorker:
             pass
 
     def join_until(self, deadline: float) -> bool:
-        with self._lock:
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
             thread = self._thread
+        finally:
+            self._lock.release()
         if thread is None:
             return True
         if thread is threading.current_thread():
@@ -3028,10 +3034,13 @@ class _LatestStatusWriteWorker:
         return not thread.is_alive()
 
     def report_shutdown_timeout(self) -> None:
-        with self._lock:
-            if self._shutdown_timeout_reported_thread is self._thread:
-                return
-            self._shutdown_timeout_reported_thread = self._thread
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._shutdown_timeout_reported_thread is self._thread:
+                    return
+                self._shutdown_timeout_reported_thread = self._thread
+            finally:
+                self._lock.release()
         self.report_failure(TimeoutError("status worker did not stop before shutdown deadline"))
 
 
@@ -11431,9 +11440,9 @@ class ServiceStateWriter:
         atexit.register(self.stop_heartbeat)  # F3: never leave it publishing after shutdown
 
     def stop_heartbeat(self) -> None:
-        with self._hb_lock:
-            self._hb_stop.set()
-            thread = self._hb_thread
+        # Close admission before waiting; a heartbeat may be blocked inside submit.
+        self._hb_stop.set()
+        thread = self._hb_thread
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=_STATUS_WRITE_SHUTDOWN_TIMEOUT_SEC)
             if thread.is_alive():
@@ -11447,14 +11456,16 @@ class ServiceStateWriter:
                         return
                     last = self._hb_last
                     if last is not None:
-                        self._worker.submit(self._write_now, last[0], last[1], last[2])
+                        self._worker.submit(self._write_now, last[0], last[1], last[2], stop_event=self._hb_stop)
+                    if self._hb_stop.is_set():
+                        return
                     try:
                         # the integrity builder scans the append-only files, so it runs on a slower clock than the
                         # heartbeat: a 200 s cycle must not trigger 40 full rebuilds against itself
                         _now = time.monotonic()
                         if _now >= self._hb_next_integrity:
                             self._hb_next_integrity = _now + self._hb_integrity_interval
-                            _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0)
+                            _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0, stop_event=self._hb_stop)
                     except Exception as exc:
                         self.report_failure(exc)
             except Exception as exc:
@@ -11474,8 +11485,18 @@ class ServiceStateWriter:
                 # Never publish the summary object while its first cycle is mutating it.
                 self._hb_last = (replace(summary), dedupe, cfg)
 
-    def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
+    def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None,
+              *, cycle_started: Optional[float] = None) -> None:
+        global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
         with self._hb_lock:
+            if cycle_started is not None:
+                # Publish completion telemetry and its summary as one generation.
+                cycle_ms = int((time.monotonic() - cycle_started) * 1000)
+                summary.budget_exceeded = cycle_ms > int(fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0) * 1000)
+                _CYCLE_MS_RECENT.append(cycle_ms)
+                del _CYCLE_MS_RECENT[:-500]
+                _CYCLE_STARTED_MONO = None
+                _CYCLE_LAST_COMPLETED_MS = utc_now_ms()
             self._hb_last = (summary, dedupe, cfg)
             self._worker.submit(self._write_now, summary, dedupe, cfg)
 
@@ -11483,6 +11504,13 @@ class ServiceStateWriter:
         self._worker.report_failure(exc)
 
     def _write_now(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"]) -> None:
+        # A queued write can start after a newer cycle completes. Capture matching
+        # summary and timing together, then release the lock before any file I/O.
+        with self._hb_lock:
+            if self._hb_last is not None:
+                summary, dedupe, cfg = self._hb_last
+            telemetry = _cycle_telemetry()
+            cycle_stats = _cycle_ms_stats(_CYCLE_MS_RECENT)
         ws = self.ws_summary_from_file()
         state_write_ms = utc_now_ms()
         _eff_gc: Dict[str, Any] = {}
@@ -11514,9 +11542,9 @@ class ServiceStateWriter:
             "argv": list(sys.argv),
             "config_path": str(LIVE_CONFIG_FILE.resolve()),
             **asdict(summary),
-            "cycle_time_budget_exceeded": summary.budget_exceeded,
-            **_cycle_telemetry(),
-            **_cycle_ms_stats(_CYCLE_MS_RECENT),
+            "cycle_time_budget_exceeded": telemetry["cycle_over_budget"],
+            **telemetry,
+            **cycle_stats,
             "budget_exceeded_note": "cycle_timing_only — not a financial cap; applies no order blocks",
             "effective_global_controls": _eff_gc,
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},
@@ -13558,13 +13586,6 @@ class LiveCopyCore:
             summary.fatal_errors += 1
             log_error("run_cycle", exc)
         finally:
-            _cycle_ms = int((time.monotonic() - started) * 1000)
-            _CYCLE_MS_RECENT.append(_cycle_ms)
-            _CYCLE_STARTED_MONO = None
-            _CYCLE_LAST_COMPLETED_MS = utc_now_ms()
-            del _CYCLE_MS_RECENT[:-500]  # rolling window: last 500 cycles feed the max/p95 in the service state
-            if time.monotonic() - started > fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0):
-                summary.budget_exceeded = True
             try:
                 _LIVE_INTEGRITY_WRITER.submit(
                     write_live_integrity_status,
@@ -13574,7 +13595,10 @@ class LiveCopyCore:
                 _LIVE_INTEGRITY_WRITER.report_failure(exc)
             try:
                 summary.__dict__.update(ServiceStateWriter.active_exit_guard_state(self.sender, utc_now_ms()))
-                self.state_writer.write(summary, self.dedupe, self.cfg)
+            except Exception as exc:
+                self.state_writer.report_failure(exc)
+            try:
+                self.state_writer.write(summary, self.dedupe, self.cfg, cycle_started=started)
             except Exception as exc:  # a state json write must never end the cycle (or the process)
                 self.state_writer.report_failure(exc)
         return summary
