@@ -91,6 +91,34 @@ class LagOwnedCapTests(unittest.TestCase):
     def test_current_ledger_control_keeps_sleeve_path(self):
         self.assertEqual(plan(0.5, ledger_may_lag=False, sleeve=1.0)[1], 0.5)
 
+    def test_flat_sleeve_owed_is_cleared_before_lagging_ledger_lookup(self):
+        wallet, coin = "leader", "PNUT"
+        cleared = []
+        g = SimpleNamespace(
+            ledger=LedgerStub(0.0, 5.0),
+            owed=SimpleNamespace(clear=lambda w, c: cleared.append((w, c)), get=lambda *_: None),
+            _fresh_exchange_net=lambda _coin: 5.0,
+            _sleeve_now=lambda _intent: 0.0,
+            _is_close_intent=core.SenderGateway._is_close_intent,
+            _floor_wire_size=core.SenderGateway._floor_wire_size,
+        )
+
+        def fill_proven_owned(_self, _intent):
+            self.assertEqual(cleared, [(wallet, coin)])
+            return 1.0
+
+        g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
+        original = core.SenderGateway._fill_proven_owned
+        core.SenderGateway._fill_proven_owned = fill_proven_owned
+        try:
+            result = core.SenderGateway._close_wire_plan(
+                g, make_exit_intent(1.0), 1.0, 4, None, ledger_may_lag=True
+            )
+        finally:
+            core.SenderGateway._fill_proven_owned = original
+
+        self.assertEqual(result[1], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -7138,6 +7138,8 @@ class SenderGateway:
             planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
+            if abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)
             size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
@@ -7160,7 +7162,7 @@ class SenderGateway:
             if ex_net is None:
                 planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
-        if abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+        if not ledger_may_lag and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # this leader's sleeve is flat: its owed part is moot
         if ledger_may_lag:
             # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
