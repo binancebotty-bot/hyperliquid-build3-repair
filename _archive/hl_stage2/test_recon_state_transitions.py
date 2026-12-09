@@ -95,6 +95,30 @@ def main():
     added = len(rows()) - before
     check("CONCURRENT_SAME_STATE_WRITES_ONCE", added == 1 and not errs, "added=%d errs=%s" % (added, errs[:2]))
 
+    # CONCURRENCY ACROSS DIFFERENT STATES: two threads claiming different states for one intent must not leave the
+    # cache disagreeing with the ledger, or a later genuine transition looks like a repeat and is suppressed.
+    w3 = core.AuditLogWriter()
+    w3.append_reconciliation("OWNERSHIP_GATE", "S1", intent_id="intent-E", coin="ADA", terminal_state="S1")
+
+    def race(state):
+        w3.append_reconciliation("OWNERSHIP_GATE", state, intent_id="intent-E", coin="ADA", terminal_state=state)
+
+    t1 = threading.Thread(target=race, args=("S2",))
+    t2 = threading.Thread(target=race, args=("S3",))
+    t1.start(); t2.start(); t1.join(); t2.join()
+    e_rows = [r for r in rows() if r.get("intent_id") == "intent-E"]
+    last_in_file = e_rows[-1]["status"]
+    cached = core._RECON_LAST_STATE["last"].get("intent-E")
+    cached_status = cached[1] if isinstance(cached, tuple) else cached
+    check("CACHE_AGREES_WITH_LEDGER_AFTER_RACE", cached_status == last_in_file,
+          {"cached": cached_status, "last_in_file": last_in_file})
+    before_e = len(e_rows)
+    other = "S2" if last_in_file == "S3" else "S3"
+    w3.append_reconciliation("OWNERSHIP_GATE", other, intent_id="intent-E", coin="ADA", terminal_state=other)
+    after_e = len([r for r in rows() if r.get("intent_id") == "intent-E"])
+    check("TRANSITION_NOT_SUPPRESSED_AFTER_RACE", after_e == before_e + 1, {"before": before_e, "after": after_e,
+                                                                           "wrote": other, "last": last_in_file})
+
     print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
     return 1 if R.count(False) else 0
 

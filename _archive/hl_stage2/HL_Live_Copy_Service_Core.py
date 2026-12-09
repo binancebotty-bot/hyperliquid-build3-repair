@@ -4331,39 +4331,57 @@ def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
             str(kwargs.get("terminal_state") or status))
 
 
-def _recon_begin(key: tuple) -> tuple:
-    """Claim the right to write this state. Returns (suppress, previous_state).
+class _ReconGuard:
+    """Claim-and-write as one atomic step for the persistent gate observation.
 
-    Suppress only when the intent LAST wrote this exact state IN THIS PROCESS RUN: a per-cycle re-observation is not
-    an event, but blocked -> resolved -> blocked again is, and must survive. Deliberately NOT hydrated across runs:
-    a restart legitimately re-asserts a standing state (test_standing_close_alert_timestamp_survives_restart), and
-    suppressing that would lose an alert rather than a duplicate. The claim is taken inside the lock so two threads
-    cannot both pass the check; _recon_rollback releases it if the write itself fails.
+    The claim is held across the file append, not just computed before it. Otherwise two threads writing DIFFERENT states
+    for one intent can claim in one order and append in another, leaving the cached "last state" disagreeing with the
+    ledger - and a later genuine transition then looks like a repeat and is suppressed. Holding the lock across the
+    append also makes rollback safe: nothing else can claim while a failed write is being undone.
+
+    Lock order is guard -> append_csv's per-file lock, and nothing takes them the other way round, so this cannot
+    deadlock.
     """
-    if not key[0]:
-        return False, None  # no intent identity: never deduped
-    iid, state = key[0], key[1:]
-    with _RECON_STATE_LOCK:
-        if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
-            _RECON_LAST_STATE["path"] = str(RECONCILIATION_CSV)
-            _RECON_LAST_STATE["last"] = {}
-        prev = _RECON_LAST_STATE["last"].get(iid)
-        if prev == state:
-            return True, prev
-        _RECON_LAST_STATE["last"][iid] = state
-        return False, prev
 
+    def __init__(self, key: Any) -> None:
+        self.key = key
+        self.prev: Any = None
+        self.acquired = False
 
-def _recon_rollback(iid: str, prev: Any) -> None:
-    if not iid:
-        return
-    with _RECON_STATE_LOCK:
-        if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
-            return
-        if prev is None:
-            _RECON_LAST_STATE["last"].pop(iid, None)
-        else:
-            _RECON_LAST_STATE["last"][iid] = prev
+    def __enter__(self) -> tuple:
+        if self.key is None or not self.key[0]:
+            return False, None  # nothing to dedupe (no gate event, or no intent identity)
+        iid, state = self.key[0], self.key[1:]
+        _RECON_STATE_LOCK.acquire()
+        self.acquired = True
+        try:
+            if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
+                _RECON_LAST_STATE["path"] = str(RECONCILIATION_CSV)
+                _RECON_LAST_STATE["last"] = {}
+            prev = _RECON_LAST_STATE["last"].get(iid)
+            if prev == state:
+                return True, prev
+            _RECON_LAST_STATE["last"][iid] = state
+            self.prev = prev
+            return False, prev
+        except Exception:
+            _RECON_STATE_LOCK.release()
+            self.acquired = False
+            raise
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.acquired:
+            try:
+                if exc_type is not None and self.key is not None and self.key[0]:
+                    iid = self.key[0]
+                    if self.prev is None:
+                        _RECON_LAST_STATE["last"].pop(iid, None)
+                    else:
+                        _RECON_LAST_STATE["last"][iid] = self.prev
+            finally:
+                _RECON_STATE_LOCK.release()
+                self.acquired = False
+        return False  # never swallow
 
 
 class AuditLogWriter:
@@ -4505,17 +4523,14 @@ class AuditLogWriter:
         })
 
     def append_reconciliation(self, event: str, status: str, **kwargs: Any) -> None:
-        # Only the persistent gate observation is deduped: 14,950 of 15,262 duplicate rows in the live ledger are one
-        # event re-observed every ~5 s cycle. Everything else (alerts, send terminals, closes) is written as before,
+        # Only the persistent gate observation is deduped: 14,950 of 15,262 duplicate rows in the live ledger are this
+        # one event re-observed every ~5 s cycle. Everything else (alerts, send terminals, closes) is written as before,
         # because a re-assertion there is information, not noise.
         _key = (_recon_state_key(kwargs, event, status)
                 if str(event) == "OWNERSHIP_GATE" or str(status).startswith("OWNERSHIP_GATE_") else None)
-        _prev = None
-        if _key is not None:
-            _suppress, _prev = _recon_begin(_key)
+        with _ReconGuard(_key) as (_suppress, _prev):
             if _suppress:
                 return  # same gate state for this intent, re-observed this cycle: not a new event
-        try:
             row = {
                 "created_at": utc_now_iso(),
                 "created_at_ms": utc_now_ms(),
@@ -4526,10 +4541,6 @@ class AuditLogWriter:
             append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
             self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
             self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
-        except Exception:
-            if _key is not None:
-                _recon_rollback(_key[0], _prev)  # the claim must not outlive a write that never happened
-            raise
 
 
 class IntentBuilder:
