@@ -1,0 +1,6 @@
+00 test_c14_flat_flip_trim_20261208.py exit=0 lines=9 last=TOTAL=8 FAILED=0
+01 test_catchup_plan.py exit=0 lines=12 last=TOTAL=11 FAILED=0
+02 test_catchup_re3_fixture.py exit=0 lines=30 last=TOTAL=29 FAILED=0
+03 test_core_builder_list_fail_closed.py exit=0 lines=11 last=TOTAL=10 FAILED=0
+04 test_core_follower_dex_exists.py exit=0 lines=7 last=TOTAL=6 FAILED=0
+05 test_core_intent_outside_lock.py exit=0 lines=6 last=TOTAL=5 FAILED=0
