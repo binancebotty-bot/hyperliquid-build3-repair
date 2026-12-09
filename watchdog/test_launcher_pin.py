@@ -1,9 +1,15 @@
 import unittest
+from unittest import mock
 
 import launcher_pin
 
 
 class LauncherPinTests(unittest.TestCase):
+    def validate(self, runtime):
+        module_path = launcher_pin.PINNED_REPO / "watchdog" / "launcher_pin.py"
+        with mock.patch.object(launcher_pin, "__file__", str(module_path)):
+            launcher_pin.validate_runtime(**runtime)
+
     def valid_runtime(self):
         return {
             "python_path": launcher_pin.PINNED_PYTHON,
@@ -15,31 +21,31 @@ class LauncherPinTests(unittest.TestCase):
         }
 
     def test_accepts_exact_runtime_pin(self):
-        launcher_pin.validate_runtime(**self.valid_runtime())
+        self.validate(self.valid_runtime())
 
     def test_rejects_wrong_python_path(self):
         runtime = self.valid_runtime()
         runtime["python_path"] = r"C:\Python\python.exe"
         with self.assertRaises(launcher_pin.LauncherPinError):
-            launcher_pin.validate_runtime(**runtime)
+            self.validate(runtime)
 
     def test_rejects_wrong_python_version(self):
         runtime = self.valid_runtime()
         runtime["version"] = (3, 13, 9)
         with self.assertRaises(launcher_pin.LauncherPinError):
-            launcher_pin.validate_runtime(**runtime)
+            self.validate(runtime)
 
     def test_accepts_pythonw_paired_with_pinned_interpreter(self):
         runtime = self.valid_runtime()
         runtime["python_path"] = launcher_pin.PINNED_PYTHONW
-        launcher_pin.validate_runtime(**runtime)
+        self.validate(runtime)
 
     def test_rejects_pythonw_with_runtime_version_different_from_pin(self):
         runtime = self.valid_runtime()
         runtime["python_path"] = launcher_pin.PINNED_PYTHONW
         runtime["version"] = (3, 13, 9)
         with self.assertRaisesRegex(launcher_pin.LauncherPinError, "Python version mismatch"):
-            launcher_pin.validate_runtime(**runtime)
+            self.validate(runtime)
 
     def test_rejects_wrong_core_or_data_paths(self):
         for key in ("core_path", "data_dir", "audit_dir", "env_file"):
@@ -47,7 +53,7 @@ class LauncherPinTests(unittest.TestCase):
                 runtime = self.valid_runtime()
                 runtime[key] = r"C:\unexpected\path"
                 with self.assertRaises(launcher_pin.LauncherPinError):
-                    launcher_pin.validate_runtime(**runtime)
+                    self.validate(runtime)
 
 
 if __name__ == "__main__":
