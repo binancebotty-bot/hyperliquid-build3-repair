@@ -148,6 +148,11 @@ def write_once(audit_dir, now, env_file=None, alert_sender=None):
     os.replace(tmp, audit_dir / "watchdog_status.json")
     active_faults = set(alerts)
     confirmed_faults = previously_confirmed & active_faults
+    # Reconciliation is rotated, so a missing historical row is not proof the fault cleared.
+    confirmed_faults.update(
+        fault for fault in previously_confirmed
+        if fault.startswith(("send row ", "close retry ", "unconsumed close retries"))
+    )
     pending_faults = sorted(active_faults - confirmed_faults)
     if pending_faults and alert_sender is not None:
         try:

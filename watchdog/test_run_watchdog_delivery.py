@@ -2,6 +2,9 @@
 import datetime as dt
 import importlib
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -132,6 +135,31 @@ def test_main_refuses_a_second_runner_instance(tmp_path, monkeypatch):
     assert attempted
 
 
+def test_main_refuses_runner_while_another_windows_process_holds_lock(tmp_path):
+    if os.name != "nt":
+        import pytest
+        pytest.skip("Windows byte-range lock proof")
+    audit, env_file = _audit(tmp_path)
+    script = (
+        "import sys, time; "
+        f"sys.path.insert(0, {str(Path(run_watchdog.__file__).parent)!r}); "
+        "from pathlib import Path; from run_watchdog import _acquire_instance_lock; "
+        f"lock = _acquire_instance_lock(Path({str(audit)!r})); "
+        "print('READY' if lock else 'FAILED', flush=True); time.sleep(30)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert child.stdout.readline().strip() == "READY"
+        assert run_watchdog.main(
+            ["run_watchdog.py", str(audit), str(env_file)], alert_sender=lambda _: True
+        ) == 3
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
 def test_main_without_sender_keeps_fault_unconfirmed(tmp_path, monkeypatch):
     audit, env_file = _audit(tmp_path)
 
@@ -169,6 +197,37 @@ def test_confirmed_fault_is_once_per_active_period_across_restart(tmp_path, monk
     _audit(tmp_path, stale=True)
     _run_main(monkeypatch, audit, env_file, sender)
     assert len(sent) == 2
+
+
+def test_reconciliation_rotation_does_not_forget_confirmed_fault(tmp_path, monkeypatch):
+    failed = {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"}
+    audit, env_file = _audit(tmp_path, rows=(failed,))
+    sent = []
+    sender = lambda message: sent.append(message) or True
+    _run_main(monkeypatch, audit, env_file, sender)
+
+    _audit(tmp_path, rows=())  # rotation temporarily omits the old reconciliation row
+    _run_main(monkeypatch, audit, env_file, sender)
+    _audit(tmp_path, rows=(failed,))
+    _run_main(monkeypatch, audit, env_file, sender)
+
+    assert len(sent) == 1
+
+
+def test_unreadable_reconciliation_does_not_forget_confirmed_fault(tmp_path, monkeypatch):
+    failed = {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"}
+    audit, env_file = _audit(tmp_path, rows=(failed,))
+    sent = []
+    sender = lambda message: sent.append(message) or True
+    _run_main(monkeypatch, audit, env_file, sender)
+
+    reconciliation = audit / "append_only" / "reconciliation.csv"
+    reconciliation.unlink()
+    _run_main(monkeypatch, audit, env_file, sender)
+    _audit(tmp_path, rows=(failed,))
+    _run_main(monkeypatch, audit, env_file, sender)
+
+    assert len(sent) == 1
 
 
 def test_distinct_send_rows_have_distinct_fault_identities(tmp_path, monkeypatch):
