@@ -5,7 +5,7 @@
 | alert-liq-lock | test/inv-alert-liq-lock-20261209 | f3b34ca8 | `6 passed in 5.20s` (clean HEAD, 3 changed test files, exit 0) | PASS-CANDIDATE (pushed 17:22; prior 605176a3 was `1 failed, 5 passed`) | 27816 |
 | baseline-reds-2 | fix/baseline-reds-2-20261209 | c8d20199 | `14 passed in 3.23s` (clean HEAD, 3 changed test files, exit 0) | PASS-CANDIDATE (pushed 17:22; prior 5bb0c9d2 was exit 3) | 28464 (silent 18 min by log, not restarted) |
 | pacing-owed | fix/pacing-owed-20261209 | 115e040d | `9 passed in 3.28s` (clean HEAD, changed files) | Reviewer B CHANGES_REQUIRED, rework in progress | 56588 |
-| settle | test/gap-settle-20261209 | 93b37c09 | `2 passed in 0.93s` (clean HEAD, changed files) | Reviewer B CHANGES_REQUIRED, rework in progress | 55756 |
+| settle | test/gap-settle-20261209 | 3135252a | clean HEAD: `13 passed` (lifecycle_20261208), `2 passed` (release_20261208), `9 passed` (settle_restart_critical), all exit 0 | pushed 17:43; awaiting Reviewer B re-review | - (lane exited) |
 | seed-b | fix/seed-b-20261209 | aa2bae46 | script runs `TOTAL=89/61/11 FAILED=0` (superseded, unverified by review) | Reviewer B CHANGES_REQUIRED, rework in progress | 56912 |
 | ui-hide | fix/ui-hide-flatoff-20261209 | 28eb9fff | script runs `TOTAL=88 FAILED=0`, `TOTAL=30 FAILED=0` | scripts pass, no lane running | - |
 | resting | fix/resting-leader-close-20261209 | 3fa672e2 | script `SUMMARY_14_OF_14_PASS` | scripts pass, no lane running; review pending | - |
