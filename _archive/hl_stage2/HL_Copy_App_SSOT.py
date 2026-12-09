@@ -980,6 +980,7 @@ def _normalise_wallet_address(wallet: Any) -> str:
 
 def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) -> Dict[str, Any]:
     raw = cfg if isinstance(cfg, dict) else {}
+    wallet_value = str(wallet or "").lower().strip()
     mode = str(raw.get("mode", "OFF")).upper()
     if mode not in {"LIVE", "CLO", "OFF"}:
         mode = "OFF"
@@ -996,8 +997,11 @@ def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) ->
     else:
         enabled = False
         reason = "MODE_OFF"
+    account_wallet = str(USER_WALLET or "").lower().strip()
+    if account_wallet and wallet_value == account_wallet:
+        mode, enabled, reason = "OFF", False, "ACCOUNT_WALLET"
     return {
-        "wallet": str(wallet or "").lower().strip(),
+        "wallet": wallet_value,
         "mode": mode,
         "enabled": enabled,
         "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled),
