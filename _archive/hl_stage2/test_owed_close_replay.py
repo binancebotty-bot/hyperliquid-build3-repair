@@ -66,7 +66,7 @@ def test_primary_cloid_is_preserved_and_journal_linked(wire):
     intent = SimpleNamespace(intent_id='initial', sleeve_id='s', position_id='p',
                              wallet_position_before=1, coin_net_before=1,
                              fill=SimpleNamespace(leader_fill_id='f', leader_wallet='leader', coin='BTC'))
-    send(cloid=cloid, intent=intent)
+    send(cloid=cloid, timing={'_physical_context': c.SenderGateway._physical_order_context(intent)})
     assert calls[0][0] == cloid
     result = rows(path)
     assert len(result) == 2
@@ -160,5 +160,28 @@ def test_all_core_order_callers_pass_intent_context():
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == '_place_order']
     assert len(calls) == 7
-    assert all(any(k.arg == 'intent' and isinstance(k.value, ast.Name) and k.value.id == 'intent'
-                   for k in n.keywords) for n in calls)
+    assert all(len(n.args) >= 8 or any(k.arg == 'timing' for k in n.keywords) for n in calls)
+    assert all(not any(k.arg == 'intent' for k in n.keywords) for n in calls)
+
+
+def test_journal_precedes_slot_reservation(wire, monkeypatch):
+    """Slow disk work must finish before reserving the paced wire slot."""
+    _, _, path, _ = wire
+    seen = []
+
+    def reserve():
+        seen.append(rows(path))
+        assert seen[-1][-1]['status'] == 'pending_send'
+        return 0
+
+    gateway = SimpleNamespace(cfg=SimpleNamespace(send_mode_now=lambda: 'ON'),
+                              _reserve_exchange_order_slot=reserve,
+                              _note_sender_key_rejection=lambda response: None)
+
+    class Exchange:
+        def order(self, *args, **kwargs):
+            assert seen[-1][-1]['cloid'] == kwargs['cloid']
+            return {'status': 'ok', 'response': {'data': {'statuses': [{'filled': {'oid': 81}}]}}}
+
+    c.SenderGateway._place_order(gateway, Exchange(), 'BTC', False, 0.25, 100, 'Ioc', False, lifecycle='EXIT')
+    assert len(seen) == 1 and rows(path)[-1]['status'] == 'ORDER_FILLED'
