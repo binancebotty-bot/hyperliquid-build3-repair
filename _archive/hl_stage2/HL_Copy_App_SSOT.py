@@ -3409,6 +3409,13 @@ def _build_live_wallet_rows(
         _account_only = False  # per-wallet P&L now comes from the engine's own ledger sleeves
         mode_label = "Exiting" if retired and _w_open_coins else ("Live" if (mode == "LIVE" and service_eligible) else ("Close-only" if (mode == "CLO" and service_eligible) else "Off"))
 
+        # Visibility filter: hide ordinary OFF flat and archived flat; show active LIVE/CLO, any open positions, non-retired conflict
+        has_open_positions = bool(_w_open_coins)
+        is_active_live_or_clo_eligible = (not retired and mode in {"LIVE", "CLO"} and service_eligible)
+        is_nonretired_conflict = (not retired and service_reason == "CONFIG_CONFLICT_MODE_ENABLED_FALSE")
+        if not (has_open_positions or is_active_live_or_clo_eligible or is_nonretired_conflict):
+            continue
+
         rows.append({
             "wallet": wallet,
             "mode": mode,
