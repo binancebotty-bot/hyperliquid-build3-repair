@@ -640,6 +640,7 @@ DEFAULT_MARKETABLE_BPS = float(os.getenv("HL_LIVE_MARKETABLE_BPS", "25"))
 DEFAULT_SLIPPAGE_BPS = 20.0  # Global Controls slippage when unset: Boss's 0.2 % (2026-10-09)
 DEFAULT_MAX_CLOSE_ADVERSE_DIFF_PCT = float(os.getenv("HL_LIVE_MAX_CLOSE_ADVERSE_DIFF_PCT", "0.25"))
 HTTP_TIMEOUT_SEC = float(os.getenv("HL_LIVE_HTTP_TIMEOUT_SEC", "3"))
+_PROCESS_START_MS = int(time.time() * 1000)  # this process booted; a send started after this instant is not ours to judge
 POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_POLL_OVERLAP_MS", "300000"))
 # run 5: the copy poll runs on its own thread every second; each read goes back only this far (fills are de-duplicated
 # by id), and the full POLL_OVERLAP_MS window is re-read once a sweep interval as the backstop
@@ -5609,7 +5610,7 @@ class SenderGateway:
           - an attempt already booked in the shared ledger is skipped, so two engines starting at once cannot double-book
             the same attempt (the in-process dedupe guard cannot see another process).
         """
-        boot = int(boot_ms if boot_ms is not None else utc_now_ms())
+        boot = int(boot_ms if boot_ms is not None else _PROCESS_START_MS)  # process start, never sweep time
         tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
         try:
             rows = read_csv_tail_rows(SEND_ATTEMPTS_CSV, tail)

@@ -94,6 +94,23 @@ def main():
           res_again.get("count") == 0 and res_again.get("skipped_booked") == 2, res_again)
     check("SWEEP_IDEMPOTENT", len(abandoned_rows()) == 2, len(abandoned_rows()))
 
+    # 5. The default boundary is PROCESS START, not sweep time. A send started after this process booted belongs to a
+    #    process that may still be alive, and must not be called abandoned however old it looks by the time we sweep.
+    #    The sweep clock is faked forward by a minute so this is a real discriminator, not a race on test runtime.
+    write_sends([dict(base, created_at_ms=core._PROCESS_START_MS + 3_000, attempt_id="att-after-boot",
+                      intent_id="int-after-boot", leader_fill_id="lf-after-boot", leader_wallet="0x" + "1" * 40,
+                      coin="DOGE", side="BUY", status="pending_send")])
+    _real_now = core.utc_now_ms
+    core.utc_now_ms = lambda: core._PROCESS_START_MS + 60_000
+    try:
+        res_after = g.terminalise_unresolved_sends_at_startup()  # no boot_ms: must fall back to process start
+    finally:
+        core.utc_now_ms = _real_now
+    check("DEFAULT_BOUNDARY_IS_PROCESS_START", res_after.get("count") == 0 and res_after.get("skipped_live") == 1,
+          res_after)
+    check("AFTER_BOOT_SEND_NOT_BOOKED", all(r.get("intent_id") != "int-after-boot" for r in abandoned_rows()),
+          [r.get("intent_id") for r in abandoned_rows()])
+
     print("TOTAL=%d FAILED=%d" % (len(R), R.count(False)))
     return 1 if R.count(False) else 0
 
