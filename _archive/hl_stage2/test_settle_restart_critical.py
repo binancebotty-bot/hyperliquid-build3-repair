@@ -178,8 +178,8 @@ def test_set001_partial_ioc_with_resting_recovery_stays_held_after_reload(monkey
     assert restarted.reserve_close("wallet|BTC", "later-close", 1.0, 1.0) == 0.0
 
 
-def test_set003_unknownoid_requires_readable_all_scope_no_fill_proof(monkeypatch):
-    """SET-003: unknownoid is releasable only after every DEX open-order scope is readable."""
+def test_set003_unknownoid_open_order_absence_is_not_no_fill_proof(monkeypatch):
+    """SET-003: all scopes must be readable, but open-order absence cannot prove no fill."""
     seen = []
 
     def post_many(_fetcher, payloads, *_args):
@@ -193,7 +193,7 @@ def test_set003_unknownoid_requires_readable_all_scope_no_fill_proof(monkeypatch
     gateway = object.__new__(c.SenderGateway)
 
     proof = gateway._close_reservation_order_status("55")
-    assert proof["state"] == "absent" and proof["no_fill_proved"] is True
+    assert proof["state"] == "absent" and "no_fill_proved" not in proof
     assert [query.get("dex", "") for query in seen if query["type"] == "openOrders"] == ["", "dex-a", "dex-b"]
 
 

@@ -4117,6 +4117,10 @@ class ManualLedger:
                             and not reservation.get("hold")):
                         res.pop(stale_id)
                         expired = True
+            if intent_id in res:
+                if expired:
+                    atomic_write_json(self._reserve_path, res)
+                return 0.0  # A retry must not replace the original reservation or clear its hold/booked state.
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
             capped = min(abs(size), max(0.0, round(available - taken, 10)))
             if capped > POSITION_EPSILON:
@@ -5264,6 +5268,12 @@ class PendingCloseLedger:
 def _settles_close_reservation(send: Callable) -> Callable:
     """Settle reservations only when the exchange can no longer fill the close."""
     def wrapper(self, intent, timing=None):
+        recover = getattr(self, "recover_held_close_reservations", None)
+        if callable(recover):
+            try:
+                recover()
+            except Exception as exc:
+                log_error("close_reservation_recovery", exc)
         try:
             ok, status, result = send(self, intent, timing)
         except Exception:
@@ -6753,7 +6763,8 @@ class SenderGateway:
         oid, cloid = str(oid or "").strip(), str(cloid or "").strip()
         if not oid and not cloid:
             raise RuntimeError("close order status requires an OID or cloid")
-        query_id = int(oid) if oid else cloid
+        lookup_id = oid or cloid
+        query_id = int(oid) if oid.isdigit() else lookup_id
         response = _XNET.post_many(
             OPEN_ORDERS_FETCHER,
             [{"type": "orderStatus", "user": USER_WALLET, "oid": query_id}],
@@ -6807,7 +6818,61 @@ class SenderGateway:
                     or (cloid and str(row.get("cloid") or "").strip().lower() == cloid.lower())
             ) for row in result["data"]):
                 return {"state": "open", "filled_size": 0.0}
-        return {"state": "absent", "filled_size": 0.0, "no_fill_proved": True}
+        return {"state": "absent", "filled_size": 0.0}
+
+
+    def recover_held_close_reservations(self, limit: int = 8) -> Dict[str, int]:
+        """Recheck a bounded batch of held close reservations using their durable OID or CLOID."""
+        if not self.ledger or str(FOLLOWER_NETWORK).lower() != "testnet":
+            return {"attempted": 0, "resolved": 0}
+        try:
+            tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
+            sends = read_csv_tail_rows(SEND_ATTEMPTS_CSV, tail)
+        except Exception as exc:
+            log_error("close_reservation_recovery_read", exc)
+            return {"attempted": 0, "resolved": 0}
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in sends:
+            intent_id = str(row.get("intent_id") or "").strip()
+            if not intent_id:
+                continue
+            prior = latest.get(intent_id)
+            if prior is None or fnum(row.get("created_at_ms"), 0) >= fnum(prior.get("created_at_ms"), 0):
+                latest[intent_id] = row
+        reservations = self.ledger._close_reserved()
+        held = [(intent_id, row) for intent_id, row in reservations.items()
+                if isinstance(row, dict) and row.get("hold")]
+        if not held:
+            return {"attempted": 0, "resolved": 0}
+        held.sort(key=lambda item: (int(fnum(item[1].get("recovery_attempts"), 0)),
+                                   int(fnum(item[1].get("ts_ms"), 0)), item[0]))
+        cap = min(32, max(0, int(fnum(limit, 8))))
+        attempted = resolved = 0
+        for intent_id, row in held:
+            if attempted >= cap:
+                break
+            send_row = latest.get(intent_id) or {}
+            oid = str(send_row.get("exchange_order_id") or "").strip()
+            cloid = str(send_row.get("cloid") or "").strip()
+            if not oid and not cloid:
+                continue
+            attempted += 1
+            try:
+                status = self._close_reservation_order_status(oid, cloid)
+                filled = max(0.0, fnum(status.get("filled_size"), 0.0))
+                if (status.get("state") == "filled" and filled > POSITION_EPSILON
+                        or status.get("state") == "absent" and status.get("no_fill_proved")):
+                    self.ledger.settle_close(intent_id, final_size=filled)
+                    resolved += 1
+            except Exception as exc:
+                log_error("close_reservation_recovery_status", exc)
+            with self.ledger._lock:
+                current = self.ledger._close_reserved().get(intent_id)
+                if current is not None:
+                    current["recovery_attempts"] = int(fnum(current.get("recovery_attempts"), 0)) + 1
+                    current["recovery_last_ms"] = utc_now_ms()
+                    atomic_write_json(self.ledger._reserve_path, self.ledger._close_reserved())
+        return {"attempted": attempted, "resolved": resolved}
 
 
     def _queue_exit_recovery_if_needed(
