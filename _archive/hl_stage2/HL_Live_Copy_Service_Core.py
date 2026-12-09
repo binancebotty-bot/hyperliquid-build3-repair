@@ -141,53 +141,60 @@ _CYCLE_LAST_COMPLETED_MS = 0  # wall clock of the last completed cycle
 
 
 def seed_leader_cursors_if_pristine(cfg: Any, dedupe: Any, state_path: Optional[Path] = None,
-                                   now_ms: Optional[int] = None) -> Dict[str, int]:
-    """On a pristine zero only: anchor every enabled leader cursor at NOW.
+                                   now_ms: Optional[int] = None,
+                                   pristine_window_ms: int = 120000) -> Dict[str, int]:
+    """Anchor leader cursors at NOW, but only when the state PROVES it is a fresh zero.
 
-    A zeroed state has no cursor, and the poll would otherwise start each leader at its config enabled_at_ms - a
-    wall-clock stamp from days earlier that survives the zero. That walks the whole leader history (measured: 8000
-    fills on the first poll, ~12k trace events, a 199 s cycle) and, worse, a stale enabled_at would let the
-    pre_enable guard treat the last 24 h of leader opens as post-enable and copy them.
+    Reviewer B, HIGH 1/3: "no cursor" is not by itself evidence of a zero - a crashed or hand-damaged state can have
+    lost its cursors while holding real history, and advancing to now would silently erase an owed replay. So seeding
+    requires positive evidence: no cursors, no processed fill history, no roster/ledger rows, and a live_start_ms that
+    belongs to THIS boot. Anything ambiguous returns {} and leaves recovery semantics alone.
 
-    On a normal restart or crash recovery the durable cursors exist and are returned untouched: any-age replay from
-    the saved cursor is preserved. Returns the seeded map, or {} when nothing was seeded.
+    Reviewer B, HIGH 3: this no longer writes live_config.json. pre_enable() already falls back to live_start_ms when a
+    wallet has no enabled_at_ms, and live_start_ms is this boot's cutover, so the protect-at-now behaviour is achieved
+    without ever rewriting a config file the operator owns (no lost concurrent OFF/send-mode edit, no key-casing damage).
+
+    An unreadable or corrupt state file is a LOUD failure, never a reason to reseed.
     """
     path = Path(state_path) if state_path is not None else CORE_RUNTIME_STATE_FILE
     now = int(now_ms if now_ms is not None else utc_now_ms())
-    rt = load_json(path, {})
-    existing = rt.get("last_leader_poll_cursor_ms") if isinstance(rt, dict) else None
-    if isinstance(existing, dict) and existing:
-        return {}  # restart / crash recovery: never reseed, replay from the durable cursor
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception as exc:
+        raise RuntimeError(f"SEED_STATE_UNREADABLE: {path} cannot be parsed ({type(exc).__name__}); refusing to seed") from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"SEED_STATE_UNREADABLE: {path} is not a JSON object; refusing to seed")
+    if raw.get("last_leader_poll_cursor_ms"):
+        return {}  # restart / crash recovery: the durable cursor is the authority, replay any age from it
+    # positive evidence of a fresh zero, not merely a missing cursor
+    live_start = int(fnum(raw.get("live_start_ms"), 0))
+    if live_start and abs(now - live_start) > pristine_window_ms:
+        return {}  # an older live_start means this state has history; never advance its cursors
+    for key in ("processed_leader_fill_ids", "processed_copy_fill_ids", "processed", "processed_copy"):
+        val = raw.get(key)
+        if isinstance(val, (list, dict, set)) and len(val) > 0:
+            return {}
     try:
         wallets = [w for w in cfg.wallets() if cfg.wallet_enabled(w) and cfg.wallet_mode(w) != "OFF"]
-    except Exception:
-        return {}
+    except Exception as exc:
+        raise RuntimeError(f"SEED_CFG_UNREADABLE: {type(exc).__name__}; refusing to seed") from exc
     if not wallets:
         return {}
     seeded = {normalise_wallet(w): now for w in wallets}
-    base = rt if isinstance(rt, dict) else {}
-    base["last_leader_poll_cursor_ms"] = dict(seeded)
-    base["cursor_seeded_at_ms"] = now
-    base["cursor_seed_reason"] = "PRISTINE_ZERO_NO_CURSOR"
-    atomic_write_json(path, base)
+    with RUNTIME_STATE_LOCK:  # same lock every other runtime-state writer takes
+        current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(current, dict):
+            raise RuntimeError(f"SEED_STATE_UNREADABLE: {path} changed to a non-object; refusing to seed")
+        if current.get("last_leader_poll_cursor_ms"):
+            return {}  # another writer won the race; leave it alone
+        current["last_leader_poll_cursor_ms"] = dict(seeded)
+        current["cursor_seeded_at_ms"] = now
+        current["cursor_seed_reason"] = "PRISTINE_ZERO_NO_CURSOR"
+        atomic_write_json(path, current)
     try:
         dedupe.set_enable_times(seeded)
     except Exception:
-        pass
-    try:
-        cfg_path = getattr(cfg, "config_path", None)
-        if cfg_path:
-            cfg_doc = load_json(cfg_path, {})
-            if isinstance(cfg_doc, dict):
-                ws = cfg_doc.get("wallets")
-                if isinstance(ws, dict):
-                    for w in seeded:
-                        rec = ws.get(w)
-                        if isinstance(rec, dict):
-                            rec["enabled_at_ms"] = now
-                    atomic_write_json(cfg_path, cfg_doc)
-    except Exception:
-        pass  # the cursor seed already closed the history walk; a config write failure is reported, not fatal
+        pass  # pre_enable already falls back to live_start_ms, which is this boot
     return seeded
 
 
@@ -15610,15 +15617,20 @@ def main() -> None:
         print(f"parked min-notional release sweep: {_released}", file=sys.stderr)
         copy_poll_interval = max(0.5, float(args.copy_poll_interval))
         core.copy_poll_interval_seconds = copy_poll_interval if args.poll_copy else 0.0
+        # cutover BEFORE any socket ingress: a fill must never be admitted under the previous anchor
+        try:
+            _seeded = seed_leader_cursors_if_pristine(core.cfg, core.dedupe)
+            if _seeded:
+                print(f"pristine start: {len(_seeded)} leader cursors anchored at now", file=sys.stderr)
+        except Exception as _seed_exc:  # loud, and no seeding: never guess a cutover
+            log_error("cursor_seed", _seed_exc)
+            raise SystemExit(f"CURSOR_SEED_FAILED: {_seed_exc}")
         if args.ws:
             core.ws.enabled = True
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
         if args.loop:
             core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
-            _seeded = seed_leader_cursors_if_pristine(core.cfg, core.dedupe)
-            if _seeded:
-                log_error("cursor_seed", RuntimeError(f"pristine start: {len(_seeded)} leader cursors anchored at now"))
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
