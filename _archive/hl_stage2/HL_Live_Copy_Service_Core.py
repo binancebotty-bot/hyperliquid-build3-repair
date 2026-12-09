@@ -11958,6 +11958,62 @@ class LiveCopyCore:
         except Exception as exc:
             log_error("poll_trace", exc)
 
+    def _runtime_state_unreadable(self) -> bool:
+        """SEED-FIX-B HIGH2: the runtime state file exists but is not a JSON object. load_json would read it as
+        empty and the cycle write would replace it, so the leader poll must neither seed nor write."""
+        if not CORE_RUNTIME_STATE_FILE.exists():
+            return False
+        try:
+            return not isinstance(json.loads(CORE_RUNTIME_STATE_FILE.read_text(encoding="utf-8-sig")), dict)
+        except Exception:
+            return True
+
+    def _provably_pristine(self, wallet: str) -> bool:
+        """SEED-FIX-B HIGH1: zero-start only on provably empty state for this leader: no dedupe history, no pending or
+        confirmed fills, no ledger entry. A missing cursor on any non-empty state is RECOVERY, not pristine."""
+        w = normalise_wallet(wallet)
+        with self.dedupe._lock:
+            if self.dedupe.processed or self.dedupe.processed_copy or self.dedupe._pending_leader or self.dedupe._confirmed_leader:
+                return False
+        by_wallet = (self.ledger.data or {}).get("by_wallet") or {}
+        return not by_wallet.get(w)
+
+    def _zero_auth_read(self) -> Tuple[bool, Optional[str]]:
+        """SEED-FIX-B: the explicit zero authorization, ZERO_AUTH.json beside the runtime state, written atomically by the
+        zero-restart procedure (never by the engine). Returns (readable, generation_id or None when absent)."""
+        p = CORE_RUNTIME_STATE_FILE.parent / "ZERO_AUTH.json"
+        if not p.exists():
+            return True, None
+        try:
+            v = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return False, None
+        gen = str(v.get("generation_id") or "").strip() if isinstance(v, dict) else ""
+        return (bool(gen), gen or None)
+
+    def _seed_pristine(self, wallets: List[str], now: int, gen: str) -> bool:
+        """SEED-FIX-B: commit the zero-start cutoff for these leaders, and mark the authorization generation consumed,
+        in ONE atomic write before any dispatch. A generation is usable once; a second use fails (returns False)."""
+        try:
+            with RUNTIME_STATE_LOCK:
+                _cs = load_json_strict(CORE_RUNTIME_STATE_FILE, {})
+                if not isinstance(_cs, dict):
+                    raise RuntimeError("runtime state is not a JSON object")
+                if _cs.get("zero_generation_consumed") == gen:
+                    raise RuntimeError("zero generation %s already consumed" % gen)
+                _ec = _cs.get("last_leader_poll_cursor_ms")
+                if not isinstance(_ec, dict):
+                    _ec = {}
+                for _w in wallets:
+                    _ec[str(_w).lower()] = int(now)
+                _cs["last_leader_poll_cursor_ms"] = _ec
+                _cs["zero_generation_consumed"] = gen
+                atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
+            return True
+        except Exception as _se:
+            log_error("pristine_seed_commit", _se)
+            return False
+
     def leader_cursor_next(self, wallet: str, proposed_ms: int) -> int:
         """Where the saved leader-poll cursor may move to. Never past the oldest fill of this leader that is still
         queued or in flight: those fills exist only in memory, so after a crash or restart the poll must re-read
@@ -13442,22 +13498,40 @@ class LiveCopyCore:
                 poll_status = "POLL_OK"
                 now = utc_now_ms()
                 _cursor_updates: Dict[str, int] = {}
+                _state_bad = self._runtime_state_unreadable()  # SEED-FIX-B HIGH2: unreadable state -> no poll, no write
+                if _state_bad:
+                    log_error("leader_poll_state", RuntimeError("runtime state unreadable: leader poll skipped, nothing written"))
+                _zok, _zgen = self._zero_auth_read()  # SEED-FIX-B: explicit zero authorization (ZERO_AUTH.json)
+                if not _zok:
+                    _state_bad = True  # corrupt marker is fatal for the poll: never treated as empty
+                    log_error("zero_auth", RuntimeError("ZERO_AUTH.json unreadable: leader poll skipped, nothing written"))
+                _pool_wallets = [] if _state_bad else [w for w in self.poll_wallets() if self.cfg.wallet_mode(w) != "OFF"]
+                _seeded_now: set = set()
+                _missing_state: set = set()
+                _pristine_ws = [w for w in _pool_wallets
+                                if max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0)) <= 0
+                                and self._provably_pristine(w)]
+                if _pristine_ws:
+                    if _zgen and self._seed_pristine(_pristine_ws, now, _zgen):
+                        _seeded_now.update(_pristine_ws)  # zero start: cutoff committed before any read or dispatch
+                    else:
+                        _missing_state.update(_pristine_ws)  # STATE_MISSING: no authorization, so nothing is read
+                        poll_status = "STATE_MISSING"
+                        log_error("leader_poll_state_missing", RuntimeError(
+                            "STATE_MISSING: no unconsumed zero authorization for empty leaders %s; nothing read" % _pristine_ws))
                 # Durable cursors replay without an age limit; first poll backfills the 24 h window.
                 # Run 3: the leaders are read in parallel and re-read only LEADER_POLL_OVERLAP_MS back
                 # (was 5 min of thousands of already-handled fills per busy wallet per cycle).
                 _jobs: List[Tuple[str, int]] = []
-                for w in self.poll_wallets():
-                    # Skip wallets that are turned off — no fills to copy, avoids wasteful network calls.
-                    if self.cfg.wallet_mode(w) == "OFF":
+                for w in _pool_wallets:
+                    if w in _seeded_now or w in _missing_state:
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
                     if _cursor <= 0:
-                        # PRISTINE (SEED-FIX-B): no persisted cursor for this leader. Seed it at engine time,
-                        # persist it with this cycle's cursor write, and read NO history: fills before this
-                        # moment are never copied (enabled_at is not a backfill anchor).
-                        _cursor_updates[w] = now
-                        continue
-                    _start = _cursor - LEADER_POLL_OVERLAP_MS
+                        # RECOVERY: a missing cursor on non-empty state replays as before, from enabled_at.
+                        _start = max(0, self.cfg.enabled_at_ms(w) - POLL_OVERLAP_MS)
+                    else:
+                        _start = _cursor - LEADER_POLL_OVERLAP_MS
                     if _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
@@ -13546,7 +13620,7 @@ class LiveCopyCore:
                 sync_fills.append(fill)
             for fill in (self._plan_batch(sync_fills) if sync_fills else []):  # same merging/ordering as the workers
                 self._process_leader_fill(fill, summary, self._entry_sends_blocked_reason)
-            if _cursor_updates is not None:
+            if _cursor_updates is not None and not _state_bad:
                 # Persist the cursor only after this cycle's fills are queued or handled.
                 try:
                   with RUNTIME_STATE_LOCK:

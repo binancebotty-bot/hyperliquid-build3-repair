@@ -32,8 +32,9 @@ def emit(name, cond, detail=""):
     print("RESULT::%s_%s%s" % (name, "PASS" if cond else "FAIL", (" | " + detail) if detail else ""))
 
 
-def build(c, now, tmp, with_cursor_ms, enabled_at_override=None):
+def build(c, now, tmp, with_cursor_ms, enabled_at_override=None, wallets=None, no_enabled_at=False):
     import requests
+    wallets = list(wallets) if wallets else [LEADER_A]
 
     def offline(*_a, **_k):
         raise RuntimeError("offline test: no network")
@@ -52,7 +53,9 @@ def build(c, now, tmp, with_cursor_ms, enabled_at_override=None):
         dict(
             auto_send_enabled=True,
             global_controls=dict(min_notional=1, max_order_notional_usd=100000, send_mode="ON"),
-            wallets={LEADER_A: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12)},
+            wallets={w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12,
+                             **({} if no_enabled_at else {"enabled_at_ms": now - 20 * DAY}))
+                     for w in wallets},
         ),
     )
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
@@ -76,7 +79,8 @@ def build(c, now, tmp, with_cursor_ms, enabled_at_override=None):
         keys = ("coin", "px", "sz", "side", "dir", "time", "hash")
         return dict(zip(keys, (coin, "100.0", "1.0", "B", dirn, now - age, tag)))
 
-    window = {LEADER_A: [raw("EN01", "Open Long", 3 * DAY, "old3d"), raw("EN02", "Open Long", HOUR, "new1h")]}
+    window = {w: [raw("EN01", "Open Long", 3 * DAY, "old3d-" + w[-4:]), raw("EN02", "Open Long", HOUR, "new1h-" + w[-4:])]
+              for w in wallets}
 
     def fake_post(url, json=None, timeout=None, **_k):
         if (json or {}).get("type") == "userFillsByTime":
@@ -93,6 +97,19 @@ def build(c, now, tmp, with_cursor_ms, enabled_at_override=None):
     if enabled_at_override is not None:
         core.cfg.enabled_at_ms = lambda w: enabled_at_override
     return core, calls
+
+
+def zero(c, gen, raw=None):
+    """Write the explicit zero authorization (the zero-restart procedure's job, not the engine's)."""
+    import json
+    import time
+    p = c.CORE_RUNTIME_STATE_FILE.parent / "ZERO_AUTH.json"
+    if raw is not None:
+        p.write_bytes(raw)
+    else:
+        p.write_text(json.dumps({"generation_id": gen, "written_at_ms": int(time.time() * 1000),
+                                 "procedure": "zero-restart"}), encoding="utf-8")
+    return p
 
 
 def persisted_cursor(c):
@@ -120,6 +137,7 @@ def scenario(name):
     tmp = Path(tempfile.mkdtemp(prefix="seedb_"))
     env_setup(tmp)
     now = c.utc_now_ms()
+    zero(c, "gen-" + name)  # explicit zero authorization for the pristine scenarios
     if name == "P1":
         # PRISTINE start: no persisted cursor. The 3-day-old fill predates the engine start: never read.
         core, calls = build(c, now, tmp, with_cursor_ms=None)
@@ -150,12 +168,106 @@ def scenario(name):
              "oldest_start_days_ago=%s" % (round((now - oldest) / DAY, 3) if oldest else None))
 
 
+def scenario_extra(name):
+    import json
+    import HL_Live_Copy_Service_Core as c
+
+    tmp = Path(tempfile.mkdtemp(prefix="seedb_x_"))
+    env_setup(tmp)
+    now = c.utc_now_ms()
+    nine = ["0x" + format(i, "x") * 40 for i in range(1, 10)]
+    if name == "N9":
+        zero(c, "gen-N9")
+        # Real nine-wallet pristine start, no enabled_at anywhere in config. Every leader gets a seeded cutoff
+        # at ~now and reads no history.
+        core, calls = build(c, now, tmp, with_cursor_ms=None, wallets=nine, no_enabled_at=True)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        walked = [x for x in calls if x[1] < now - 5 * MIN]
+        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        cur = (st.get("last_leader_poll_cursor_ms") or {})
+        seeded = all(now - 5 * MIN <= int(cur.get(w.lower(), 0)) <= now + 5 * MIN for w in nine)
+        emit("N9_PRISTINE_NINE_WALLETS_SEEDED_NO_HISTORY", not walked and seeded,
+             "walked=%d seeded=%d/9" % (len(walked), sum(1 for w in nine if int(cur.get(w.lower(), 0) or 0) > 0)))
+    elif name == "NOMARK":
+        # No ZERO_AUTH.json and no saved state: fail loud. Nothing is read and nothing is seeded.
+        cc = c
+        p = cc.CORE_RUNTIME_STATE_FILE.parent / "ZERO_AUTH.json"
+        if p.exists():
+            p.unlink()
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        cc.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").unlink(missing_ok=True)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        emit("NOMARK_EMPTY_STATE_FAILS_LOUD_NO_READ", not calls and persisted_cursor(c) == 0,
+             "calls=%d cursor=%s" % (len(calls), persisted_cursor(c)))
+    elif name == "CONSUMED":
+        # The marker is consumed once. With the same generation, a later empty state must not seed again.
+        zero(c, "gen-CONSUMED-1")
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        first_calls = len(calls)
+        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        st.pop("last_leader_poll_cursor_ms", None)  # simulate the cursor being lost; same generation remains consumed
+        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+        core2, calls2 = build(c, now + 10 * MIN, tmp, with_cursor_ms=None)
+        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        st.pop("last_leader_poll_cursor_ms", None)
+        st["zero_generation_consumed"] = "gen-CONSUMED-1"
+        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+        core2.run_cycle(use_source_csv=False, poll_live=True)
+        emit("CONSUMED_MARKER_NOT_REUSED", first_calls == 0 and not calls2 and persisted_cursor(c) == 0,
+             "first_calls=%d second_calls=%d" % (first_calls, len(calls2)))
+    elif name == "BADMARK":
+        # A corrupt ZERO_AUTH.json is fatal for the poll: never treated as empty, nothing read, nothing written.
+        bad = b"{broken"
+        zero(c, None, raw=bad)
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        zero(c, None, raw=bad)  # build() does not touch the marker; rewrite to be explicit
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        after = c.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").read_bytes()
+        emit("BADMARK_FATAL_NO_READ_NO_OVERWRITE", not calls and after == bad,
+             "calls=%d marker_unchanged=%s" % (len(calls), after == bad))
+    elif name == "CORRUPT":
+        # HIGH2: corrupt runtime state must fail loud: no poll, no seed, and the bytes are left untouched.
+        bad = b"{not json"
+        import HL_Live_Copy_Service_Core as cc
+        cc.CORE_RUNTIME_STATE_FILE.write_bytes(bad)
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        cc.CORE_RUNTIME_STATE_FILE.write_bytes(bad)  # build() rewrites the file; corrupt it again
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        after = cc.CORE_RUNTIME_STATE_FILE.read_bytes()
+        emit("CORRUPT_STATE_NO_POLL_NO_OVERWRITE", not calls and after == bad,
+             "calls=%d bytes_unchanged=%s" % (len(calls), after == bad))
+    elif name == "RESTART":
+        # Rule 3: one cutoff persisted once. A second process after a later time must read the SAME cutoff,
+        # never reseed to its own now.
+        zero(c, "gen-RESTART")
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        first = persisted_cursor(c)
+        later = c.utc_now_ms() + 5 * MIN
+        core2, calls2 = build(c, later, tmp, with_cursor_ms=None)  # build() wipes the cursor: restore it below
+        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        st["last_leader_poll_cursor_ms"] = {LEADER_A: first}
+        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+        core2.run_cycle(use_source_csv=False, poll_live=True)
+        after = persisted_cursor(c)
+        a2 = [x for x in calls2 if x[0] == LEADER_A]
+        # The second run must read from the persisted first cutoff (start <= first), not reseed to its own now.
+        # The cursor then advances by normal successful polls, so after >= first is the correct condition.
+        emit("RESTART_CUTOFF_PERSISTED_ONCE", after >= first and bool(a2) and min(s for (_w, s, _e) in a2) <= first,
+             "first_minus_now_s=%s after_minus_first_ms=%s" % ((first - now) // 1000, after - first))
+
+
 def main():
     if "--scenario" in sys.argv:
-        scenario(sys.argv[sys.argv.index("--scenario") + 1])
+        arg = sys.argv[sys.argv.index("--scenario") + 1]
+        if arg in ("N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK"):
+            scenario_extra(arg)
+        else:
+            scenario(arg)
         return 0
     results = []
-    for name in ("P1", "P2", "R3"):
+    for name in ("P1", "P2", "R3", "N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK"):
         p = subprocess.run([sys.executable, "-u", __file__, "--scenario", name],
                            capture_output=True, text=True, timeout=600)
         lines = [ln for ln in (p.stdout or "").splitlines() if ln.startswith("RESULT::")]
