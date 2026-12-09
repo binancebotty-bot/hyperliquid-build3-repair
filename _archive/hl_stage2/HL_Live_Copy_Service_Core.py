@@ -2153,6 +2153,23 @@ def build_live_integrity_status() -> Dict[str, Any]:
     _tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))  # newest rows only (it ran every cycle on whole files)
     intents = read_csv_tail_rows(ORDER_INTENTS_CSV, _tail)
     sends = read_csv_tail_rows(SEND_ATTEMPTS_CSV, _tail)
+    # A send_attempts row still at pending_send is a send whose completion row never arrived: the process died, or the
+    # call hung. Nothing else in this function can see it - it is neither terminal nor "awaiting copy poll" - so before
+    # this check existed an abandoned send was invisible forever, with no red row and no alert.
+    newest_by_attempt: Dict[str, Dict[str, str]] = {}
+    for _r in sends:
+        _aid = str(_r.get("attempt_id") or "").strip()
+        if not _aid:
+            continue
+        _prev = newest_by_attempt.get(_aid)
+        if _prev is None or fnum(_r.get("created_at_ms"), 0) >= fnum(_prev.get("created_at_ms"), 0):
+            newest_by_attempt[_aid] = _r
+    unresolved_grace_ms = int(fnum(os.getenv("HL_LIVE_PENDING_SEND_GRACE_SEC"), 120.0) * 1000)
+    sends_without_outcome = [
+        r for r in newest_by_attempt.values()
+        if str(r.get("status") or "") == "pending_send"
+        and now - int(fnum(r.get("created_at_ms"), now)) > unresolved_grace_ms
+    ]
     fills = read_csv_tail_rows(LIVE_FILLS_CSV, _tail)
     recon = read_csv_tail_rows(RECONCILIATION_CSV, _tail)
     audit_proof_missing = [
@@ -2806,6 +2823,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         "filled_without_exchange_order_id": len(filled_without_oid),
         "rejected_missing_terminal_state": len(rejected_missing_terminal),
         "unmatched_without_terminal_state": len(unmatched_without_terminal),
+        "sends_without_outcome": len(sends_without_outcome),
         "generic_terminal_state": len(generic_terminal_rows),
         "audit_only_rejected_send": len(audit_only_rejects),
         "missed_entry": max(len(missed_entries), hard_copy_counts.get("MISSED_ENTRY_TERMINAL", 0), len(hard_copy_missed_entry_rows)),
@@ -2846,6 +2864,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         "filled_without_exchange_order_id",
         "rejected_missing_terminal_state",
         "unmatched_without_terminal_state",
+        "sends_without_outcome",
         "generic_terminal_state",
         "audit_only_rejected_send",
         "close_reject_or_recovery_required",
@@ -2864,6 +2883,12 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"stale append-only audit proof files: {','.join(audit_proof_stale)}")
     if ownership_gate_blocks:
         reasons.append("ownership gate terminal blocks present; sends safely suppressed")
+    if sends_without_outcome:
+        _coins = sorted({str(r.get("coin") or "?") for r in sends_without_outcome})
+        reasons.append(
+            f"SEND_OUTCOME_UNKNOWN for {len(sends_without_outcome)} send(s): {chr(44).join(_coins[:10])}; started but "
+            "never completed (process died or call hung) - exchange state unknown, nothing was re-sent")
+
     with _DAY_NOTIONAL_ALERT_LOCK:
         unreadable_notional_coins = sorted(_DAY_NOTIONAL_UNREADABLE_ALERTED)
     for coin in unreadable_notional_coins:
@@ -5553,6 +5578,49 @@ class SenderGateway:
                 if isinstance(o, dict):
                     out.append((dex, o))
         return True, out, f"read {read_dexes}/{len(dexes)} dexes"
+
+    def terminalise_unresolved_sends_at_startup(self) -> Dict[str, Any]:
+        """Book every send whose process is gone as an explicit UNKNOWN outcome.
+
+        A send_attempts row at pending_send is written BEFORE the physical order call on purpose (T1a): it is the crash
+        record. Nothing ever closed those records, so an abandoned send was indistinguishable from one still in flight,
+        forever. This writes the outcome the engine actually has - unknown - and sends nothing. It is bookkeeping, never
+        a repair and never a retry: exact books, plus a loud row.
+        """
+        try:
+            rows = read_csv_tail_rows(SEND_ATTEMPTS_CSV, int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024)))
+        except Exception as exc:
+            log_error("startup_unresolved_sends_read", exc)
+            return {"ok": False, "count": 0, "detail": "send_attempts unreadable: %r" % (exc,)}
+        newest: Dict[str, Dict[str, str]] = {}
+        for r in rows:
+            aid = str(r.get("attempt_id") or "").strip()
+            if not aid:
+                continue
+            prev = newest.get(aid)
+            if prev is None or fnum(r.get("created_at_ms"), 0) >= fnum(prev.get("created_at_ms"), 0):
+                newest[aid] = r
+        written, coins = 0, set()
+        for aid, r in newest.items():
+            if str(r.get("status") or "") != "pending_send":
+                continue
+            try:
+                self.audit.append_reconciliation(
+                    "SEND_TERMINAL", "SEND_ABANDONED_BY_RESTART",
+                    leader_wallet=str(r.get("leader_wallet") or ""), leader_fill_id=str(r.get("leader_fill_id") or ""),
+                    intent_id=str(r.get("intent_id") or ""), coin=str(r.get("coin") or ""),
+                    action="MANUAL_REVIEW_EXCHANGE_STATE_UNKNOWN", reject_category="SEND_OUTCOME_UNKNOWN",
+                    terminal_state="SEND_ABANDONED_BY_RESTART", engine_can_send="False", engine_can_close="True",
+                    notes=("attempt %s started at %s (%s) and never completed; the process that started it is gone. "
+                           "Exchange state UNKNOWN. Nothing was re-sent."
+                           % (aid, r.get("created_at_ms"), r.get("coin"))),
+                    severity="RED")
+                written += 1
+                coins.add(str(r.get("coin") or "?"))
+            except Exception as exc:
+                log_error("startup_unresolved_sends_write", exc)
+        return {"ok": True, "count": written, "coins": sorted(coins),
+                "detail": "%d unresolved send(s) terminalised as SEND_ABANDONED_BY_RESTART" % written}
 
     def startup_orphan_order_check(self) -> Dict[str, Any]:
         """T1b: before arming, read the follower's open orders on every dex the engine reads. Each order is
@@ -15355,6 +15423,8 @@ def main() -> None:
         if not _orphan.get("ok"):
             raise SystemExit(f"STARTUP_ORPHAN_CHECK_FAILED: {_orphan.get('detail')}")
         _released = core.sender.release_parked_min_notional_closes()  # 8 Dec: re-arm parked min-notional exits, once each
+        _unresolved = core.sender.terminalise_unresolved_sends_at_startup()  # bookkeeping: an abandoned send gets an explicit UNKNOWN outcome
+        print("unresolved-send startup bookkeeping: " + str(_unresolved.get("detail")), file=sys.stderr)
         print(f"parked min-notional release sweep: {_released}", file=sys.stderr)
         copy_poll_interval = max(0.5, float(args.copy_poll_interval))
         core.copy_poll_interval_seconds = copy_poll_interval if args.poll_copy else 0.0
