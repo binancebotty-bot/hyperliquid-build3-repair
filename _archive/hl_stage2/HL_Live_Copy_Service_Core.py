@@ -22,6 +22,7 @@ import argparse
 import atexit
 import concurrent.futures
 import csv
+import errno
 
 # Audit rows can hold fields over the 128 KB csv default (Q22 classifier, Q23 engine startup both died on it).
 csv.field_size_limit(2**31 - 1)
@@ -3592,13 +3593,57 @@ _INFLIGHT_CLAIMS_LOCK = threading.Lock()
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = None
+        close_handle = None
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            open_process.restype = ctypes.c_void_p
+            wait_for_single_object = kernel32.WaitForSingleObject
+            wait_for_single_object.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+            wait_for_single_object.restype = ctypes.c_ulong
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (ctypes.c_void_p,)
+            close_handle.restype = ctypes.c_int
+            handle = open_process(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:  # ERROR_INVALID_PARAMETER: the PID is positively absent
+                    return False
+                if error != 5:  # ERROR_ACCESS_DENIED proves a process exists; other errors are unknown
+                    log_error("pid_liveness_unknown", OSError(error, "OpenProcess failed"))
+                return True
+            wait = wait_for_single_object(handle, 0)
+            if wait == 0:  # WAIT_OBJECT_0: the process is terminated
+                return False
+            if wait == 0x102:  # WAIT_TIMEOUT: the process is still running
+                return True
+            error = ctypes.get_last_error()
+            log_error("pid_liveness_unknown", OSError(error, f"WaitForSingleObject returned {wait}"))
+            return True
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return True
+        finally:
+            if handle and close_handle is not None:
+                try:
+                    close_handle(handle)
+                except Exception as exc:
+                    log_error("pid_handle_close_failed", exc)
     try:
         os.kill(pid, 0)
         return True
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        log_error("pid_liveness_unknown", exc)
+        return True
 
 
 def commit_copy_fill_process_marker(copy_fill_id: str) -> None:
@@ -3632,8 +3677,13 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
                 pid = int(fnum(line[4:], 0))
     except Exception:
         return False
-    if pid != os.getpid() and _pid_alive(pid):
-        return False  # another live process is working on it
+    if pid != os.getpid():
+        try:
+            if _pid_alive(pid):
+                return False  # another live process is working on it
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return False
     if applied_check is not None and applied_check(copy_fill_id):
         try:
             commit_copy_fill_process_marker(copy_fill_id)  # the ledger has it: finish the claim, never apply twice
@@ -3647,24 +3697,32 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
     return True
 
 
-def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+class CopyFillClaimRetry(Exception):
+    """The claim could not be established or disproved; leave the fill eligible for another poll."""
+
+
+def _claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
     """COPY_FILL_XPROC_DEDUPE_WINAGENT: cross-process copy fill claim guard. Two-phase: a claim is only permanent once
     commit_copy_fill_process_marker ran; an uncommitted claim left by a crash is recovered (see _stale_claim_released)."""
     try:
         marker_dir = AUDIT_DIR / "copy_fill_claims"
         marker_dir.mkdir(parents=True, exist_ok=True)
         marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        if marker.with_suffix(".done").exists():
+            return False
         # a marker written while the poll doubled the tid (hash:tid:tid) also claims hash:tid
         tid = str(copy_fill_id).rsplit(":", 1)[-1] if str(copy_fill_id).count(":") >= 1 else ""
         if tid and (marker_dir / (_safe_marker_name(f"{copy_fill_id}:{tid}") + ".claim")).exists():
-            return False
+            raise CopyFillClaimRetry(copy_fill_id)
         for _attempt in (0, 1):
             try:
                 fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 if _attempt == 0 and _stale_claim_released(marker, copy_fill_id, applied_check):
                     continue
-                return False
+                if marker.with_suffix(".done").exists() or (applied_check is not None and applied_check(copy_fill_id)):
+                    return False
+                raise CopyFillClaimRetry(copy_fill_id)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n")
                 f.flush()
@@ -3672,12 +3730,22 @@ def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Ca
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIMS.add(copy_fill_id)
             return True
-        return False
+        raise CopyFillClaimRetry(copy_fill_id)
+    except CopyFillClaimRetry:
+        raise
     except FileExistsError:
-        return False
+        raise CopyFillClaimRetry(copy_fill_id)
     except Exception as exc:
         log_error("claim_copy_fill_process_marker", exc)
-        return True
+        raise CopyFillClaimRetry(copy_fill_id) from exc
+
+
+def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+    """Boolean compatibility API; matchers use the retry-aware form above."""
+    try:
+        return _claim_copy_fill_process_marker(copy_fill_id, applied_check)
+    except CopyFillClaimRetry:
+        return False
 
 
 DEDUPE_IDS_JSONL_NAME = "dedupe_ids.jsonl"
@@ -3795,6 +3863,18 @@ class DedupeStore:
             self.processed_copy.add(fill_id)
             self._pending_copy.add(fill_id)
             return True
+
+    def release_copy(self, fill_id: str) -> None:
+        """Return an unconfirmed copy fill to the poll after a transient claim refusal."""
+        with self._lock:
+            if fill_id not in self._pending_copy:
+                return
+            self.processed_copy.discard(fill_id)
+            self._pending_copy.discard(fill_id)
+            try:
+                self._jsonl_new_copy.remove(fill_id)
+            except ValueError:
+                pass
 
     def confirm_copy(self, fill_id: str) -> None:
         """The copy fill was applied/recorded: now (and only now) the id is persisted."""
@@ -9477,7 +9557,7 @@ class SenderGateway:
         return out
 
     def _release_intent(self, wallet: str, coin: str, side: str, amount: float, mid: float, now: int) -> "Intent":
-        """One reduce-only EXIT for a parked balance (copy side as recorded: BUY closes a short)."""
+        """One EXIT intent for a parked balance (copy side as recorded: BUY closes a short)."""
         fill = LeaderFill(f"pending_release:{wallet}:{coin}:{now}", wallet, coin, side, mid, amount, now, "PENDING_RELEASE")
         sleeve = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0)
         return Intent(f"pending_release:{wallet}:{coin}:{now}", fill, side, amount, amount * mid, "ON", "fixed", "EXIT_ALLOWED",
@@ -10745,7 +10825,7 @@ class CopyFillMatcher:
             return False
         # Pre-set copy_fill_id so apply_copy_fill uses the execution-event key (hash:tid)
         # rather than hash alone, ensuring the sleeve and live_fills both track by execution event.
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -11045,7 +11125,7 @@ class CopyFillMatcher:
                 exchange_net=start + delta, action="MANUAL_REVIEW_LIQUIDATION", terminal_state="LIQUIDATION_NOT_APPLIED",
                 notes=f"exchange liquidation {side} {size} @ {price}: {why}; ledger left unchanged")
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             return False
         left = size
         for i, (wallet, sz) in enumerate(sorted(sleeves, key=lambda r: -abs(r[1]))):
@@ -11123,7 +11203,7 @@ class CopyFillMatcher:
                 candidates.append((normalise_wallet(wallet), sleeve, manual_size))
         if len(candidates) != 1:
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -11168,14 +11248,23 @@ class CopyFillMatcher:
 
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
+        retry_claim = False
         try:
             with prof("send_lock:copy_fill_apply"):
                 result = self._match_and_apply(copy_fill, intents_by_id)
+        except CopyFillClaimRetry:
+            retry_claim = True
+            result = False
         finally:  # whatever happened, this process is no longer working on the claim
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIMS.discard(copy_id)
         if result:
             commit_copy_fill_process_marker(copy_id)
+        if retry_claim:
+            cb = self.__dict__.get("on_retry")
+            if cb is not None:
+                cb(copy_id)
+            return False
         cb = self.__dict__.get("on_complete")
         if cb is not None:  # reached only when no exception escaped: the outcome is on record, persist the id
             cb(copy_id)
@@ -11240,7 +11329,7 @@ class CopyFillMatcher:
                 notes=f"copy fill has no matching intent; side={side}; oid={oid}; reason={reason}; terminal_state={terminal_state}",
             )
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -11872,6 +11961,7 @@ class LiveCopyCore:
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
         self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
+        self.matcher.on_retry = self.dedupe.release_copy
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
         self.intent_builder.resting_exposure = self.sender.resting_entry_exposure
