@@ -1,9 +1,9 @@
-# Lane results (17:13 UTC, 2026-12-09)
+# Lane results (17:22 UTC, 2026-12-09)
 
 | Lane | Branch | Remote SHA | Raw test line | Status | Live PID |
 |---|---|---|---|---|---|
-| alert-liq-lock | test/inv-alert-liq-lock-20261209 | 605176a3 | `1 failed, 5 passed` (test_red_fault_is_sent_once_until_it_clears) | FAILING, fix in progress | 27816 |
-| baseline-reds-2 | fix/baseline-reds-2-20261209 | 5bb0c9d2 | pytest exit 3 (collection error) | FAILING, fix in progress | 28464 |
+| alert-liq-lock | test/inv-alert-liq-lock-20261209 | f3b34ca8 | `6 passed in 5.20s` (clean HEAD, 3 changed test files, exit 0) | PASS-CANDIDATE (pushed 17:22; prior 605176a3 was `1 failed, 5 passed`) | 27816 |
+| baseline-reds-2 | fix/baseline-reds-2-20261209 | c8d20199 | `14 passed in 3.23s` (clean HEAD, 3 changed test files, exit 0) | PASS-CANDIDATE (pushed 17:22; prior 5bb0c9d2 was exit 3) | 28464 (silent 18 min by log, not restarted) |
 | pacing-owed | fix/pacing-owed-20261209 | 115e040d | `9 passed in 3.28s` (clean HEAD, changed files) | Reviewer B CHANGES_REQUIRED, rework in progress | 56588 |
 | settle | test/gap-settle-20261209 | 93b37c09 | `2 passed in 0.93s` (clean HEAD, changed files) | Reviewer B CHANGES_REQUIRED, rework in progress | 55756 |
 | seed-b | fix/seed-b-20261209 | aa2bae46 | script runs `TOTAL=89/61/11 FAILED=0` (superseded, unverified by review) | Reviewer B CHANGES_REQUIRED, rework in progress | 56912 |
@@ -12,7 +12,7 @@
 | gate-census | docs/gate-census-pinned-20261209 | ab073152 | docs only, no test | pushed by controller from lane's prepared commit | - |
 | docs-reconcile | docs/gap-triage-reconciled-20261209 | 78b52938 | docs only (GAP_TRIAGE.csv, reconciliation.md) | pushed by controller; 46 rows left unmapped | - |
 | builder-flip | test/inv-builder-flip-20261209 | none | no commit | restarted once, index.lock denial earlier | 28344 |
-| disk-alert | alert/disk-space-monitor-20261209 | none | no commit | restarted once, index.lock denial earlier | 50264 |
+| disk-alert | alert/disk-space-monitor-20261209 | 650753c3 | `3 passed in 0.05s` (clean HEAD, tests/test_hl_monitor_disk_space.py, exit 0) | PASS-CANDIDATE (pushed 17:22) | 50264 |
 | wallet | test/gap-wallet-20261209 | none | no commit | running, silent 17:01 | 52028 |
 | regression, engine, risk, lifecycle, order-network-pricing-health, settle gap | test/gap-*-20261209 | none | no commit | exited with no commit; relaunch with rows inlined, state unverified | - |
 | CONTROL gap rows | test/gap-control-20261209 | none | not run (CONTROL rows excluded by instruction) | - | - |
