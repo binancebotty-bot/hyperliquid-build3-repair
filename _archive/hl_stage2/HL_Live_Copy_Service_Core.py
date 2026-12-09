@@ -405,6 +405,72 @@ def follower_position_mark(coin: str) -> float:
     net, value = sum(abs(fnum(r.get("net"))) for r in rows), sum(fnum(r.get("value")) for r in rows)
     return value / net if net > 0 and value > 0 else 0.0
 
+def cloid_exchange_state(cloid: str, coin: str, fetch: Any = None) -> str:
+    """Classify a client order id using read-only Hyperliquid info endpoints.
+
+    Raises LookupError on any incomplete or malformed lookup so unreadable state
+    can never be interpreted as permission to resend.
+    """
+    import math
+
+    wanted_cloid = str(cloid or "").lower().removeprefix("0x")
+    wanted_coin = str(coin or "").strip().upper()
+    user = str(USER_WALLET or "").strip()
+    if not wanted_cloid or not wanted_coin or (fetch is None and not user):
+        raise LookupError("cloid, coin, and follower wallet are required")
+    payloads = [{"type": kind, "user": user} for kind in ("openOrders", "historicalOrders", "userFills")]
+    try:
+        responses = (_XNET.post_many(OPEN_ORDERS_FETCHER, payloads, HL_INFO_URL, HTTP_TIMEOUT_SEC)
+                     if fetch is None else fetch(payloads))
+        if not isinstance(responses, (list, tuple)) or len(responses) != 3:
+            raise ValueError("expected three endpoint responses")
+        rows_by_endpoint = []
+        for response in responses:
+            if isinstance(response, dict) and "ok" in response:
+                if not response.get("ok"):
+                    raise ValueError("endpoint request failed")
+                response = response.get("data")
+            if not isinstance(response, list) or any(not isinstance(row, dict) for row in response):
+                raise ValueError("unexpected endpoint response shape")
+            rows_by_endpoint.append(response)
+        open_orders, historical, fills = rows_by_endpoint
+
+        def matched(row):
+            order = row.get("order") if isinstance(row.get("order"), dict) else row
+            cid = str(order.get("cloid") or row.get("cloid") or "").lower().removeprefix("0x")
+            row_coin = str(order.get("coin") or row.get("coin") or "").strip().upper()
+            return order, cid == wanted_cloid and row_coin == wanted_coin
+
+        fill_sizes = []
+        for fill in fills:
+            _order, is_match = matched(fill)
+            if is_match:
+                size = float(fill["sz"])
+                if not math.isfinite(size) or size < 0:
+                    raise ValueError("invalid fill size")
+                fill_sizes.append(size)
+        order_sizes = []
+        for row in historical:
+            order, is_match = matched(row)
+            if is_match:
+                size = float(order.get("origSz") or order.get("sz"))
+                if not math.isfinite(size) or size <= 0:
+                    raise ValueError("invalid original order size")
+                order_sizes.append(size)
+        if fill_sizes:
+            if not order_sizes:
+                raise ValueError("fill found without original order size")
+            total_filled, order_size = sum(fill_sizes), max(order_sizes)
+            return "FILLED" if total_filled >= order_size - 1e-12 * max(1.0, order_size) else "PARTIAL"
+        if any(matched(row)[1] for row in open_orders):
+            return "RESTING"
+        return "ABSENT"
+    except LookupError:
+        raise
+    except Exception as exc:
+        raise LookupError(f"cloid exchange lookup failed: {exc}") from exc
+
+
 from concurrent.futures import ThreadPoolExecutor as _TPE
 _PREWARM_POOL = _TPE(max_workers=16, thread_name_prefix="prewarm")  # side-by-side info reads for prewarm
 _EARLY_WARM_POOL = _TPE(max_workers=4, thread_name_prefix="earlywarm")  # runs whole prewarms; separate from _PREWARM_POOL it submits to
