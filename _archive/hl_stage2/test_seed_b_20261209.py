@@ -99,11 +99,25 @@ def build(c, now, tmp, with_cursor_ms, enabled_at_override=None, wallets=None, n
     return core, calls
 
 
+def drain(core, timeout=10.0):
+    """Wait until the asynchronous state writer has written everything submitted by the cycle."""
+    import time
+    w = core.state_writer._worker
+    end = time.time() + timeout
+    while time.time() < end:
+        with w._lock:
+            if w._pending is None and w._thread is None:
+                return True
+        time.sleep(0.02)
+    return False
+
+
 def zero(c, gen, raw=None):
     """Write the explicit zero authorization (the zero-restart procedure's job, not the engine's)."""
     import json
     import time
     p = c.CORE_RUNTIME_STATE_FILE.parent / "ZERO_AUTH.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
     if raw is not None:
         p.write_bytes(raw)
     else:
@@ -201,21 +215,24 @@ def scenario_extra(name):
              "calls=%d cursor=%s" % (len(calls), persisted_cursor(c)))
     elif name == "CONSUMED":
         # The marker is consumed once. With the same generation, a later empty state must not seed again.
+        # Through the REAL writers only: no hand-written consumed key. The consume happens in the first cycle;
+        # normal cycle writes run after it; then the cursor is lost and the next cycle must not seed again.
         zero(c, "gen-CONSUMED-1")
         core, calls = build(c, now, tmp, with_cursor_ms=None)
         core.run_cycle(use_source_csv=False, poll_live=True)
-        first_calls = len(calls)
+        drain(core)
+        core.run_cycle(use_source_csv=False, poll_live=True)  # normal writers run after the consume
+        drain(core)
+        consumed_after_writes = (c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("zero_generation_consumed")
         st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
-        st.pop("last_leader_poll_cursor_ms", None)  # simulate the cursor being lost; same generation remains consumed
+        st.pop("last_leader_poll_cursor_ms", None)  # the cursor is lost; the consumed generation must remain
         c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
         core2, calls2 = build(c, now + 10 * MIN, tmp, with_cursor_ms=None)
-        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
-        st.pop("last_leader_poll_cursor_ms", None)
-        st["zero_generation_consumed"] = "gen-CONSUMED-1"
-        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
         core2.run_cycle(use_source_csv=False, poll_live=True)
-        emit("CONSUMED_MARKER_NOT_REUSED", first_calls == 0 and not calls2 and persisted_cursor(c) == 0,
-             "first_calls=%d second_calls=%d" % (first_calls, len(calls2)))
+        drain(core2)
+        emit("CONSUMED_SURVIVES_REAL_WRITERS_NOT_REUSED",
+             consumed_after_writes == "gen-CONSUMED-1" and not calls2 and persisted_cursor(c) == 0,
+             "consumed_after_writes=%s second_calls=%d cursor_after=%s" % (consumed_after_writes, len(calls2), persisted_cursor(c)))
     elif name == "BADMARK":
         # A corrupt ZERO_AUTH.json is fatal for the poll: never treated as empty, nothing read, nothing written.
         bad = b"{broken"

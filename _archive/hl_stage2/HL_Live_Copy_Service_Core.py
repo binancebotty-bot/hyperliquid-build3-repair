@@ -1442,6 +1442,18 @@ def load_json(path: Path, default: Any) -> Any:
     return default
 
 
+def runtime_state_unreadable(path: Optional[Path] = None) -> bool:
+    """SEED-FIX-B HIGH2: the runtime state file exists but is not a JSON object. load_json would read it as empty and a
+    writer would replace it, so every writer and the leader poll must refuse while this is true."""
+    p = Path(path) if path is not None else CORE_RUNTIME_STATE_FILE
+    if not p.exists():
+        return False
+    try:
+        return not isinstance(json.loads(p.read_text(encoding="utf-8-sig")), dict)
+    except Exception:
+        return True
+
+
 def load_json_strict(path: Path, default: Any) -> Any:
     """Load settings without hiding failures; only a missing file uses the default."""
     if not path.exists():
@@ -11575,6 +11587,9 @@ class ServiceStateWriter:
             RUNTIME_STATE_LOCK.release()
 
     def _write_core_state(self, payload: Dict[str, Any], dedupe: "DedupeStore", _eff_gc: Dict[str, Any]) -> None:
+        if runtime_state_unreadable():  # SEED-FIX-B HIGH2: never rebuild over unreadable state
+            log_error("write_core_state", RuntimeError("runtime state unreadable: write refused, file left untouched"))
+            return
         _existing_rt = load_json(CORE_RUNTIME_STATE_FILE, {})
         _last_copy_poll_ms = copy_cursor_ms()  # mirrored here for older readers; the copy thread owns it
         _last_leader_poll_status = ""
@@ -11606,6 +11621,9 @@ class ServiceStateWriter:
         _cps = load_json(COPY_POLL_STATE_FILE, {})
         if isinstance(_cps, dict) and "last_exchange_snapshot_refresh_ms" in _cps:
             core_state["last_exchange_snapshot_refresh_ms"] = _cps["last_exchange_snapshot_refresh_ms"]
+        # SEED-FIX-B HIGH1: the consumed zero generation is durable state owned by the seed commit; carry it forward
+        if isinstance(_existing_rt, dict) and "zero_generation_consumed" in _existing_rt:
+            core_state["zero_generation_consumed"] = _existing_rt["zero_generation_consumed"]
         atomic_write_json(CORE_RUNTIME_STATE_FILE, core_state)
 
 
@@ -13500,6 +13518,7 @@ class LiveCopyCore:
                 _cursor_updates: Dict[str, int] = {}
                 _state_bad = self._runtime_state_unreadable()  # SEED-FIX-B HIGH2: unreadable state -> no poll, no write
                 if _state_bad:
+                    poll_status = "STATE_UNREADABLE"  # SEED-FIX-B: the poll status must not claim POLL_OK here
                     log_error("leader_poll_state", RuntimeError("runtime state unreadable: leader poll skipped, nothing written"))
                 _zok, _zgen = self._zero_auth_read()  # SEED-FIX-B: explicit zero authorization (ZERO_AUTH.json)
                 if not _zok:
