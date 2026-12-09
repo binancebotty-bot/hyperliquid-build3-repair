@@ -1,0 +1,114 @@
+batch,row,area,feature,invariant_source,needs
+gap-control,CTRL-I1,CONTROL,Mission Control I1: Authority is logical-role provenance,"richard-mission-control-template/INVARIANTS.md I1 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I2,CONTROL,Mission Control I2: One canonical project role channel each,"richard-mission-control-template/INVARIANTS.md I2 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I3,CONTROL,Mission Control I3: Git is durable truth; chat is an interface,"richard-mission-control-template/INVARIANTS.md I3 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I4,CONTROL,Mission Control I4: Event push is the normal delivery trigger,"richard-mission-control-template/INVARIANTS.md I4 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I5,CONTROL,Mission Control I5: Remote-ref absence must be proven,"richard-mission-control-template/INVARIANTS.md I5 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I7,CONTROL,"Mission Control I7: One logical message, one semantic execution","richard-mission-control-template/INVARIANTS.md I7 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I8,CONTROL,Mission Control I8: Explicit route/type contract,"richard-mission-control-template/INVARIANTS.md I8 (local working tree, feature/g",new red-first test naming invariant
+gap-control,CTRL-I11,CONTROL,Mission Control I11: Stand-down request is never permission,"richard-mission-control-template/INVARIANTS.md I11 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I12,CONTROL,Mission Control I12: Awaiting ruling survives restart,"richard-mission-control-template/INVARIANTS.md I12 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I13,CONTROL,Mission Control I13: Gate PASS wakes Architect,"richard-mission-control-template/INVARIANTS.md I13 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I15,CONTROL,Mission Control I15: Commit before review,"richard-mission-control-template/INVARIANTS.md I15 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I16,CONTROL,Mission Control I16: Graphify is mandatory where contracted,"richard-mission-control-template/INVARIANTS.md I16 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I17,CONTROL,Mission Control I17: One writer,"richard-mission-control-template/INVARIANTS.md I17 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I19,CONTROL,Mission Control I19: Event health is explicit,"richard-mission-control-template/INVARIANTS.md I19 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I22,CONTROL,Mission Control I22: Notifications are not authority,"richard-mission-control-template/INVARIANTS.md I22 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-I23,CONTROL,"Mission Control I23: Model/provider choice is compute routing, not authority","richard-mission-control-template/INVARIANTS.md I23 (local working tree, feature/",new red-first test naming invariant
+gap-control,CTRL-GATE0,CONTROL,Gate 0 CONTROL_EVENT_INGRESS,richard-mission-control-template/PROJECT_GATES.md Gate 0 | CONTROL_STATE transpo,new red-first test naming invariant
+gap-control,CTRL-HWM,CONTROL,"Gate truth from mailbox, not stale local state",CONTROL_STATE adjudication_log_disposition,new red-first test naming invariant
+gap-control,CTRL-EVID,CONTROL,Evidence discipline,hyperliquid-build3-repair/OPERATING_PROTOCOL.md Evidence discipline,new red-first test naming invariant
+gap-control,CTRL-ESC,CONTROL,Architect escalation tripwires,hyperliquid-build3-repair/ARCHITECTURE.md Automatic Architect escalation,new red-first test naming invariant
+gap-control,DONE-01,CONTROL,Measurable DONE 1,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.1 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-02,CONTROL,Measurable DONE 2,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.2 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-03,CONTROL,Measurable DONE 3,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.3 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-04,CONTROL,Measurable DONE 4,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.4 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-05,CONTROL,Measurable DONE 5,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.5 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-06,CONTROL,Measurable DONE 6,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.6 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-07,CONTROL,Measurable DONE 7,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.7 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-08,CONTROL,Measurable DONE 8,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.8 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-09,CONTROL,Measurable DONE 9,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.9 | hyperliquid-build3-repair/,new red-first test naming invariant
+gap-control,DONE-10,CONTROL,Measurable DONE 10,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §4.10 | hyperliquid-build3-repair,new red-first test naming invariant
+gap-engine,ENG-SEM-B1,ENGINE,Trading authority B1,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §2 B1 | hyperliquid-build3-repair,new red-first test naming invariant
+gap-engine,ENG-SEM-B2,ENGINE,Trading authority B2,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §2 B2 | hyperliquid-build3-repair,new red-first test naming invariant
+gap-engine,ENG-SEM-B3,ENGINE,Trading authority B3,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §2 B3 | hyperliquid-build3-repair,new red-first test naming invariant
+gap-engine,ENG-SEM-B4,ENGINE,Trading authority B4,hyperliquid-build3-repair/PRODUCT_SEMANTICS.md §2 B4 | hyperliquid-build3-repair,new red-first test naming invariant
+gap-engine,ENG-002,ENGINE,Proportional mode end-to-end,PRODUCT_SEMANTICS §1 | ARCH Full scope 1,new red-first test naming invariant
+gap-engine,ENG-004,ENGINE,Unit semantics target delta -> order size,ARCH Completion 3 | PRODUCT_SEMANTICS §4.2,new red-first test naming invariant
+gap-engine,ENG-005,ENGINE,Multi-wallet aggregation (account-net),PRODUCT_SEMANTICS §1 | FAILURES ARCH-008 | FAILURES TEST-006,new red-first test naming invariant
+gap-engine,ENG-007,ENGINE,Restart / gap recovery,ARCH Completion 5 | FAILURES TEST-003 | GUT I24,new red-first test naming invariant
+gap-engine,ENG-008,ENGINE,Pre-existing unrelated inventory preserved,ARCH Completion 8 | ARCH inv12 | GUT I25,new red-first test naming invariant
+gap-engine,ENG-009,ENGINE,Event-lineage persistence rules,PRODUCT_SEMANTICS §5 EVENT-LINEAGE | CONTROL_STATE event_lineage_persistence,new red-first test naming invariant
+gap-engine,ENG-010,ENGINE,Account-net truth only,PRODUCT_SEMANTICS §5 ACCOUNT-NET | CONTROL_STATE account_net_truth,new red-first test naming invariant
+gap-engine,ENG-011,ENGINE,In-flight suppression,CONTROL_STATE in_flight_suppression | CONTROL_STATE g3_disposition,new red-first test naming invariant
+gap-engine,ENG-013,ENGINE,Deterministic audit trail,ARCH Full scope 1,new red-first test naming invariant
+gap-engine,ENG-014,ENGINE,Dropped/duplicated/reordered events,FAILURES TEST-004 | GUT I03 | GUT I04,new red-first test naming invariant
+gap-engine,TN-F17,ENGINE,Testnet scenario F17: Trade direction inferred from position,local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-health,HEALTH-001,HEALTH,WS health visible,legacy HL_Live_Copy_Service.py LIVE_WS_STALE_MS | FAILURES EXC-009,new red-first test naming invariant
+gap-health,HEALTH-002,HEALTH,Follower truth freshness visible,FAILURES EXC-001 | FAILURES EXC-019,new red-first test naming invariant
+gap-health,HEALTH-004,HEALTH,Local failure isolation,GUT I10 | hyperliquid-build4/BUILD4_FINAL_AUTHORITY_MAP.md Failure scope,new red-first test naming invariant
+gap-lifecycle,LIFE-002,LIFECYCLE,Stop,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-003,LIFECYCLE,Clean restart,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-004,LIFECYCLE,Status,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-005,LIFECYCLE,Version identification,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-006,LIFECYCLE,New-version cutover,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-007,LIFECYCLE,Rollback / recovery,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-008,LIFECYCLE,Configuration migration/compatibility,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,LIFE-009,LIFECYCLE,Crash / watchdog,ARCH Full scope 5 | hyperliquid-build4/OPERATIONS.md | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-lifecycle,TN-F19,LIFECYCLE,Testnet scenario F19: Startup / restart unintended orders,local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-network,NET-002,NETWORK,Signer vs MASTER separation,ARCH inv11 | CONTROL_STATE required_corrections[0],new red-first test naming invariant
+gap-network,NET-006,NETWORK,Mainnet and testnet instances run in parallel,"Boss decision, project chat 2026-10-09T12:21Z",new red-first test naming invariant
+gap-network,NET-004,NETWORK,LIVE/mainnet activation gate,ARCH inv14 | hyperliquid-build4/ACCEPTANCE.md Production Promotion Gates,new red-first test naming invariant
+gap-network,NET-005,NETWORK,Same SHA promotion,hyperliquid-build4/ACCEPTANCE.md PRODUCTION_SAME_SHA | hyperliquid-build4/FAILUR,new red-first test naming invariant
+gap-order,ORD-002,ORDER,reduce_only correctness,FAILURES LOGIC-004 | FAILURES EXC-007,new red-first test naming invariant
+gap-order,ORD-005,ORDER,Exactly-once execution identity,GUT I06 | FAILURES LOGIC-003,new red-first test naming invariant
+gap-order,ORD-008,ORDER,Exchange preflight,FAILURES EXC-012,new red-first test naming invariant
+gap-order,ORD-009,ORDER,Signing key valid on follower network,"Testnet run 3, 2026-10-09 (mainnet agent key rejected on testnet) | PR #10 (engi",new red-first test naming invariant
+gap-order,TN-F05,ORDER,Testnet scenario F5: Sub-minimum OPEN/INCREASE escape,local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-pricing,PRICE-002,PRICING,Public quote freshness,G4_C2A_MARK_SOURCE_INVENTORY trace table | legacy HL_Live_Copy_Service.py LIVE_Q,new red-first test naming invariant
+gap-pricing,PRICE-006,PRICING,Adverse-diff measure is meaningful,"G4_C2A_MARK_SOURCE_INVENTORY Consequences | Boss decision, Network switch thread",new red-first test naming invariant
+gap-pricing,PRICE-007,PRICING,Marketable slippage,legacy HL_Live_Copy_Service.py LIVE_AUTO_SEND_MARKETABLE_BPS | HL_Copy_App_SSOT.,new red-first test naming invariant
+gap-regression,F-GREEN-ONLY-001,REGRESSION,Canonical green condition,hyperliquid-build4/FAILURES.md GREEN-ONLY-001,new red-first test naming invariant
+gap-regression,F-CLAIM-01,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-02,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-03,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-04,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-05,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-06,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-07,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,F-CLAIM-08,REGRESSION,Forbidden claim,hyperliquid-build4/FAILURES.md Hard forbidden claims,new red-first test naming invariant
+gap-regression,INC-01,REGRESSION,Large exchange position visible,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/DASH_MIS,new red-first test naming invariant
+gap-regression,INC-02,REGRESSION,Shared-symbol exposure counted,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/NEAR_6K_,new red-first test naming invariant
+gap-regression,INC-03,REGRESSION,Account vs engine position diff surfaced,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/ACCOUNT_,new red-first test naming invariant
+gap-regression,INC-04,REGRESSION,Ledger rows unsupported by exchange,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/ORPHAN_R,new red-first test naming invariant
+gap-regression,INC-05,REGRESSION,External and residual exposure categorised,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/overnigh,new red-first test naming invariant
+gap-regression,INC-06,REGRESSION,No duplicate live fills,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/overnigh,new red-first test naming invariant
+gap-regression,INC-07,REGRESSION,HIP-3 namespace consistent,local-trading/Hyperliquid scanner/_archive/hl_stage2/hl_live_copy_audit/full_exc,new red-first test naming invariant
+gap-risk,RISK-001,RISK,Global control: Max total live exposure ($),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-002,RISK,Global control: Max per-asset directional exposure ($),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-003,RISK,Global control: Max per-wallet exposure ($),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-004,RISK,Global control: Max per-order notional ($),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-005,RISK,Global control: Marketable slippage %,"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-007,RISK,Global control: Symbol allowlist,"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _GLOBAL_CONTROLS_DEFAULTS / render",new red-first test naming invariant
+gap-risk,RISK-014,RISK,Stale/uncertain state containment,FAILURES LOGIC-015 | FAILURES EXC-020 | GUT I10 | hyperliquid-build4/BUILD4_FINA,new red-first test naming invariant
+gap-risk,RISK-016,RISK,Manual order cap,legacy HL_Live_Copy_Service.py LIVE_MAX_MANUAL_ORDER_NOTIONAL_USD,new red-first test naming invariant
+gap-settle,SET-001,SETTLE,ACK is not settlement,ARCH inv10 | CONTROL_STATE acceptance 'API ACK does not clear in-flight',new red-first test naming invariant
+gap-settle,SET-003,SETTLE,Terminal reject clears safely,CONTROL_STATE required_corrections[4],new red-first test naming invariant
+gap-settle,SET-004,SETTLE,Partial fill,GUT I23 | FAILURES TEST-005 | FAILURES LOGIC-011,new red-first test naming invariant
+gap-settle,SET-005,SETTLE,Crash before oid,CONTROL_STATE required_corrections[2],new red-first test naming invariant
+gap-settle,SET-006,SETTLE,Reconciliation gate before authority,CONTROL_STATE required_corrections[6],new red-first test naming invariant
+gap-settle,SET-007,SETTLE,Testnet entry certification,hyperliquid-build4/ACCEPTANCE.md Testnet Certification Gates,new red-first test naming invariant
+gap-settle,SET-008,SETTLE,Testnet exit certification,hyperliquid-build4/ACCEPTANCE.md Testnet Certification Gates,new red-first test naming invariant
+gap-settle,TN-F09,SETTLE,Testnet scenario F9: Namespace collision (XYZ:NBIS vs NBIS),local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-settle,TN-F12,SETTLE,Testnet scenario F12: Manual reconciliation,local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-settle,TN-F18,SETTLE,Testnet scenario F18: Duplicate / recovered / out-of-order fills,local-trading/hl-build4-final-closeout/proofs/build4_completion/PHASE_6T_C_MATRI,new red-first test naming invariant
+gap-settle,SET-009,SETTLE,Ledger never diverges from the exchange,"RUN3_FINDINGS.md (testnet run 3, 2026-10-09, project files) F1 (25 fills on exch",new red-first test naming invariant
+gap-wallet,UI-WALLET-007,WALLET,Norm base (N),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _normalise_live_wallet_payload",new red-first test naming invariant
+gap-wallet,UI-WALLET-010,WALLET,Wallet status and position/target representation,ARCH Full scope 3,new red-first test naming invariant
+gap-wallet,UI-WALLET-011,WALLET,Persistence and restart,ARCH Full scope 3 | GUT I24,new red-first test naming invariant
+gap-wallet,UI-WALLET-012,WALLET,Invalid input handling,"ARCH Full scope 3 | HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) _normalise_liv",new red-first test naming invariant
+gap-wallet,UI-WALLET-013,WALLET,USER/account wallet can never be enabled,test_g4_ui_controls.py B_USER_WALLET_NEVER_ENABLES | HL_Copy_App_SSOT.py (13 May,new red-first test naming invariant
+gap-wallet,UI-WALLET-016,WALLET,Include in portfolio (INC),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) /api/wallet-include",new red-first test naming invariant
+gap-wallet,UI-WALLET-017,WALLET,Wallet meta (tag/colour/note),"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) /api/wallet-meta",new red-first test naming invariant
+gap-wallet,UI-WALLET-018,WALLET,Duplicate add / re-add archived,"HL_Copy_App_SSOT.py (13 May, sha256 fad19d22) add_live_config_wallet",new red-first test naming invariant
+gap-wallet,UI-WALLET-019,WALLET,Wallet subscription coverage,FAILURES LOGIC-007 | FAILURES EXC-011,new red-first test naming invariant

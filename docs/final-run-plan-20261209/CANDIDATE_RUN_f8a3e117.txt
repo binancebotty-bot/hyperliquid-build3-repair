@@ -1,0 +1,13 @@
+00 test_bench_ttl_boundary.py exit=0 5 passed in 0.16s
+01 test_c2_close_before_entry_20261208.py exit=0 2 passed in 1.03s
+02 test_close_boss_rulings.py exit=0 1 passed in 1.99s
+03 test_close_held_no_ownership.py exit=0 1 passed in 0.68s
+04 test_close_inflight_four_closes.py exit=0 2 passed in 0.49s
+05 test_close_inflight_sleeve_cap.py exit=0 1 passed in 0.44s
+06 test_close_missing_follower_mid.py exit=0 1 passed in 0.47s
+07 test_close_reservation_lifecycle_20261208.py exit=0 13 passed in 0.61s
+08 test_close_rows_behaviour_20261208.py exit=0 5 passed in 0.46s
+09 test_close_tolerance_20261208.py exit=0 11 passed in 0.71s
+10 test_core_flip_real_dedupe.py exit=0 21 passed, 25 subtests passed in 0.47s
+11 test_core_one_sided_book_and_close_fault.py exit=0 15 passed in 0.55s
+12 test_core_one_sided_prefetch.py exit=0 16 passed in 0.48s
