@@ -413,7 +413,8 @@ def make_claim_world(monkeypatch, tmp_path, copy_id):
     intent = c.Intent("intent-1", fill, "BUY", 1.0, 100.0, "ON", "fixed", "ENTRY_ALLOWED", "ENTRY",
                       ledger.sleeve_id(WALLET, "BTC"), "", "FLAT", 0.0, 0.0, False, False)
     copy_fill = {"hash": copy_id, "tid": 1, "intent_id": "intent-1", "coin": "BTC", "side": "BUY",
-                 "price": 100.0, "size": 0.25, "timestamp_ms": NOW}
+                 "price": 100.0, "size": 0.25,
+                 "timestamp_ms": c.utc_now_ms() - c.POLL_OVERLAP_MS - 60_000}
     dedupe.copy_account_baseline_set = True
     core = c.LiveCopyCore.__new__(c.LiveCopyCore)
     core.ledger = ledger
@@ -421,8 +422,14 @@ def make_claim_world(monkeypatch, tmp_path, copy_id):
     core.dedupe = dedupe
     core.matcher = matcher
     core.intents_by_id = {intent.intent_id: intent}
-    core.copy_ingestor = SimpleNamespace(
-        poll_copy_account_fills=lambda *args, **kwargs: ([copy_fill], "COPY_ACCOUNT_POLLED"))
+    core._copy_poll_windows = []
+
+    def poll_copy_account_fills(_wallet, start_ms, end_ms, **_kwargs):
+        core._copy_poll_windows.append((start_ms, end_ms))
+        fills = [copy_fill] if start_ms <= copy_fill["timestamp_ms"] <= end_ms else []
+        return fills, "COPY_ACCOUNT_POLLED"
+
+    core.copy_ingestor = SimpleNamespace(poll_copy_account_fills=poll_copy_account_fills)
     core.reconciler = SimpleNamespace(fetch_snapshot=lambda: ({}, "SNAPSHOT_UNAVAILABLE"),
                                       audit_orphan_attribution=lambda _snapshot: None)
     core._copy_poll_lock = threading.Lock()
@@ -431,7 +438,6 @@ def make_claim_world(monkeypatch, tmp_path, copy_id):
     core._snapshot_lock = threading.Lock()
     core._last_copy_sweep = 0.0
     core._copy_last = {}
-    monkeypatch.setattr(c, "copy_cursor_ms", lambda: 0)
     monkeypatch.setattr(c, "COPY_POLL_STATE_FILE", tmp_path / "copy-poll.json")
     monkeypatch.setattr(c, "CORE_RUNTIME_STATE_FILE", tmp_path / "core-runtime.json")
     monkeypatch.setattr(c, "update_xyz_position_state_from_fills", lambda *_args: None)
@@ -457,9 +463,12 @@ def test_transient_copy_claim_storage_error_retries_and_books_once(monkeypatch, 
     assert copy_id not in dedupe.export()["processed_copy_fill_ids"]
     assert copy_id not in dedupe._pending_copy
     assert ledger.sleeve(WALLET, "BTC")["signed_size"] == 0.0
-    assert c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"] >= NOW
+    persisted_cursor = c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"]
+    assert c.copy_cursor_ms() == persisted_cursor
+    assert persisted_cursor - c.POLL_OVERLAP_MS > copy_fill["timestamp_ms"]
 
     core.copy_poll_once()
+    assert core._copy_poll_windows[1][0] > copy_fill["timestamp_ms"]
     assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
     assert c.claim_copy_fill_process_marker(copy_id) is False
     duplicate = core.copy_poll_once()
@@ -481,12 +490,15 @@ def test_live_uncertain_copy_claim_retries_and_books_once(monkeypatch, tmp_path)
     assert copy_id not in dedupe.export()["processed_copy_fill_ids"]
     assert copy_id not in dedupe._pending_copy
     assert ledger.sleeve(WALLET, "BTC")["signed_size"] == 0.0
-    assert c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"] >= NOW
+    persisted_cursor = c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"]
+    assert c.copy_cursor_ms() == persisted_cursor
+    assert persisted_cursor - c.POLL_OVERLAP_MS > copy_fill["timestamp_ms"]
 
     with c._INFLIGHT_CLAIMS_LOCK:
         c._INFLIGHT_CLAIMS.discard(copy_id)
     marker.unlink()
     core.copy_poll_once()
+    assert core._copy_poll_windows[1][0] > copy_fill["timestamp_ms"]
     assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
     assert c.claim_copy_fill_process_marker(copy_id) is False
     duplicate = core.copy_poll_once()
