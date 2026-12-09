@@ -42,7 +42,7 @@ def main():
     ws.enabled = True
 
     ws._socket_open, ws._subscribed = True, set(W[:3])
-    check("feed_ok_30s", core.leader_poll_interval_sec() == 30.0, str(core.leader_poll_interval_sec()))
+    check("feed_ok_60s", core.leader_poll_interval_sec() == 60.0, str(core.leader_poll_interval_sec()))
     ws._socket_open, ws._subscribed = True, set(W[:2])
     check("partial_feed_still_fast_poll", core.leader_poll_interval_sec() < 30.0, str(core.leader_poll_interval_sec()))
     ws._socket_open, ws._subscribed = True, set()
