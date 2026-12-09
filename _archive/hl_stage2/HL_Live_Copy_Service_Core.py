@@ -136,6 +136,26 @@ if not LIVE_CONFIG_FILE.exists():
             print(f"WARNING: live_config migration failed: {_mig_exc}", file=sys.stderr)
 SERVICE_STATE_FILE = AUDIT_DIR / "live_service_state.json"
 _CYCLE_MS_RECENT: List[int] = []  # per-cycle wall time in ms, rolling; written as cycle_ms_* in the service state
+_CYCLE_STARTED_MONO = None  # set while a cycle runs; the heartbeat reads it
+_CYCLE_LAST_COMPLETED_MS = 0  # wall clock of the last completed cycle
+
+
+def _cycle_telemetry() -> Dict[str, Any]:
+    """Truthful in-progress and last-completed cycle telemetry for the heartbeat.
+
+    While a cycle runs its elapsed time is reported; a slow cycle is never presented as fast.
+    """
+    started = _CYCLE_STARTED_MONO
+    last_ms = _CYCLE_MS_RECENT[-1] if _CYCLE_MS_RECENT else 0
+    budget_ms = int(fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0) * 1000)
+    return {
+        "cycle_in_progress": started is not None,
+        "cycle_in_progress_ms": int(max(0.0, (time.monotonic() - started) * 1000)) if started is not None else 0,
+        "last_cycle_ms": last_ms,
+        "last_cycle_completed_at_ms": _CYCLE_LAST_COMPLETED_MS,
+        "cycle_over_budget": bool(last_ms and last_ms > budget_ms),
+        "cycle_budget_ms": budget_ms,
+    }
 
 
 def _cycle_ms_stats(samples: List[int]) -> Dict[str, int]:
@@ -11368,6 +11388,46 @@ class ServiceStateWriter:
 
     def __init__(self) -> None:
         self._worker = _LatestStatusWriteWorker("live-service-state")
+        self._hb_stop = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
+        self._hb_interval = 5.0
+        self._hb_last: Optional[Tuple[Any, Any, Any]] = None
+        self._hb_lock = threading.Lock()
+
+    def start_heartbeat(self, interval_sec: float = 5.0) -> None:
+        """Publish the status documents on their own timer, independent of the cycle.
+
+        A cycle that takes minutes must not leave the surface minutes behind. Writes are handed to the
+        coalescing _LatestStatusWriteWorker, so a heartbeat write and a cycle write can never interleave
+        inside one document: at most one write executes and the newest pending one replaces an older wait.
+        """
+        with self._hb_lock:
+            if self._hb_thread is not None and self._hb_thread.is_alive():
+                return
+            self._hb_interval = max(1.0, float(interval_sec))
+            self._hb_stop.clear()
+            self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="live-status-heartbeat", daemon=True)
+            thread = self._hb_thread
+        thread.start()
+
+    def stop_heartbeat(self) -> None:
+        self._hb_stop.set()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._hb_stop.wait(self._hb_interval):
+            try:
+                last = self._hb_last
+                if last is not None:
+                    self._worker.submit(self._write_now, last[0], last[1], last[2])
+                try:
+                    _LIVE_INTEGRITY_WRITER.submit(
+                        write_live_integrity_status,
+                        fnum(os.getenv("HL_LIVE_INTEGRITY_MIN_INTERVAL_SEC"), 5.0),
+                    )
+                except Exception as exc:
+                    self.report_failure(exc)
+            except Exception as exc:
+                self.report_failure(exc)
 
     @staticmethod
     def ws_summary_from_file() -> Dict[str, Any]:
@@ -11378,6 +11438,7 @@ class ServiceStateWriter:
         return {"ws_status": "WS_DISABLED", "wallet_count": 0, "open_count": 0, "stale_count": 0, "total_reconnect_count": 0, "worst_health_grade": "DISABLED"}
 
     def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
+        self._hb_last = (summary, dedupe, cfg)
         self._worker.submit(self._write_now, summary, dedupe, cfg)
 
     def report_failure(self, exc: Exception) -> None:
@@ -11416,6 +11477,7 @@ class ServiceStateWriter:
             "config_path": str(LIVE_CONFIG_FILE.resolve()),
             **asdict(summary),
             "cycle_time_budget_exceeded": summary.budget_exceeded,
+            **_cycle_telemetry(),
             **_cycle_ms_stats(_CYCLE_MS_RECENT),
             "budget_exceeded_note": "cycle_timing_only — not a financial cap; applies no order blocks",
             "effective_global_controls": _eff_gc,
@@ -13202,6 +13264,8 @@ class LiveCopyCore:
                 _leader_poll_cursors = {str(k): int(fnum(v, 0)) for k, v in _raw_cursor.items()}
         _block = ""  # evaluated in full, then published once: the hot path never sees a half-run gate set
         started = time.monotonic()
+        global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
+        _CYCLE_STARTED_MONO = started
         try:
             try:
                 self.sender._owed_stuck_check()
@@ -13454,6 +13518,8 @@ class LiveCopyCore:
         finally:
             _cycle_ms = int((time.monotonic() - started) * 1000)
             _CYCLE_MS_RECENT.append(_cycle_ms)
+            _CYCLE_STARTED_MONO = None
+            _CYCLE_LAST_COMPLETED_MS = utc_now_ms()
             del _CYCLE_MS_RECENT[:-500]  # rolling window: last 500 cycles feed the max/p95 in the service state
             if time.monotonic() - started > fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0):
                 summary.budget_exceeded = True
@@ -15497,6 +15563,8 @@ def main() -> None:
             core.ws.enabled = True
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
+        if args.loop:
+            core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
