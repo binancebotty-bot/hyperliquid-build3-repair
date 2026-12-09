@@ -250,7 +250,14 @@ def main() -> None:
     check("S6_NOTE_HIDDEN_BY_DEFAULT", 'id="lcRestartNote" hidden' in panel and "restart required for WS subscription changes" not in panel)
 
     # ---- S7 wallet type from mode --------------------------------------------------------------------------
-    check("S7_MODE_LABELS", (by[WA.lower()]["mode_label"], by[WC.lower()]["mode_label"], by[WOFF.lower()]["mode_label"]) == ("Live", "Close-only", "Off"))
+    check("S7_MODE_LABELS", (by[WA.lower()]["mode_label"], by[WC.lower()]["mode_label"]) == ("Live", "Close-only"))
+    check("S7_OFF_FLAT_HIDDEN", WOFF.lower() not in by)
+    off_open_manual = {**manual, "by_wallet": {**manual["by_wallet"],
+        WOFF: {"BTC": {"signed_size": 0.1, "avg_entry_px": 100.0}}}}
+    off_open_rows = ui._build_live_wallet_rows(cfg, [], sends, off_open_manual, {}, ws_off, perf, live_fills=live_fills)
+    off_open = next((row for row in off_open_rows if row["wallet"].lower() == WOFF.lower()), {})
+    check("S7_OFF_OPEN_VISIBLE_AND_LABELLED_OFF", off_open.get("mode_label") == "Off"
+          and off_open.get("open_position_count") == 1, str(off_open))
     check("S7_NO_TRACKED_LABEL", "pill('TRACKED'" not in panel and "LIVE COPY" not in panel)
 
     # ---- S8 dark edge to edge ------------------------------------------------------------------------------
