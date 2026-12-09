@@ -52,6 +52,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
+def replay_close_size(owed: float, sleeve_size: float, exchange_position: float, in_flight: float, min_notional: float, price: float) -> Tuple[float, str]:
+    if owed == 0 or exchange_position == 0 or (owed > 0) != (exchange_position > 0):
+        return 0.0, "SIDE_MISMATCH"
+    size = max(0.0, min(abs(owed), abs(sleeve_size), abs(exchange_position)) - abs(in_flight))
+    if size <= 0 or size * price < min_notional:
+        return 0.0, "NO_APPLICABLE_SIZE"
+    return size if exchange_position > 0 else -size, ""
+
 try:
     import requests  # type: ignore
 except Exception:  # pragma: no cover
