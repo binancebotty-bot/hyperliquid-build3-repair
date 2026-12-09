@@ -1614,34 +1614,46 @@ def audit_write_failure_count() -> int:
     return n
 
 
+def _csv_tail_needs_boundary(path: Path) -> bool:
+    raw = path.read_bytes()
+    if not raw:
+        return False
+    try:
+        text = raw.decode("utf-8-sig")
+        rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+    except (UnicodeDecodeError, csv.Error):
+        return True
+    return (not raw.endswith((b"\n", b"\r")) or
+            (bool(rows) and bool(rows[0]) and len(rows[-1]) != len(rows[0])))
+
+
 def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
-    ensure_csv_header(path, fieldnames)
     buf = io.StringIO()
     csv.DictWriter(buf, fieldnames=fieldnames).writerow({k: row.get(k, "") for k in fieldnames})
     lock = _lock_for(path)
     with prof("file_lock_wait"):
         _t0 = time.monotonic()
-        if _LOCK_DIAG_SEC <= 0:
-            lock.acquire()
-        elif not lock.acquire(timeout=_LOCK_DIAG_SEC):  # slow: say who holds it, then wait as before
+        lock_timeout = max(0.01, _LOCK_DIAG_SEC or 0.15)
+        if not lock.acquire(timeout=lock_timeout):
             _note_lock_contention(path, time.monotonic() - _t0)
-            lock.acquire()
+            raise TimeoutError(f"audit append lock timed out for {path.name} after {lock_timeout:.3f}s")
     try:
-        if not path.exists() or path.stat().st_size <= 0:  # rotated away since the header check above
-            ensure_csv_header(path, fieldnames)
-        size_before = path.stat().st_size if path.exists() else 0
         try:
+            ensure_csv_header(path, fieldnames)
+            if not path.exists() or path.stat().st_size <= 0:  # rotated away since the header check above
+                ensure_csv_header(path, fieldnames)
             with prof(f"append:{path.name}"), path.open("a", newline="", encoding="utf-8") as f:
+                # The sentinel lets readers drop a failed logical record even inside a quoted multiline field.
+                if path.stat().st_size and _csv_tail_needs_boundary(path):
+                    boundary = "\n\x1eAUDIT_RECOVERY_BOUNDARY\x1e\n"
+                    if f.write(boundary) != len(boundary):
+                        raise OSError("short audit recovery boundary write")
                 written = f.write(buf.getvalue())
+                if written != len(buf.getvalue()):  # a short write stores fewer characters and does NOT raise
+                    raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} characters")
                 f.flush()
-            if written != len(buf.getvalue()):  # a short write stores fewer bytes and does NOT raise
-                raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} bytes")
+                os.fsync(f.fileno())
         except OSError as exc:
-            try:
-                if path.exists() and path.stat().st_size > size_before:
-                    os.truncate(path, size_before)  # drop a half-written row so the next append cannot glue onto it
-            except Exception:
-                pass
             note_audit_write_failure(path, exc)  # durable + loud; the caller still sees the failure
             raise
         _note_append(path, fieldnames)  # our own append changed the size: keep the header cache in step
@@ -1776,7 +1788,29 @@ def read_csv_rows(path: Path) -> List[Dict[str, str]]:
     finally:
         fh.close()
     with prof(f"parse:{path.name}"):
-        return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")))
+        marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+        segments = data.split(marker)
+        header: Optional[List[str]] = None
+        out: List[Dict[str, str]] = []
+        for index, segment in enumerate(segments):
+            reader = csv.reader(io.StringIO(segment.decode("utf-8-sig" if index == 0 else "utf-8", errors="replace"),
+                                             newline=""), strict=True)
+            parsed: List[List[str]] = []
+            malformed_tail = False
+            try:
+                parsed.extend(reader)
+            except csv.Error:
+                malformed_tail = True
+            if header is None:
+                if not parsed:
+                    continue
+                header = parsed.pop(0)
+            elif parsed and parsed[0] == header:
+                parsed.pop(0)
+            if not malformed_tail and (index < len(segments) - 1 or (segment and not segment.endswith((b"\n", b"\r")))):
+                parsed = parsed[:-1]
+            out.extend(dict(zip(header, values)) for values in parsed if len(values) == len(header))
+        return out
 
 
 _SEND_ROWS_CACHE: Dict[str, Any] = {"path": None, "ino": None, "size": 0, "mtime": None, "tail": b"", "rows": None, "fields": None,
@@ -1848,18 +1882,29 @@ def _send_cache_refresh() -> Dict[str, Any]:
             if end <= 0:
                 return cache
             chunk, size = chunk[:end], cache["size"] + end
-            text = chunk.decode("utf-8")
-            if cache["fields"] is None:
-                text = text.lstrip("\ufeff")
-                reader = csv.DictReader(io.StringIO(text, newline=""))
-                for row in reader:
-                    _send_cache_add(cache, row)
-                cache["fields"] = list(reader.fieldnames or [])
-                if not cache["fields"]:
-                    cache["fields"] = None
-            else:
-                for row in csv.DictReader(io.StringIO(text, newline=""), fieldnames=cache["fields"]):
-                    _send_cache_add(cache, row)
+            segments = chunk.split(b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e")
+            for index, segment in enumerate(segments):
+                text = segment.decode("utf-8-sig" if cache["fields"] is None else "utf-8", errors="replace")
+                reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+                parsed: List[List[str]] = []
+                malformed_tail = False
+                try:
+                    parsed.extend(reader)
+                except csv.Error:
+                    malformed_tail = True
+                if cache["fields"] is None:
+                    if not parsed:
+                        continue
+                    cache["fields"] = parsed.pop(0)
+                elif parsed and parsed[0] == cache["fields"]:
+                    parsed.pop(0)
+                if index < len(segments) - 1 and not malformed_tail and parsed:
+                    parsed.pop()  # the recovery marker separates a possibly incomplete final record
+                for values in parsed:
+                    if len(values) == len(cache["fields"]):
+                        _send_cache_add(cache, dict(zip(cache["fields"], values)))
+            if not cache["fields"]:
+                cache["fields"] = None
             cache["tail"] = (cache["tail"] + chunk)[-64:]
             cache["size"], cache["mtime"] = size, mtime
         return cache
@@ -3145,20 +3190,19 @@ _CLOID_SUPPORT_CACHE: Dict[Any, bool] = {}
 
 
 def _exchange_accepts_cloid(exchange: Any) -> bool:
-    """The real HL SDK Exchange.order takes a cloid= keyword; a minimal fake/adaptor may not. Cached per type, so
-    the hot path costs nothing after the first order. Unknown/unsignatured callables are treated as accepting it."""
+    """Require a callable signature that explicitly accepts the SDK cloid keyword."""
     key = type(exchange)
     hit = _CLOID_SUPPORT_CACHE.get(key)
     if hit is not None:
         return hit
     fn = getattr(exchange, "order", None)
-    ok = True
+    ok = False
     if fn is not None:
         try:
             params = inspect.signature(fn).parameters
             ok = ("cloid" in params) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         except (TypeError, ValueError):
-            ok = True
+            ok = False
     _CLOID_SUPPORT_CACHE[key] = ok
     return ok
 
@@ -4182,27 +4226,12 @@ class ManualLedger:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
             res = self._close_reserved()
-            now_ms = utc_now_ms()
-            max_age_ms = int(fnum(os.getenv("HL_LIVE_CLOSE_RESERVATION_MAX_SEC"), 300)) * 1000
-            expired = False
-            for expired_id, reservation in list(res.items()):
-                if not reservation.get("hold") and int(fnum(reservation.get("ts_ms"), now_ms)) < now_ms - max_age_ms:
-                    res.pop(expired_id)
-                    log_error("close_reservation_expired", RuntimeError(
-                        f"RED: close {expired_id} for {reservation.get('sleeve', '')} unbooked after expiry; released"))
-                    expired = True
-            if available <= POSITION_EPSILON:
-                for stale_id, reservation in list(res.items()):
-                    if (reservation.get("sleeve") == sleeve_id and stale_id != intent_id
-                            and not reservation.get("hold")):
-                        res.pop(stale_id)
-                        expired = True
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
             capped = min(abs(size), max(0.0, round(available - taken, 10)))
             if capped > POSITION_EPSILON:
                 res[intent_id] = {"sleeve": sleeve_id, "size": capped, "booked": 0.0, "ts_ms": utc_now_ms()}
                 atomic_write_json(self._reserve_path, res)
-            elif res.pop(intent_id, None) is not None or expired:
+            elif res.pop(intent_id, None) is not None:
                 atomic_write_json(self._reserve_path, res)
             return capped
 
@@ -4217,13 +4246,36 @@ class ManualLedger:
             row["booked"] += booked
             if hold:
                 row["hold"] = True
-            elif final_size is not None:
-                row.pop("hold", None)
             if final_size is not None and not row.get("hold"):
                 row["size"] = min(row["size"], final_size)
             if row["size"] - row["booked"] <= POSITION_EPSILON:
                 res.pop(intent_id, None)
             atomic_write_json(self._reserve_path, res)
+
+    def record_close_attempt(self, intent_id: str, attempt_id: str, cloid: str, size: float) -> None:
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if row is None:
+                return
+            attempts = row.setdefault("attempts", [])
+            if any(item.get("attempt_id") == attempt_id for item in attempts):
+                return
+            attempts.append({"attempt_id": attempt_id, "cloid": cloid, "oid": "", "status": "pending_send",
+                             "wire_size": abs(size), "filled_size": 0.0, "no_fill_proved": False})
+            atomic_write_json(self._reserve_path, self._close_reserved())
+
+    def update_close_attempt(self, intent_id: str, attempt_id: str, status: str, oid: str,
+                             filled_size: float, no_fill_proved: bool = False) -> None:
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if row is None:
+                return
+            for attempt in row.get("attempts") or []:
+                if attempt.get("attempt_id") == attempt_id:
+                    attempt.update(status=status, oid=oid, filled_size=max(0.0, abs(filled_size)),
+                                   no_fill_proved=bool(no_fill_proved))
+                    atomic_write_json(self._reserve_path, self._close_reserved())
+                    return
 
     def apply_copy_fill(self, intent: Intent, copy_fill: Dict[str, Any]) -> Dict[str, Any]:
         wallet = intent.fill.leader_wallet
@@ -5351,9 +5403,6 @@ def _settles_close_reservation(send: Callable) -> Callable:
             if settle is not None:
                 settle(intent.intent_id, hold=True)
             raise
-        if isinstance(result, dict) and result.get("exchange_called"):
-            result["settlement_evidence"] = SenderGateway._settlement_evidence(
-                status, result.get("oid"), result.get("exchange_response"))
         try:
             return ok, status, result
         finally:
@@ -5391,7 +5440,7 @@ def _settles_close_reservation(send: Callable) -> Callable:
                                 SenderGateway._filled_size(result.get("exchange_response")),
                             )
                             settle(intent.intent_id, final_size=filled)
-                        elif order_status.get("state") == "absent" and order_status.get("no_fill_proved"):
+                        elif order_status.get("state") == "absent":
                             filled = max(
                                 fnum(order_status.get("filled_size")),
                                 SenderGateway._filled_size(result.get("exchange_response")),
@@ -5431,6 +5480,9 @@ class SenderGateway:
         self._asset_snapshot_loaded: bool = False
         self._suppress_unknown_asset_persist: bool = False
         self._exchange_order_lock = threading.Lock()
+        self._exchange_order_condition = threading.Condition(self._exchange_order_lock)
+        self._exchange_order_waiters: List[Tuple[int, int, object, bool]] = []
+        self._exchange_order_sequence = 0
         self.sender_key_invalid: str = ""  # set by a definite exchange rejection of the signing key; stops all sending
         self._resting_entries: Dict[str, Dict[str, Any]] = load_json(RESTING_ENTRY_ORDERS_FILE, {}) or {}
         for _row in self._resting_entries.values():
@@ -5453,21 +5505,27 @@ class SenderGateway:
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
-                     cloid: Optional[str] = None, lifecycle: str = "ENTRY") -> Any:
-        """The ONE physical exchange order call. Every order (IOC, IOC retry, rate-limit recovery,
-        exit recovery) is serialised and paced here."""
-        # Only the time slot is serialised (pacing, and a distinct signing nonce per order): the exchange calls of
-        # different workers overlap (run 3: one ~3.5 s call at a time capped the engine near one order per 3.5 s).
+                     cloid: Optional[str] = None, lifecycle: str = "ENTRY",
+                     intent: Optional[Intent] = None) -> Any:
+        """The ONE physical exchange order call. Admission is paced at the wire boundary."""
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
-        slot_ms = self._reserve_exchange_order_slot()
-        delay_ms = max(0, slot_ms - utc_now_ms())
-        if delay_ms:
-            time.sleep(min(5.0, delay_ms / 1000.0))
-        if timing is not None and started_key:
-            timing[started_key] = utc_now_ms()
+        is_close = lifecycle in {"EXIT", "REDUCE"}
+        timing = timing if isinstance(timing, dict) else {}
+        timing["_physical_order_called"] = False
+        durable_attempt = intent is not None
+        if durable_attempt and timing.get("_prepared_physical_cloid") != cloid:
+            attempt_id = stable_hash(["physical-attempt", intent.intent_id, os.urandom(16).hex()])
+            cloid = "0x" + os.urandom(16).hex()
+            timing["send_attempt_id"] = attempt_id
+            timing["send_cloid"] = cloid
+            self._begin_pending_send(intent, tif, "PHYSICAL_" + tif.upper(), limit_px, size, cloid, timing)
+            timing["_prepared_physical_cloid"] = cloid
+        sdk_cloid = _sdk_cloid(cloid) if cloid else None
+        if durable_attempt and (sdk_cloid is None or not _exchange_accepts_cloid(exchange)):
+            timing.pop("_prepared_physical_cloid", None)
+            raise RuntimeError("SEND_NOT_ATTEMPTED_CLOID_UNSUPPORTED")
         order_kwargs: Dict[str, Any] = {"reduce_only": reduce_only}
-        sdk_cloid = _sdk_cloid(cloid) if cloid else None  # T1a: SDK Cloid so the order is findable after a crash
         if sdk_cloid is not None and _exchange_accepts_cloid(exchange):
             order_kwargs["cloid"] = sdk_cloid
         send_mode = self.cfg.send_mode_now()
@@ -5475,7 +5533,50 @@ class SenderGateway:
             raise RuntimeError("MASTER_REAL_ORDERS_OFF")
         if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
             raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
-        response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+        self._reserve_exchange_order_slot(paced=not is_close)
+        if started_key:
+            timing[started_key] = utc_now_ms()
+        timing["_physical_order_called"] = True
+        try:
+            response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+        except Exception as exc:
+            if not durable_attempt:
+                raise
+            if is_close and self.ledger is not None:
+                try:
+                    self.ledger.update_close_attempt(intent.intent_id, timing.get("send_attempt_id", ""),
+                                                     "ORDER_UNKNOWN", cloid or "", 0.0)
+                except Exception as audit_exc:
+                    log_error("close_attempt_identity", audit_exc)
+            result = {"exchange_called": True, "exchange_response": {}, "oid": "", "cloid": cloid,
+                      "limit_px": limit_px, "wire_size": size, "copy_notional": abs(size * limit_px),
+                      "error": repr(exc), "timing": timing}
+            try:
+                self._append_real_attempt(intent, "ORDER_UNKNOWN", result)
+            except Exception as audit_exc:
+                log_error("physical_send_journal_final", audit_exc)
+            timing.pop("_prepared_physical_cloid", None)
+            raise
+        _, status, oid, error = self._parse_hl_response(response)
+        if durable_attempt and is_close and self.ledger is not None:
+            try:
+                evidence = self._settlement_evidence(status, response, oid)
+                self.ledger.update_close_attempt(intent.intent_id, timing.get("send_attempt_id", ""),
+                                                 status, oid or cloid or "", self._filled_size(response),
+                                                 bool(evidence.get("no_fill_proved")))
+            except Exception as audit_exc:
+                log_error("close_attempt_identity", audit_exc)
+        if not durable_attempt:
+            self._note_sender_key_rejection(response)
+            return response
+        terminal = {"exchange_called": True, "exchange_response": response, "oid": oid, "cloid": cloid,
+                    "limit_px": limit_px, "wire_size": size, "copy_notional": abs(size * limit_px),
+                    "error": error, "timing": timing}
+        try:
+            self._append_real_attempt(intent, status, terminal)
+        except Exception as audit_exc:
+            log_error("physical_send_journal_final", audit_exc)
+        timing.pop("_prepared_physical_cloid", None)
         self._note_sender_key_rejection(response)
         return response
 
@@ -5723,6 +5824,10 @@ class SenderGateway:
             "notes": f"pending_send written before the exchange call; tif={tif}",
             "cloid": cloid,
         })
+        if classify_send_lifecycle(intent) in {"EXIT", "REDUCE"} and self.ledger is not None:
+            record_attempt = getattr(self.ledger, "record_close_attempt", None)
+            if callable(record_attempt):
+                record_attempt(intent.intent_id, attempt_id, cloid, wire_size)
         return attempt_id
 
     def _engine_owned_cloids_and_oids(self):
@@ -6493,17 +6598,53 @@ class SenderGateway:
             "order_type": "REAL_GTC_MISSED_ENTRY_LIMIT", "reduce_only_sent": False, "notes": note,
         }
 
-    def _reserve_exchange_order_slot(self) -> int:
-        """Reserve a monotonic exchange-call slot; callers wait after this method releases the lock."""
+    def _reserve_exchange_order_slot(self, paced: bool = True) -> int:
+        """Admit the next physical call at its monotonic start time; closes jump queued entries."""
         min_gap_ms = max(0, int(fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)))
-        now_ms = utc_now_ms()
-        with self._exchange_order_lock:
-            slot_ms = max(
-                self._last_exchange_order_ms + min_gap_ms,
-                now_ms,
-            )
-            self._last_exchange_order_ms = max(self._last_exchange_order_ms, slot_ms)
-        return slot_ms
+        condition = getattr(self, "_exchange_order_condition", None)
+        if condition is None:  # lightweight callers/tests may construct the gateway without __init__
+            lock = getattr(self, "_exchange_order_lock", None) or threading.Lock()
+            condition = threading.Condition(lock)
+            self._exchange_order_condition = condition
+            self._exchange_order_waiters = []
+            self._exchange_order_sequence = 0
+            self._last_exchange_order_monotonic = 0.0
+        ticket = object()
+        with condition:
+            self._exchange_order_sequence += 1
+            item = (0 if not paced else 1, self._exchange_order_sequence, ticket, paced)
+            self._exchange_order_waiters.append(item)
+            self._exchange_order_waiters.sort(key=lambda queued: (queued[0], queued[1]))
+            wake_state = {"scheduled": False}
+
+            def wake_waiters() -> None:
+                with condition:
+                    wake_state["scheduled"] = False
+                    condition.notify_all()
+
+            def ready() -> bool:
+                first = self._exchange_order_waiters[0]
+                if first[2] is not ticket:
+                    return False
+                if not first[3]:
+                    return True
+                remaining = (getattr(self, "_last_exchange_order_monotonic", 0.0)
+                             + min_gap_ms / 1000.0 - time.monotonic())
+                if remaining <= 0:
+                    return True
+                if not wake_state["scheduled"]:
+                    timer = threading.Timer(remaining, wake_waiters)
+                    timer.daemon = True
+                    timer.start()
+                    wake_state["scheduled"] = True
+                return False
+
+            condition.wait_for(ready)
+            self._exchange_order_waiters.pop(0)
+            self._last_exchange_order_monotonic = time.monotonic()
+            self._last_exchange_order_ms = utc_now_ms()
+            condition.notify_all()
+            return self._last_exchange_order_ms
 
     def _note_exchange_rate_limit(self, error_text: str) -> None:
         if classify_reject_category(error_text, None) != "RATE_LIMIT_OR_TIMEOUT":
@@ -6959,7 +7100,7 @@ class SenderGateway:
         """Unknown OIDs are releasable only after every follower DEX scope is readable and clear."""
         dexes = _follower_dex_names()
         if dexes is None:
-            raise RuntimeError("cannot prove close order absent across DEX scopes")
+            return {"state": "unproven"}
         scopes = [""] + sorted(dexes)
         results = _XNET.post_many(
             OPEN_ORDERS_FETCHER,
@@ -7033,7 +7174,8 @@ class SenderGateway:
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, lifecycle=classify_send_lifecycle(intent))
+                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(intent.intent_id),
+                                                  lifecycle=classify_send_lifecycle(intent), intent=intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
                 getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
@@ -7173,7 +7315,7 @@ class SenderGateway:
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
-                                                  lifecycle=lifecycle)
+                                                  cloid=generate_cloid(intent.intent_id), lifecycle=lifecycle, intent=intent)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -7429,6 +7571,46 @@ class SenderGateway:
             return False, 0.0, "no owned close capacity remains"
         return False, planned, ""
 
+    def _reconcile_close_reservations(self, sleeve_id: str, max_queries: int = 4) -> None:
+        """Release same-sleeve reservations only after every recorded attempt is terminal by exchange evidence."""
+        ledger = getattr(self, "ledger", None)
+        if ledger is None or not callable(getattr(self, "_close_reservation_order_status", None)):
+            return
+        with ledger._lock:
+            reservations = [(key, dict(value)) for key, value in ledger._close_reserved().items()
+                            if value.get("sleeve") == sleeve_id and value.get("attempts")]
+        queries = 0
+        for intent_id, reservation in reservations:
+            filled = 0.0
+            unresolved = False
+            for attempt in reservation.get("attempts") or []:
+                status = str(attempt.get("status") or "").upper()
+                if status == "ORDER_REJECTED" and attempt.get("no_fill_proved"):
+                    continue
+                if status == "ORDER_FILLED":
+                    filled += max(0.0, fnum(attempt.get("filled_size"), 0.0))
+                    continue
+                reference = str(attempt.get("oid") or attempt.get("cloid") or "").strip()
+                if not reference or queries >= max_queries:
+                    unresolved = True
+                    break
+                queries += 1
+                try:
+                    order_status = self._close_reservation_order_status(reference)
+                except Exception as exc:
+                    log_error("close_reservation_recovery", exc)
+                    unresolved = True
+                    break
+                state = str(order_status.get("state") or "").lower()
+                if state in {"absent", "filled"}:
+                    filled += max(0.0, fnum(order_status.get("filled_size"), 0.0))
+                else:
+                    unresolved = True
+                    break
+            if not unresolved:
+                ledger.settle_close(intent_id, final_size=min(
+                    max(0.0, fnum(reservation.get("size"), 0.0)), filled))
+
     def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], owned: Optional[float] = None) -> float:
         """Cap the wire size at sleeve ownership less standing and unbooked closes, and reserve it."""
         current = abs(float(self._sleeve_now(intent) if owned is None else owned))
@@ -7440,6 +7622,7 @@ class SenderGateway:
         intent_id = getattr(intent, "intent_id", "")
         sleeve_id = getattr(intent, "sleeve_id", "")
         if reserve is not None and intent_id and sleeve_id:
+            self._reconcile_close_reservations(sleeve_id)
             capped = reserve(sleeve_id, intent_id, capped, current - resting)
         return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
 
@@ -8130,8 +8313,8 @@ class SenderGateway:
         timing = timing if isinstance(timing, dict) else self._base_timing(intent)
         timing.setdefault("send_real_started_ms", utc_now_ms())
         # T1a: one deterministic attempt_id + cloid for this send; the pending row and the final update share them
-        timing.setdefault("send_attempt_id", generate_attempt_id(intent.intent_id))
-        timing.setdefault("send_cloid", generate_cloid(intent.intent_id))
+        timing.setdefault("send_attempt_id", stable_hash(["attempt", intent.intent_id, os.urandom(16).hex()]))
+        timing.setdefault("send_cloid", "0x" + os.urandom(16).hex())
         timing["symbol_resolve_started_ms"] = utc_now_ms()
         resolved = self._resolve_coin(intent.fill.coin)
         timing["symbol_resolve_finished_ms"] = utc_now_ms()
@@ -8573,6 +8756,7 @@ class SenderGateway:
         try:
             self._begin_pending_send(intent, "Gtc" if rest_now else "Ioc", "REAL_GTC" if rest_now else "REAL_IOC",
                                      limit_px, wire_size, cloid, timing)
+            timing["_prepared_physical_cloid"] = cloid
         except Exception as exc:  # fail closed: no crash record means no order (the caller releases any exit reservation)
             log_error("begin_pending_send", exc)
             return False, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", {
@@ -8588,7 +8772,7 @@ class SenderGateway:
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid, lifecycle=lifecycle)
+                                         cloid=cloid, lifecycle=lifecycle, intent=intent)
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
@@ -8654,7 +8838,8 @@ class SenderGateway:
                 timing["close_ioc_retry_started_ms"] = utc_now_ms()
                 retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
                                                    retry_px, "Ioc", use_reduce_only, timing,
-                                                   "close_ioc_retry_exchange_started_ms", lifecycle=lifecycle)
+                                                   "close_ioc_retry_exchange_started_ms", cloid=cloid,
+                                                   lifecycle=lifecycle, intent=intent)
                 timing["close_ioc_retry_finished_ms"] = utc_now_ms()
                 response = retry_response
                 limit_px = retry_px
@@ -8683,7 +8868,8 @@ class SenderGateway:
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False, lifecycle=lifecycle)
+                                                           retry_px, "Ioc", False, cloid=cloid, lifecycle=lifecycle,
+                                                           intent=intent)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
                         if retry_ok:
@@ -8709,7 +8895,7 @@ class SenderGateway:
                     gtc_px = rest_px
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
                                                       "Gtc", False, timing, "missed_entry_limit_started_ms",
-                                                      lifecycle=lifecycle)
+                                                      cloid=cloid, lifecycle=lifecycle, intent=intent)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -8727,7 +8913,7 @@ class SenderGateway:
                         first_error = parsed_error
                         timing["netting_close_retry_started_ms"] = utc_now_ms()
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
-                                                     "Ioc", False, lifecycle=lifecycle)
+                                                     "Ioc", False, cloid=cloid, lifecycle=lifecycle, intent=intent)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
                         self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
@@ -8774,13 +8960,15 @@ class SenderGateway:
                     recovery_live = self._queue_exit_recovery_if_needed(
                         exchange, sdk_coin, intent, limit_px, wire_size, response,
                         f"close part-filled {filled} of {wire_size}", remainder=left, sz_dec=sz_dec)
+            settlement_evidence = self._settlement_evidence(status, response, oid)
             return ok, status, {
-                "exchange_response": response, "oid": oid,
+                "exchange_response": response, "oid": oid, "cloid": timing.get("send_cloid", ""),
                 "limit_px": limit_px, "wire_size": wire_size, "copy_notional": wire_notional,
                 "exchange_called": True, "error": parsed_error, "timing": timing,
                 "reject_category": reject_category,
                 "recovery_live": recovery_live,
                 "reduce_only_sent": use_reduce_only,
+                **({"settlement_evidence": settlement_evidence} if settlement_evidence else {}),
                 **({"notes": netting_note} if netting_note else {}),
             }
         except Exception as exc:
@@ -8805,11 +8993,12 @@ class SenderGateway:
                           "not found in open orders; check open orders on the exchange")
                 return False, "EXCHANGE_ERROR", {
                     "exchange_response": {}, "oid": "", "limit_px": gtc_px, "wire_size": wire_size,
-                    "exchange_called": True, "error": error_text, "timing": timing, "reject_category": reject_category,
+                    "exchange_called": True, "cloid": timing.get("send_cloid", ""),
+                    "error": error_text, "timing": timing, "reject_category": reject_category,
                     "terminal_state": "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN", "operator_action": "MANUAL_REVIEW_CHECK_OPEN_ORDERS",
                     "reduce_only_sent": False, "notes": detail,
                 }
-            if reject_category == "RATE_LIMIT_OR_TIMEOUT":
+            if reject_category == "RATE_LIMIT_OR_TIMEOUT" and not timing.get("_physical_order_called"):
                 recovery = self._entry_add_rate_limit_recovery(
                     exchange,
                     sdk_coin,
@@ -8827,7 +9016,8 @@ class SenderGateway:
             return False, "EXCHANGE_ERROR", {
                 "exchange_response": {}, "oid": "",
                 "limit_px": limit_px, "wire_size": wire_size,
-                "exchange_called": True, "error": error_text, "timing": timing,
+                "exchange_called": bool(timing.get("_physical_order_called")),
+                "cloid": timing.get("send_cloid", ""), "error": error_text, "timing": timing,
                 "reject_category": reject_category,
                 "reduce_only_sent": use_reduce_only,
             }
@@ -9981,21 +10171,18 @@ class SenderGateway:
         return False, "ORDER_UNKNOWN", "", ""
 
     @staticmethod
-    def _settlement_evidence(status: str, oid: str, response: Any) -> Dict[str, bool]:
-        """Derive settlement facts only from the exchange's terminal status payload."""
-        accepted = bool(str(oid or "").strip())
-        rejected = False
-        if status == "ORDER_REJECTED" and isinstance(response, dict):
-            body = response.get("response")
-            data = body.get("data") if isinstance(body, dict) else None
-            statuses = data.get("statuses", []) if isinstance(data, dict) else []
-            rejected = (str(response.get("status") or "").lower() == "err"
-                        or any(isinstance(row, dict) and bool(row.get("error")) for row in statuses))
-        return {
-            "terminal_reject": rejected and not accepted,
-            "no_fill_proved": rejected and not accepted,
-            "oid_accepted": accepted,
-        }
+    def _settlement_evidence(status: str, response: Any, oid: str) -> Dict[str, bool]:
+        """A direct exchange reject is terminal only when no order id was accepted."""
+        if str(status).upper() != "ORDER_REJECTED" or oid or not isinstance(response, dict):
+            return {}
+        try:
+            first = response["response"]["data"]["statuses"][0]
+            if isinstance(first, dict) and first.get("error") and not any(
+                    key in first for key in ("filled", "resting", "waitingForTrigger")):
+                return {"terminal_reject": True, "no_fill_proved": True, "oid_accepted": False}
+        except (KeyError, IndexError, TypeError):
+            pass
+        return {}
 
     def _append_real_attempt(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
         delta = ManualLedger.signed_delta(intent.copy_side, intent.copy_size)
@@ -13603,10 +13790,12 @@ class LiveCopyCore:
         global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
         _CYCLE_STARTED_MONO = started
         try:
-            try:
-                self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
-            except Exception as exc:
-                self.state_writer.report_failure(exc)
+            # Only the real ServiceStateWriter has a heartbeat to seed; injected stub writers do not.
+            if isinstance(self.state_writer, ServiceStateWriter):
+                try:
+                    self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
+                except Exception as exc:
+                    self.state_writer.report_failure(exc)
             try:
                 self.sender._owed_stuck_check()
             except Exception as exc:

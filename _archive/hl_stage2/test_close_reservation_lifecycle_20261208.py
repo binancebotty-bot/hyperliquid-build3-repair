@@ -11,7 +11,7 @@ SLEEVE = "wallet|BTC"
 SIZE = 0.00154
 
 
-def test_four_close_reservations_never_exceed_sleeve(tmp_path, monkeypatch):
+def test_set002_four_close_reservations_never_exceed_sleeve(tmp_path, monkeypatch):
     monkeypatch.setenv("HL_LIVE_CLOSE_RESERVATION_MAX_SEC", "300")
     ledger = c.ManualLedger(path=tmp_path / "p.json")
 
@@ -22,16 +22,17 @@ def test_four_close_reservations_never_exceed_sleeve(tmp_path, monkeypatch):
     assert reserved[1:] == [0.0, 0.0, 0.0]
 
 
-def test_expired_unbooked_reservation_releases_sleeve(tmp_path, monkeypatch):
+def test_set004_expired_unproven_reservation_still_caps_sleeve(tmp_path, monkeypatch):
     monkeypatch.setenv("HL_LIVE_CLOSE_RESERVATION_MAX_SEC", "300")
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "old", SIZE, SIZE) == SIZE
     ledger._close_reserved()["old"]["ts_ms"] = c.utc_now_ms() - 301_000
 
-    assert ledger.reserve_close(SLEEVE, "new", SIZE, SIZE) == SIZE
+    assert ledger.reserve_close(SLEEVE, "new", SIZE, SIZE) == 0.0
+    assert "old" in ledger._close_reserved()
 
 
-def test_booked_size_releases_reservation(tmp_path):
+def test_set002_booked_size_releases_reservation(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "booked", SIZE, SIZE) == SIZE
 
@@ -41,7 +42,7 @@ def test_booked_size_releases_reservation(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
 
 
-def test_final_size_zero_releases_reservation(tmp_path):
+def test_set003_proven_final_size_zero_releases_reservation(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "final", SIZE, SIZE) == SIZE
 
@@ -51,7 +52,7 @@ def test_final_size_zero_releases_reservation(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
 
 
-def test_hold_ignores_final_size_until_booking(tmp_path):
+def test_set001_hold_ignores_final_size_until_booking(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "held", SIZE, SIZE) == SIZE
 
@@ -63,7 +64,7 @@ def test_hold_ignores_final_size_until_booking(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
 
 
-def test_new_ledger_sees_unexpired_reservation(tmp_path):
+def test_set001_new_ledger_sees_unresolved_reservation(tmp_path):
     path = tmp_path / "p.json"
     ledger = c.ManualLedger(path=path)
     assert ledger.reserve_close(SLEEVE, "persisted", SIZE / 2, SIZE) == SIZE / 2
@@ -80,7 +81,7 @@ def _reservation_sender(ledger, send, order_status=None):
     return c._settles_close_reservation(send)(owner, SimpleNamespace(intent_id="intent"))
 
 
-def test_send_exception_keeps_reservation_held_until_expiry(tmp_path):
+def test_set004_send_exception_keeps_reservation_held_until_exchange_evidence(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
 
@@ -98,7 +99,7 @@ def test_send_exception_keeps_reservation_held_until_expiry(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
-def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
+def test_set003_malformed_order_status_is_not_treated_as_absent(monkeypatch):
     from types import SimpleNamespace
 
     class FakeXnet:
@@ -112,7 +113,7 @@ def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
         return
     raise AssertionError("malformed status was read as absent")
 
-def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_path, monkeypatch):
+def test_set003_unknown_with_terminal_absent_releases_reservation(tmp_path, monkeypatch):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     cloid = "0x" + "1" * 32
@@ -175,7 +176,7 @@ def test_unknown_with_open_order_keeps_reservation(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
-def test_unknown_filled_order_keeps_only_filled_size(tmp_path):
+def test_set001_unknown_filled_order_keeps_only_filled_size(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
@@ -188,7 +189,7 @@ def test_unknown_filled_order_keeps_only_filled_size(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE / 2
 
 
-def test_unknown_status_read_failure_keeps_reservation(tmp_path):
+def test_set003_unknown_status_read_failure_keeps_reservation(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
@@ -201,7 +202,7 @@ def test_unknown_status_read_failure_keeps_reservation(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
-def test_set003_proven_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
+def test_set003_terminal_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     fill = c.LeaderFill("open", "wallet", "BTC", "BUY", 100.0, SIZE, c.utc_now_ms(), "TEST", raw={"dir": "Open Long"})
     opening = c.Intent(
