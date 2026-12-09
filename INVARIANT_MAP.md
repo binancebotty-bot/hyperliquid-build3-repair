@@ -10,13 +10,14 @@ Method and limits: each lane's mapping below is at family level, taken from the 
 | alert-liq-lock | test/inv-alert-liq-lock-20261209 | 4a974a94 | HEALTH-001..005 (local failure isolation, diagnostics never blocking) | Test only; no production change |
 | pacing-owed | fix/pacing-owed-20261209 | c1c2404a (already on origin) | ORDER ORD-001..008 (exactly-once, pre-send reservation, rounding) | cloid forwarding check: none found |
 | disk-space-monitor | alert/disk-space-monitor-20261209 | 0c6be2f1 | HEALTH-004, HEALTH-005 (diagnostics never blocking) | Alert-only. Must not import issue #3 notifier or auto-rearm. Verify in diff |
-| baseline-reds-2 | fix/baseline-reds-2-20261209 | ad1a7856 | ORD-001 exactly-once; SETTLE-004 (crash before oid); ORD pre-send reservation | Release-on-uncertain dedupe change is a semantics change. Needs an invariant row check against ORD-001 |
-| gate-census | docs/gate-census-pinned-20261209 | 25917a8c | RISK-* controlling gates (sleeve cap, owned-sleeve rule); SETTLE reconciliation gate | Docs and test only. Aggregate-flat branch flagged as removal candidate in Core, not removed |
+| baseline-reds-2 | fix/baseline-reds-2-20261209 | ad1a7856 | ORD-001 exactly-once; SET-* (crash before oid); ORD pre-send reservation | Release-on-uncertain dedupe change is a semantics change. Needs an invariant row check against ORD-001 |
+| gate-census | docs/gate-census-pinned-20261209 | 25917a8c | RISK-* controlling gates (sleeve cap, owned-sleeve rule); SET reconciliation gate | Docs and test only. Aggregate-flat branch flagged as removal candidate in Core, not removed |
 | wallet-ui013 | fix/wallet-ui013-20261209 | 8ce411f1 | UI-WALLET-004 (disable), UI_WALLET_013 (follower account wallet never enabled) | None known |
 | health-stale-truth | fix/health-stale-truth-20261209 | 571373c6 | HEALTH-002 (truth freshness), RISK stale containment (ENTRY/ADD only) | Changes ENTRY/ADD guard only; EXIT/REDUCE untouched, as HEALTH-002 requires |
 | launcher-pin | fix/launcher-pin-20261209 | 0026ea31 | LIFECYCLE LIFE-* (start, version identification), F25 identity | Stub tests only; no engine launch performed |
-| settle-producers | fix/settle-producers-20261209 | 81da5ade | SETTLE-001 (crash before oid, no-oid reconciliation), SETTLE-003 (unknown with all-scope no-fill proof releases reservation) | None known |
+| settle-producers | fix/settle-producers-20261209 | 81da5ade | SET-001 (no-oid reconciliation), SET-003 (unknown with all-scope no-fill proof releases reservation) | None known |
 
 ## Flags for removal review
 - Gate census: the aggregate-flat veto branch in Core is still present. It is a removal candidate, not a removed item. The reviewer asked for it to be decided, not silently kept.
 - baseline-reds-2: the dedupe release-on-uncertain change needs confirmation against ORD-001 before it is kept.
+
