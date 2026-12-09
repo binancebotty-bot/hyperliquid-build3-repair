@@ -1614,7 +1614,6 @@ def audit_write_failure_count() -> int:
 
 
 def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
-    ensure_csv_header(path, fieldnames)
     buf = io.StringIO()
     csv.DictWriter(buf, fieldnames=fieldnames).writerow({k: row.get(k, "") for k in fieldnames})
     lock = _lock_for(path)
@@ -1626,21 +1625,24 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
             _note_lock_contention(path, time.monotonic() - _t0)
             lock.acquire()
     try:
+        ensure_csv_header(path, fieldnames)
         if not path.exists() or path.stat().st_size <= 0:  # rotated away since the header check above
             ensure_csv_header(path, fieldnames)
-        size_before = path.stat().st_size if path.exists() else 0
         try:
             with prof(f"append:{path.name}"), path.open("a", newline="", encoding="utf-8") as f:
+                # A prior failed append may have left a partial row. Keep it (the audit file is append-only),
+                # but separate the next row so it cannot be glued onto the damaged fragment.
+                if path.stat().st_size:
+                    with path.open("rb") as existing:
+                        existing.seek(-1, os.SEEK_END)
+                        if existing.read(1) not in {b"\n", b"\r"}:
+                            f.write("\n")
                 written = f.write(buf.getvalue())
+                if written != len(buf.getvalue()):  # a short write stores fewer characters and does NOT raise
+                    raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} characters")
                 f.flush()
-            if written != len(buf.getvalue()):  # a short write stores fewer bytes and does NOT raise
-                raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} bytes")
+                os.fsync(f.fileno())
         except OSError as exc:
-            try:
-                if path.exists() and path.stat().st_size > size_before:
-                    os.truncate(path, size_before)  # drop a half-written row so the next append cannot glue onto it
-            except Exception:
-                pass
             note_audit_write_failure(path, exc)  # durable + loud; the caller still sees the failure
             raise
         _note_append(path, fieldnames)  # our own append changed the size: keep the header cache in step
@@ -5338,15 +5340,16 @@ class SenderGateway:
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
-                     cloid: Optional[str] = None, lifecycle: str = "ENTRY") -> Any:
-        """The ONE physical exchange order call. Every order (IOC, IOC retry, rate-limit recovery,
-        exit recovery) is serialised and paced here."""
-        # Only the time slot is serialised (pacing, and a distinct signing nonce per order): the exchange calls of
-        # different workers overlap (run 3: one ~3.5 s call at a time capped the engine near one order per 3.5 s).
+                     cloid: Optional[str] = None, lifecycle: str = "ENTRY",
+                     reserved_slot_ms: Optional[int] = None) -> Any:
+        """The ONE physical exchange order call. Entry orders are paced here; closes bypass that delay."""
+        # Entry slots are serialised, but calls can overlap after their slot wait; closes do not inherit entry pacing.
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
-        slot_ms = self._reserve_exchange_order_slot()
-        delay_ms = max(0, slot_ms - utc_now_ms())
+        is_close = lifecycle in {"EXIT", "REDUCE"}
+        slot_ms = (int(reserved_slot_ms) if reserved_slot_ms is not None
+                   else self._reserve_exchange_order_slot(paced=not is_close))
+        delay_ms = max(0, slot_ms - utc_now_ms()) if not is_close else 0
         if delay_ms:
             time.sleep(min(5.0, delay_ms / 1000.0))
         if timing is not None and started_key:
@@ -6290,10 +6293,12 @@ class SenderGateway:
             "order_type": "REAL_GTC_MISSED_ENTRY_LIMIT", "reduce_only_sent": False, "notes": note,
         }
 
-    def _reserve_exchange_order_slot(self) -> int:
+    def _reserve_exchange_order_slot(self, paced: bool = True) -> int:
         """Reserve a monotonic exchange-call slot; callers wait after this method releases the lock."""
-        min_gap_ms = max(0, int(fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)))
         now_ms = utc_now_ms()
+        if not paced:  # closes bypass entry pacing and never inherit its delay
+            return now_ms
+        min_gap_ms = max(0, int(fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)))
         with self._exchange_order_lock:
             slot_ms = max(
                 self._last_exchange_order_ms + min_gap_ms,
@@ -6798,7 +6803,8 @@ class SenderGateway:
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, lifecycle=classify_send_lifecycle(intent))
+                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(intent.intent_id),
+                                                  lifecycle=classify_send_lifecycle(intent))
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
                 getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
@@ -6935,7 +6941,7 @@ class SenderGateway:
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
-                                                  lifecycle=lifecycle)
+                                                  cloid=generate_cloid(intent.intent_id), lifecycle=lifecycle)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -8332,6 +8338,7 @@ class SenderGateway:
         cloid = str(timing.get("send_cloid") or generate_cloid(intent.intent_id))
         timing["send_cloid"] = cloid
         try:
+            reserved_slot_ms = self._reserve_exchange_order_slot(paced=lifecycle not in {"EXIT", "REDUCE"})
             self._begin_pending_send(intent, "Gtc" if rest_now else "Ioc", "REAL_GTC" if rest_now else "REAL_IOC",
                                      limit_px, wire_size, cloid, timing)
         except Exception as exc:  # fail closed: no crash record means no order (the caller releases any exit reservation)
@@ -8347,7 +8354,7 @@ class SenderGateway:
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid, lifecycle=lifecycle)
+                                         cloid=cloid, lifecycle=lifecycle, reserved_slot_ms=reserved_slot_ms)
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
@@ -8413,7 +8420,8 @@ class SenderGateway:
                 timing["close_ioc_retry_started_ms"] = utc_now_ms()
                 retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
                                                    retry_px, "Ioc", use_reduce_only, timing,
-                                                   "close_ioc_retry_exchange_started_ms", lifecycle=lifecycle)
+                                                   "close_ioc_retry_exchange_started_ms", cloid=cloid,
+                                                   lifecycle=lifecycle)
                 timing["close_ioc_retry_finished_ms"] = utc_now_ms()
                 response = retry_response
                 limit_px = retry_px
@@ -8442,7 +8450,7 @@ class SenderGateway:
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False, lifecycle=lifecycle)
+                                                           retry_px, "Ioc", False, cloid=cloid, lifecycle=lifecycle)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
                         if retry_ok:
@@ -8468,7 +8476,7 @@ class SenderGateway:
                     gtc_px = rest_px
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
                                                       "Gtc", False, timing, "missed_entry_limit_started_ms",
-                                                      lifecycle=lifecycle)
+                                                      cloid=cloid, lifecycle=lifecycle)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -8486,7 +8494,7 @@ class SenderGateway:
                         first_error = parsed_error
                         timing["netting_close_retry_started_ms"] = utc_now_ms()
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
-                                                     "Ioc", False, lifecycle=lifecycle)
+                                                     "Ioc", False, cloid=cloid, lifecycle=lifecycle)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
                         self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""

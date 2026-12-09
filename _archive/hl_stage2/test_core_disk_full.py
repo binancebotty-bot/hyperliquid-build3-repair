@@ -467,6 +467,9 @@ def main() -> None:
         def __init__(self):
             self.failures = []
 
+        def seed_heartbeat(self, *a, **k):
+            pass
+
         def write(self, *a, **k):
             raise OSError("injected state-write failure")
 
