@@ -3087,6 +3087,14 @@ except Exception:  # SDK absent (tests, dry environments): the raw hex string is
     _SDKCloid = None  # type: ignore
 
 
+def _send_exception_state(exc: BaseException) -> Tuple[str, str]:
+    """Name what a failed send exception means. A timeout is a distinct, louder fact than a generic error: the
+    call was BOUNDED and we still do not know whether the order reached the exchange."""
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "SEND_TIMEOUT_UNPROVEN", "SEND_TIMEOUT"
+    return "BLOCKED_SEND_EXCEPTION", "SEND_EXCEPTION"
+
+
 def _sdk_cloid(raw: str) -> Any:
     """Wrap the raw hex cloid for the SDK's cloid= keyword when the SDK is present; otherwise pass it through."""
     if not raw:
@@ -8574,6 +8582,9 @@ class SenderGateway:
         )
         if cache_key not in self._exchange_cache:
             exchange_kwargs: Dict[str, Any] = {"base_url": base_url, "account_address": account_address}
+            # The SDK passes this straight to requests.post(timeout=...); its default is None, i.e. an unbounded
+            # order call that can wedge a worker forever with no error and no terminal row.
+            exchange_kwargs["timeout"] = max(1.0, fnum(os.getenv("HL_LIVE_ORDER_TIMEOUT_SEC"), 10.0))
             if perp_dexs is not None:
                 exchange_kwargs["perp_dexs"] = perp_dexs
             self._exchange_cache[cache_key] = Exchange(account, **exchange_kwargs)
@@ -12550,12 +12561,13 @@ class LiveCopyCore:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
             except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
                 log_error("send_if_allowed", exc)
+                _tstate, _tcat = _send_exception_state(exc)
                 try:
                     self.audit.append_reconciliation(
-                        "SEND_TERMINAL", "BLOCKED_SEND_EXCEPTION", leader_wallet=fill.leader_wallet,
+                        "SEND_TERMINAL", _tstate, leader_wallet=fill.leader_wallet,
                         leader_fill_id=fill.leader_fill_id, intent_id=intent.intent_id, coin=fill.coin,
-                        action="SEND_TERMINAL_EXCEPTION", reject_category="SEND_EXCEPTION",
-                        terminal_state="BLOCKED_SEND_EXCEPTION", engine_can_close=True, engine_can_send=False,
+                        action="SEND_TERMINAL_EXCEPTION", reject_category=_tcat,
+                        terminal_state=_tstate, engine_can_close=True, engine_can_send=False,
                         notes=f"{type(exc).__name__}: {str(exc)[:300]}; exchange call state unknown, check the exchange")
                 except Exception as exc2:
                     log_error("send_exception_audit", exc2)
