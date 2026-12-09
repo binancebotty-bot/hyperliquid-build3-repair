@@ -3587,6 +3587,7 @@ def _safe_marker_name(value: str) -> str:
 
 
 _INFLIGHT_CLAIMS: set = set()  # copy fill ids this process is applying right now
+_INFLIGHT_CLAIM_TOKENS: Dict[str, str] = {}
 _INFLIGHT_CLAIMS_LOCK = threading.Lock()
 
 
@@ -3646,18 +3647,37 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def commit_copy_fill_process_marker(copy_fill_id: str) -> None:
-    """The fill is fully applied and recorded: its claim becomes permanent (a .done sidecar)."""
+def commit_copy_fill_process_marker(copy_fill_id: str, owner_token: Optional[str] = None) -> bool:
+    """The fill is fully applied and recorded: its owned claim becomes permanent (a .done sidecar)."""
     try:
         marker_dir = AUDIT_DIR / "copy_fill_claims"
+        marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        marker_token = ""
+        if marker.exists():
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    marker_token = line[len("owner_token="):]
+                    break
+        with _INFLIGHT_CLAIMS_LOCK:
+            active_token = _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "")
+        expected_token = owner_token if owner_token is not None else active_token
+        if marker_token and expected_token != marker_token:
+            return False
+        if expected_token and not marker_token:
+            return False
         done = marker_dir / (_safe_marker_name(copy_fill_id) + ".done")
         fd = os.open(str(done), os.O_CREAT | os.O_WRONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+        with _INFLIGHT_CLAIMS_LOCK:
+            _INFLIGHT_CLAIMS.discard(copy_fill_id)
+            _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
+        return True
     except Exception as exc:
         log_error("commit_copy_fill_process_marker", exc)
+        return False
 
 
 def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Optional[Callable[[str], bool]]) -> bool:
@@ -3686,7 +3706,12 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
             return False
     if applied_check is not None and applied_check(copy_fill_id):
         try:
-            commit_copy_fill_process_marker(copy_fill_id)  # the ledger has it: finish the claim, never apply twice
+            owner_token = ""
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    owner_token = line[len("owner_token="):]
+                    break
+            commit_copy_fill_process_marker(copy_fill_id, owner_token)  # saved ledger: finish the claim, never apply twice
         except Exception:
             pass
         return False
@@ -3724,11 +3749,14 @@ def _claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[C
                     return False
                 raise CopyFillClaimRetry(copy_fill_id)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n")
+                owner_token = os.urandom(16).hex()
+                f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n"
+                        f"owner_token={owner_token}\n")
                 f.flush()
                 os.fsync(f.fileno())
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIMS.add(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS[copy_fill_id] = owner_token
             return True
         raise CopyFillClaimRetry(copy_fill_id)
     except CopyFillClaimRetry:
@@ -11080,6 +11108,9 @@ class CopyFillMatcher:
                 _INFLIGHT_CLAIMS.discard(copy_id)
         if result:
             commit_copy_fill_process_marker(copy_id)
+        else:
+            with _INFLIGHT_CLAIMS_LOCK:
+                _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
         if retry_claim:
             cb = self.__dict__.get("on_retry")
             if cb is not None:
@@ -13224,6 +13255,14 @@ class LiveCopyCore:
         poll_end_ms = utc_now_ms()
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
+        fetched_copy_fills = copy_fills
+        if copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
+            retained = copy_state.get("pending_copy_fills", [])
+            retained = [row for row in retained if isinstance(row, dict)] if isinstance(retained, list) else []
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for raw_copy in retained + [row for row in fetched_copy_fills if isinstance(row, dict)]:
+                by_id.setdefault(CopyAccountIngestor.copy_fill_id(raw_copy), raw_copy)
+            copy_fills = list(by_id.values())
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
         copy_resume_ms = 0
@@ -13239,7 +13278,7 @@ class LiveCopyCore:
         deferred = 0
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills:
             try:
-                update_xyz_position_state_from_fills(copy_fills, "copy_account_poll")
+                update_xyz_position_state_from_fills(fetched_copy_fills, "copy_account_poll")
             except Exception as exc:
                 log_error("xyz_position_state_update", exc)
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills and not self.dedupe.copy_account_baseline_set:
@@ -13303,6 +13342,11 @@ class LiveCopyCore:
                     else:
                         summary.copy_fills_unmatched += 1
         if copy_status == "COPY_ACCOUNT_POLLED":
+            retry_copy_fills = [
+                raw_copy for raw_copy in copy_fills
+                if CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
+                and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.matcher.matched_copy_fill_ids
+            ]
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
@@ -13331,6 +13375,7 @@ class LiveCopyCore:
                      "poll_ms": int((time.monotonic() - t0) * 1000), "status": summary.copy_account_status,
                      "slowest_sections": prof_take()}
             small = {"last_copy_poll_ms": next_cursor,
+                     "pending_copy_fills": retry_copy_fills,
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             with prof("copy_state_write"):
