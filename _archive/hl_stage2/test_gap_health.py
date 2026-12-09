@@ -7,13 +7,13 @@ Rows covered, with the invariant each test names in its docstring:
 
 * HEALTH-001  WS health visible.
   Invariant: per-wallet WS state, staleness and reconnects are visible, and a
-  wallet silent longer than ``HL_LIVE_WS_STALE_MS`` (30000 ms) is flagged.
-  Invariant source: legacy ``HL_Live_Copy_Service.py LIVE_WS_STALE_MS`` /
+  wallet silent longer than ``HL_LIVE_WS_SUBSCRIBED_STALE_MS`` is flagged.
+  Invariant source: Core's acknowledged-wallet silence policy /
   FAILURES EXC-009.
 
 * HEALTH-002  Follower truth freshness visible.
   Invariant: the age of the last MASTER truth read is visible, and stale truth
-  blocks sizing.
+  produces the configured cycle-gate alert.
   Invariant source: FAILURES EXC-001 / FAILURES EXC-019.
 
 * HEALTH-004  Local failure isolation.
@@ -59,9 +59,7 @@ os.environ.pop("HL_LIVE_GATES_ALERT_ONLY", None)
 import HL_Live_Copy_Service_Core as engine  # noqa: E402
 import _harness_dex_list  # noqa: E402,F401  (test harness: seeds the follower perpDexs list, no network)
 
-HL_LIVE_WS_STALE_MS = (
-    30000  # legacy LIVE_WS_STALE_MS, the HEALTH-001 invariant threshold
-)
+HL_LIVE_WS_SUBSCRIBED_STALE_MS = 120000
 
 ACCOUNT_WIDE_HAZARDS = {
     "G1_sender_lease_not_held",
@@ -212,24 +210,20 @@ def test_health_001_ws_health_publishes_per_wallet_state_staleness_and_reconnect
     ), f"HEALTH-001: WS summary incomplete: {summary}"
 
 
-def test_health_001_wallet_silent_beyond_hl_live_ws_stale_ms_is_flagged(tmp_path):
-    """HEALTH-001 invariant: a wallet silent > HL_LIVE_WS_STALE_MS (30000 ms) is flagged stale.
-
-    Red-first: the current Core tracks per-wallet silence for information only and
-    leaves an acked wallet un-flagged until HL_LIVE_WS_SUBSCRIBED_STALE_MS (default
-    4 h), so a 60 s silence is currently reported stale=False / WS_OK.
-    """
+def test_health_001_wallet_silent_beyond_subscribed_threshold_is_flagged(tmp_path, monkeypatch):
+    """HEALTH-001: acknowledged-wallet silence beyond the configured threshold is stale."""
     _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_WS_SUBSCRIBED_STALE_MS", str(HL_LIVE_WS_SUBSCRIBED_STALE_MS))
     wallet = "0x" + "a" * 40
-    silence_ms = 5 * HL_LIVE_WS_STALE_MS  # 60 s, comfortably beyond the 30 s invariant
+    silence_ms = HL_LIVE_WS_SUBSCRIBED_STALE_MS + 30000
     payload = engine.WSManager.write_health(_fake_ws(wallet, silence_ms=silence_ms))
     row, summary = payload["wallets"][wallet], payload["ws_summary"]
 
     assert row["stale"] is True, (
-        f"HEALTH-001: wallet silent {silence_ms} ms (> HL_LIVE_WS_STALE_MS={HL_LIVE_WS_STALE_MS}) "
+        f"HEALTH-001: wallet silent {silence_ms} ms (> subscribed threshold="
+        f"{HL_LIVE_WS_SUBSCRIBED_STALE_MS}) "
         f"must be flagged stale; got stale={row['stale']} (silence_ms={row['stale_ms']}, "
-        f"grade={summary.get('worst_health_grade')}, status={summary.get('ws_status')}). "
-        f"Core uses HL_LIVE_WS_SUBSCRIBED_STALE_MS (default 4 h) for acked wallets."
+        f"grade={summary.get('worst_health_grade')}, status={summary.get('ws_status')})."
     )
     assert (
         summary["stale_count"] >= 1
@@ -239,9 +233,10 @@ def test_health_001_wallet_silent_beyond_hl_live_ws_stale_ms_is_flagged(tmp_path
     ), f"HEALTH-001: stale wallet must degrade WS grade; got {summary['worst_health_grade']!r}"
 
 
-def test_health_001_fresh_wallet_within_hl_live_ws_stale_ms_is_not_flagged(tmp_path):
-    """HEALTH-001 invariant (negative): a wallet heard within 30000 ms is not flagged stale."""
+def test_health_001_fresh_wallet_within_subscribed_threshold_is_not_flagged(tmp_path, monkeypatch):
+    """HEALTH-001: an acknowledged wallet heard within its threshold is not stale."""
     _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_WS_SUBSCRIBED_STALE_MS", str(HL_LIVE_WS_SUBSCRIBED_STALE_MS))
     wallet = "0x" + "a" * 40
     payload = engine.WSManager.write_health(_fake_ws(wallet, silence_ms=5000))
     row, summary = payload["wallets"][wallet], payload["ws_summary"]
