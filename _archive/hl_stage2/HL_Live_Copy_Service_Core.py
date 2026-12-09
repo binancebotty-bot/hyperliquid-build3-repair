@@ -11590,6 +11590,8 @@ class ServiceStateWriter:
             "last_leader_poll_status": _last_leader_poll_status,
             "last_leader_poll_status_ms": _last_leader_poll_status_ms,
             "last_leader_poll_cursor_ms": _last_leader_poll_cursor_ms,
+            "cursor_seeded_at_ms": int(fnum(_existing_rt.get("cursor_seeded_at_ms"), 0)) if isinstance(_existing_rt, dict) else 0,
+            "cursor_seed_reason": str(_existing_rt.get("cursor_seed_reason") or "") if isinstance(_existing_rt, dict) else "",
             "effective_global_controls": _eff_gc,
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},
             **dedupe.export(),
