@@ -4320,7 +4320,7 @@ _DURABLE_FILL_CACHE: Dict[str, Any] = {}
 _DURABLE_FILL_CACHE_LOCK = threading.RLock()
 
 
-_RECON_LAST_STATE: Dict[str, Any] = {"path": None, "last": {}}
+_RECON_LAST_STATE: Dict[str, Any] = {"path": None, "last": {}}  # per-process run only; never hydrated from the ledger
 _RECON_STATE_LOCK = threading.Lock()
 
 
@@ -4330,37 +4330,22 @@ def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
             str(kwargs.get("terminal_state") or status))
 
 
-def _recon_hydrate(path: str) -> None:
-    """Last recorded state per intent, read once per ledger path. The LAST row wins: a state that changed and changed
-    back is a real transition and must be allowed to write again."""
-    last: Dict[str, tuple] = {}
-    try:
-        if RECONCILIATION_CSV.exists():
-            with open(RECONCILIATION_CSV, newline="", encoding="utf-8") as fh:
-                for row in csv.DictReader(fh):
-                    iid = str(row.get("intent_id") or "")
-                    if iid:
-                        last[iid] = (str(row.get("event") or ""), str(row.get("status") or ""),
-                                     str(row.get("terminal_state") or ""))
-    except Exception:
-        last = {}
-    _RECON_LAST_STATE["path"] = path
-    _RECON_LAST_STATE["last"] = last
-
-
 def _recon_begin(key: tuple) -> tuple:
     """Claim the right to write this state. Returns (suppress, previous_state).
 
-    Suppress only when the intent's LAST recorded state is this exact state: a per-cycle re-observation of an unchanged
-    state is not an event, but blocked -> resolved -> blocked again IS, and must survive. The claim is taken inside the
-    lock so two threads cannot both pass the check; _recon_rollback releases it if the write itself fails.
+    Suppress only when the intent LAST wrote this exact state IN THIS PROCESS RUN: a per-cycle re-observation is not
+    an event, but blocked -> resolved -> blocked again is, and must survive. Deliberately NOT hydrated across runs:
+    a restart legitimately re-asserts a standing state (test_standing_close_alert_timestamp_survives_restart), and
+    suppressing that would lose an alert rather than a duplicate. The claim is taken inside the lock so two threads
+    cannot both pass the check; _recon_rollback releases it if the write itself fails.
     """
     if not key[0]:
         return False, None  # no intent identity: never deduped
     iid, state = key[0], key[1:]
     with _RECON_STATE_LOCK:
         if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
-            _recon_hydrate(str(RECONCILIATION_CSV))
+            _RECON_LAST_STATE["path"] = str(RECONCILIATION_CSV)
+            _RECON_LAST_STATE["last"] = {}
         prev = _RECON_LAST_STATE["last"].get(iid)
         if prev == state:
             return True, prev
@@ -4519,10 +4504,16 @@ class AuditLogWriter:
         })
 
     def append_reconciliation(self, event: str, status: str, **kwargs: Any) -> None:
-        _key = _recon_state_key(kwargs, event, status)
-        _suppress, _prev = _recon_begin(_key)
-        if _suppress:
-            return  # this intent's last recorded state is this one; a re-observation per cycle is not a new event
+        # Only the persistent gate observation is deduped: 14,950 of 15,262 duplicate rows in the live ledger are one
+        # event re-observed every ~5 s cycle. Everything else (alerts, send terminals, closes) is written as before,
+        # because a re-assertion there is information, not noise.
+        _key = (_recon_state_key(kwargs, event, status)
+                if str(event) == "OWNERSHIP_GATE" or str(status).startswith("OWNERSHIP_GATE_") else None)
+        _prev = None
+        if _key is not None:
+            _suppress, _prev = _recon_begin(_key)
+            if _suppress:
+                return  # same gate state for this intent, re-observed this cycle: not a new event
         try:
             row = {
                 "created_at": utc_now_iso(),
@@ -4535,7 +4526,8 @@ class AuditLogWriter:
             self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
             self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
         except Exception:
-            _recon_rollback(_key[0], _prev)  # the claim must not outlive a write that never happened
+            if _key is not None:
+                _recon_rollback(_key[0], _prev)  # the claim must not outlive a write that never happened
             raise
 
 

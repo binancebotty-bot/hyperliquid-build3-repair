@@ -66,15 +66,17 @@ def main():
     w.append_reconciliation("RECONCILE", "NO_INTENT_ROW")
     check("NO_IDENTITY_NOT_DEDUPED", len(rows()) == 6, "rows=%d" % len(rows()))
 
+    # A restart is a NEW RUN: re-asserting a standing state is legitimate (the alert must survive a restart), so the
+    # first occurrence in the new run is written again. Within a run, repeats are still collapsed.
     core._RECON_LAST_STATE["path"] = None
     core._RECON_LAST_STATE["last"] = {}
     w2 = core.AuditLogWriter()
     w2.append_reconciliation("OWNERSHIP_GATE", ST, intent_id="intent-A", coin="LIT", terminal_state=ST)
-    check("RESTART_HYDRATES_AND_SUPPRESSES", len(rows()) == 6, "rows=%d" % len(rows()))
+    check("RESTART_REEMITS_FIRST_OCCURRENCE", len(rows()) == 7, "rows=%d" % len(rows()))
 
-    w2.append_reconciliation("OWNERSHIP_GATE", "OWNERSHIP_GATE_RESOLVED_AGAIN", intent_id="intent-A", coin="LIT",
-                             terminal_state="OWNERSHIP_GATE_RESOLVED_AGAIN")
-    check("RESTART_STILL_APPENDS_NEW_STATE", len(rows()) == 7, "rows=%d" % len(rows()))
+    w2.append_reconciliation("GATE_RACE", "GATE_RACE_STATE", intent_id="intent-D", coin="XRP",
+                             terminal_state="GATE_RACE_STATE")
+    check("RESTART_STILL_APPENDS_NEW_STATE", len(rows()) == 8, "rows=%d" % len(rows()))
 
     # CONCURRENCY: eight threads hammering the SAME state must produce exactly one row, not eight.
     before = len(rows())
@@ -83,8 +85,7 @@ def main():
     def hammer():
         try:
             for _ in range(20):
-                w2.append_reconciliation("GATE_RACE", "GATE_RACE_STATE", intent_id="intent-C", coin="SOL",
-                                         terminal_state="GATE_RACE_STATE")
+                w2.append_reconciliation("OWNERSHIP_GATE", ST, intent_id="intent-C", coin="SOL", terminal_state=ST)
         except Exception as exc:  # surfaced, not swallowed
             errs.append(repr(exc))
 
