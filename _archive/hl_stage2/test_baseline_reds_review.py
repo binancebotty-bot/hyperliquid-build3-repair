@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,9 @@ for _key, _value in _old_env.items():
         os.environ.pop(_key, None)
     else:
         os.environ[_key] = _value
+
+# Release-gate fixtures write config; keep that write inside this test's audit sandbox.
+c.LIVE_CONFIG_FILE = AUDIT_DIR / "review_live_config.json"
 
 WALLET, COIN, MID, PARKED, NOW = "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0", "ARB", 0.10628, 83.82043065, 1796800000000
 RELEASE_MARKER = c.PENDING_CLOSE_FILE.with_name("pending_close_released.json")
@@ -173,6 +177,88 @@ def test_liveness_probe_failure_never_reclaims_existing_claim(monkeypatch, tmp_p
     assert not c.claim_copy_fill_process_marker("uncertain-liveness")
     assert marker.exists()
     assert errors
+
+
+def _claim_retry_matcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(c, "AUDIT_DIR", tmp_path)
+    dedupe = c.DedupeStore({}, state_dir=tmp_path / "dedupe")
+    assert dedupe.accept_copy("retry-fill")
+    matcher = object.__new__(c.CopyFillMatcher)
+    matcher.copy_fill_id = lambda raw: raw["id"]
+    matcher.on_complete = dedupe.confirm_copy
+    matcher.on_retry = dedupe.release_copy
+    matcher.ledger = SimpleNamespace(has_applied_copy_fill=lambda _copy_id: False)
+    matcher.audit = SimpleNamespace(append_live_fill=lambda _row: None,
+                                    append_reconciliation=lambda *_args, **_kwargs: None)
+    matcher.matched_intent_ids = set()
+    matcher.matched_copy_fill_ids = set()
+    matcher.matched_exchange_hashes = set()
+    matcher.sent_oid_index = {}
+    matcher._choose_intent = lambda _fill, _intents: SimpleNamespace(
+        intent_id="intent-1", fill=SimpleNamespace(leader_wallet="0xabc", leader_fill_id="leader-1",
+                                                     coin="ETH", price=100),
+        sleeve_id="sleeve-1", position_id="position-1", copy_side="BUY", copy_size=1,
+        copy_notional=100)
+    matcher._book_copy_fill = lambda _intent, fill: (
+        booked.append(fill["copy_fill_id"]) or {
+            "copy_fill_id": fill["copy_fill_id"], "ledger_action": "APPLIED",
+            "wallet_position_before": 0, "wallet_position_after": 1, "coin_net_after": 1})
+    matcher._exchange_oid_for_intent_match = lambda _fill, _intent: "test-oid"
+    monkeypatch.setattr(c, "leader_timing_columns", lambda *_args: {})
+    booked = []
+    return matcher, dedupe, booked
+
+
+def test_claim_storage_failure_releases_copy_dedupe_for_one_booking(monkeypatch, tmp_path):
+    matcher, dedupe, booked = _claim_retry_matcher(tmp_path, monkeypatch)
+    real_open = c.os.open
+    failed = False
+
+    def fail_first_claim(path, flags, *args, **kwargs):
+        nonlocal failed
+        if not failed and str(path).endswith("retry-fill.claim"):
+            failed = True
+            raise OSError(errno.EIO, "transient claim storage failure")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(c.os, "open", fail_first_claim)
+    assert not matcher.match_and_apply({"id": "retry-fill"}, {})
+    assert booked == []
+    assert "retry-fill" not in dedupe.processed_copy
+    assert "retry-fill" not in dedupe._pending_copy
+    assert dedupe.accept_copy("retry-fill")
+    assert matcher.match_and_apply({"id": "retry-fill"}, {})
+    assert booked == ["retry-fill"]
+    assert not dedupe.accept_copy("retry-fill")
+
+
+def test_uncertain_live_claim_releases_copy_dedupe_then_recovers_once(monkeypatch, tmp_path):
+    matcher, dedupe, booked = _claim_retry_matcher(tmp_path, monkeypatch)
+    marker_dir = tmp_path / "copy_fill_claims"
+    marker_dir.mkdir()
+    marker = marker_dir / "retry-fill.claim"
+    marker.write_text("copy_fill_id=retry-fill\npid=42424242\n", encoding="utf-8")
+    liveness = iter((True, False))
+    monkeypatch.setattr(c, "_pid_alive", lambda _pid: next(liveness))
+
+    assert not matcher.match_and_apply({"id": "retry-fill"}, {})
+    assert marker.exists()
+    assert booked == []
+    assert dedupe.accept_copy("retry-fill")
+    assert matcher.match_and_apply({"id": "retry-fill"}, {})
+    assert booked == ["retry-fill"]
+    assert not dedupe.accept_copy("retry-fill")
+
+
+def test_completed_duplicate_claim_remains_suppressed(monkeypatch, tmp_path):
+    matcher, dedupe, booked = _claim_retry_matcher(tmp_path, monkeypatch)
+    assert c.claim_copy_fill_process_marker("retry-fill")
+    c.commit_copy_fill_process_marker("retry-fill")
+    c._INFLIGHT_CLAIMS.discard("retry-fill")
+
+    assert not matcher.match_and_apply({"id": "retry-fill"}, {})
+    assert booked == []
+    assert not dedupe.accept_copy("retry-fill")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process handle semantics")
