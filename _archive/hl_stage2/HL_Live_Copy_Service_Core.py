@@ -6163,28 +6163,63 @@ class SenderGateway:
                                      if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
                                      and r.get("side") != fill.side
                                      and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts])
-            # 12-08 ruling: the leader's sleeve's resting reduce-only standing close is withdrawn by the same fill
-            standing = self._claim_standing_closes(wallet, key, fill.side, ts)
-        withdrawn = self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position", fill.leader_fill_id) if rows else []
+            # 12-08 ruling: a VERIFIED leader close resolves the sleeve's standing close, even if our send is blocked
+            standing = self._claim_verified_standing_closes(wallet, key, fill, ts)
+        withdrawn = (self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position",
+                                         fill.leader_fill_id) if rows else [])
         if standing:
             self._withdraw_standing_closes(standing, fill)
         return withdrawn
 
-    def _claim_standing_closes(self, wallet: str, key: str, side: str, ts: int) -> List[Dict[str, Any]]:
-        """Under _resting_lock: standing closes for this leader's coin and side placed no later than the leader's fill.
-        Claimed (marked withdrawing) so no other path cancels or reuses the same close while it is being cancelled."""
+    def _claim_verified_standing_closes(self, wallet: str, key: str, fill: LeaderFill, ts: int) -> List[Dict[str, Any]]:
+        """Under _resting_lock. Claims the sleeve's standing closes that this leader fill resolves. Verified means: the
+        ledger holds the leader's position on the other side and this fill takes it flat, and the standing close belongs
+        to that same position generation (position_id). Anything unproven claims nothing and is reported, never
+        cancelled on a broad basis: an open/add, a partial reduce, an unknown ledger or a different generation."""
+        candidates = [(sid, r) for sid, r in self._standing_closes.items()
+                      if normalise_wallet(r.get("wallet")) == wallet and canonical_coin_key(r.get("coin")) == key
+                      and r.get("side") == fill.side and not r.get("withdrawing")
+                      and int(fnum(r.get("placed_ms"), 0)) <= ts]
+        if not candidates:
+            return []
+        reason = ""
+        if self.ledger is None:
+            reason = "no ledger to prove the leader close"
+        else:
+            verdict, reduces = self.ledger.classify_leader_side_for_wallet(wallet, fill.coin, fill.side)
+            before = fnum(self.ledger.sleeve(wallet, fill.coin).get("signed_size"), 0.0)
+            after = before + ManualLedger.signed_delta(fill.side, fnum(fill.size, 0.0))
+            if verdict != "EXIT" or not reduces:
+                reason = f"leader {fill.side} is not a reduce of the ledger position ({verdict})"
+            elif abs(after) > POSITION_EPSILON:
+                reason = f"leader {fill.side} {fill.size} is a partial reduce (sleeve {before} -> {after}), not a close"
+        generation = str(self.ledger.sleeve(wallet, fill.coin).get("position_id") or "") if self.ledger is not None else ""
         claimed: List[Dict[str, Any]] = []
-        for sleeve_id, row in self._standing_closes.items():
-            if (normalise_wallet(row.get("wallet")) == wallet and canonical_coin_key(row.get("coin")) == key
-                    and row.get("side") == side and not row.get("withdrawing")
-                    and int(fnum(row.get("placed_ms"), 0)) <= ts):
-                row["withdrawing"] = True
-                claimed.append({**dict(row), "sleeve_id": sleeve_id})
+        for sid, r in candidates:
+            why = reason or ("" if generation and str(r.get("position_id") or "") == generation
+                             else "standing close is not proven to belong to the leader's current position generation")
+            if why:
+                self._report_preserved_standing_close(sid, r, fill, why)
+                continue
+            r["withdrawing"] = True
+            claimed.append({**dict(r), "sleeve_id": sid})
         return claimed
 
+    def _report_preserved_standing_close(self, sid: str, row: Dict[str, Any], fill: LeaderFill, why: str) -> None:
+        """Alert only: the standing close is kept and the gap is written for review."""
+        try:
+            self.audit.append_reconciliation(
+                "LEADER_CLOSE", "STANDING_CLOSE_PRESERVED_UNPROVEN", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, intent_id=str(row.get("intent_id") or ""), coin=fill.coin,
+                exchange_order_id=str(row.get("oid") or ""), action="PRESERVED_ALERT_FOR_REVIEW",
+                terminal_state="STANDING_CLOSE_PRESERVED_UNPROVEN", notes=f"sleeve {sid}: {why}")
+        except Exception as exc:
+            log_error("report_preserved_standing_close", exc)
+
     def _withdraw_standing_closes(self, claimed: List[Dict[str, Any]], fill: LeaderFill) -> None:
-        """Cancel each claimed standing close. A cancelled (or already gone) close is removed from the registry so its
-        remainder is no longer reserved; a failed cancel stays registered, unclaimed, and is reported for review."""
+        """Cancel each verified standing close. Removed from the registry only once the exchange confirms it is gone
+        (cancelled or already filled). A partial fill during the cancel is reported as an owed remainder, never sent.
+        A failed cancel is kept registered, unclaimed, and reported."""
         for row in claimed:
             sleeve_id, oid = str(row.pop("sleeve_id")), str(row.get("oid"))
             gone, error = False, ""
@@ -6200,6 +6235,12 @@ class SenderGateway:
                     error = json.dumps(response, default=str)[:300]
             except Exception as exc:
                 error = repr(exc)
+            filled = 0.0
+            if gone:
+                try:
+                    filled = self._standing_filled_size(oid, fnum(row.get("size"), 0.0))
+                except Exception as exc:
+                    log_error("standing_close_filled_size", exc)
             with self._resting_lock:
                 live = self._standing_closes.get(sleeve_id)
                 if live is not None and str(live.get("oid")) == oid:
@@ -6209,11 +6250,10 @@ class SenderGateway:
                         live.pop("withdrawing", None)
                 atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
             if not gone:
-                self.audit.append_reconciliation(
-                    "LEADER_CLOSE", "STANDING_CLOSE_WITHDRAW_FAILED", leader_wallet=fill.leader_wallet,
-                    leader_fill_id=fill.leader_fill_id, intent_id=str(row.get("intent_id") or ""), coin=fill.coin,
-                    exchange_order_id=oid, action="WITHDRAW_FAILED_KEPT_FOR_RETRY",
-                    terminal_state="STANDING_CLOSE_WITHDRAW_FAILED", notes=error)
+                self._report_preserved_standing_close(sleeve_id, row, fill, f"cancel failed, kept for retry: {error}")
+            elif filled > 0:
+                self._report_preserved_standing_close(sleeve_id, row, fill,
+                                                      f"partial fill {filled} during cancel; owed remainder for review")
 
     def retry_pending_withdrawals(self) -> List[Dict[str, Any]]:
         """Each cycle: retry withdrawals that failed (the leader may never trade that coin again)."""
