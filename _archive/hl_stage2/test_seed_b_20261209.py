@@ -32,7 +32,8 @@ def emit(name, cond, detail=""):
     print("RESULT::%s_%s%s" % (name, "PASS" if cond else "FAIL", (" | " + detail) if detail else ""))
 
 
-def build(c, now, tmp, with_cursor_ms, enabled_at_override=None, wallets=None, no_enabled_at=False):
+def build(c, now, tmp, with_cursor_ms, enabled_at_override=None, wallets=None, no_enabled_at=False,
+          preserve_runtime_state=False, omit_live_start=False):
     import requests
     wallets = list(wallets) if wallets else [LEADER_A]
 
@@ -58,13 +59,17 @@ def build(c, now, tmp, with_cursor_ms, enabled_at_override=None, wallets=None, n
                      for w in wallets},
         ),
     )
-    st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
-    st["live_start_ms"] = now - 40 * DAY
-    if with_cursor_ms is None:
-        st.pop("last_leader_poll_cursor_ms", None)  # pristine: no persisted cursor
-    else:
-        st["last_leader_poll_cursor_ms"] = {LEADER_A: with_cursor_ms}
-    c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+    if not preserve_runtime_state:
+        st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        if not omit_live_start:
+            st["live_start_ms"] = now - 40 * DAY
+        else:
+            st.pop("live_start_ms", None)
+        if with_cursor_ms is None:
+            st.pop("last_leader_poll_cursor_ms", None)  # pristine: no persisted cursor
+        else:
+            st["last_leader_poll_cursor_ms"] = {LEADER_A: with_cursor_ms}
+        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
 
     calls = []
 
@@ -122,8 +127,14 @@ def zero(c, gen, raw=None):
         p.write_bytes(raw)
     else:
         gen = gen if gen and len(gen) >= 8 else (gen or "") + "-zerogen"
-        p.write_text(json.dumps({"generation_id": gen, "written_at_ms": int(time.time() * 1000),
-                                 "procedure": "zero-restart"}), encoding="utf-8")
+        state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}
+        state["zero_reset_id"] = gen
+        c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
+        marker = json.dumps({"generation_id": gen, "reset_id": gen, "written_at_ms": int(time.time() * 1000),
+                             "procedure": "zero-restart"}).encode("utf-8")
+        temp = p.with_suffix(".json.tmp")
+        temp.write_bytes(marker)
+        os.replace(temp, p)
     return p
 
 
@@ -134,6 +145,7 @@ def persisted_cursor(c):
 
 def env_setup(tmp):
     os.environ["HL_LIVE_AUDIT_DIR"] = str(tmp)
+    os.environ["HL_LIVE_CONFIG_FILE"] = str(tmp / "live_config.json")
     os.environ["HL_LIVE_WS_ENABLED"] = "0"
     os.environ["HL_LIVE_MOCK_SEND"] = "1"
     os.environ["HL_LIVE_SCOPE_SWEEP_THREAD"] = "0"
@@ -147,15 +159,18 @@ def env_setup(tmp):
 
 
 def scenario(name):
-    import HL_Live_Copy_Service_Core as c
-
+    print(sys.version, flush=True)
     tmp = Path(tempfile.mkdtemp(prefix="seedb_"))
     env_setup(tmp)
+    import HL_Live_Copy_Service_Core as c
     now = c.utc_now_ms()
     zero(c, "gen-" + name)  # explicit zero authorization for the pristine scenarios
     if name == "P1":
         # PRISTINE start: no persisted cursor. The 3-day-old fill predates the engine start: never read.
         core, calls = build(c, now, tmp, with_cursor_ms=None)
+        cutoff = c.copy_cutoff_ms(LEADER_A)
+        emit("P1_CUTOFF_DURABLE_BEFORE_INGRESS", now - 5 * MIN <= cutoff <= now + 5 * MIN,
+             "cutoff_minus_now_s=%s" % ((cutoff - now) // 1000))
         core.run_cycle(use_source_csv=False, poll_live=True)
         a = [x for x in calls if x[0] == LEADER_A]
         walked = any(s < now - 5 * MIN for (_w, s, _e) in a)
@@ -184,11 +199,11 @@ def scenario(name):
 
 
 def scenario_extra(name):
+    print(sys.version, flush=True)
     import json
-    import HL_Live_Copy_Service_Core as c
-
-    tmp = Path(tempfile.mkdtemp(prefix="seedb_x_"))
+    tmp = Path(sys.argv[3]) if len(sys.argv) > 3 else Path(tempfile.mkdtemp(prefix="seedb_x_"))
     env_setup(tmp)
+    import HL_Live_Copy_Service_Core as c
     now = c.utc_now_ms()
     nine = ["0x" + format(i, "x") * 40 for i in range(1, 10)]
     if name == "N9":
@@ -209,7 +224,7 @@ def scenario_extra(name):
         p = cc.CORE_RUNTIME_STATE_FILE.parent / "ZERO_AUTH.json"
         if p.exists():
             p.unlink()
-        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        core, calls = build(c, now, tmp, with_cursor_ms=None, omit_live_start=True)
         cc.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").unlink(missing_ok=True)
         core.run_cycle(use_source_csv=False, poll_live=True)
         emit("NOMARK_EMPTY_STATE_FAILS_LOUD_NO_READ", not calls and persisted_cursor(c) == 0,
@@ -221,6 +236,7 @@ def scenario_extra(name):
         zero(c, "gen-CONSUMED-1")
         core, calls = build(c, now, tmp, with_cursor_ms=None)
         core.run_cycle(use_source_csv=False, poll_live=True)
+        first = persisted_cursor(c)
         drain(core)
         core.run_cycle(use_source_csv=False, poll_live=True)  # normal writers run after the consume
         drain(core)
@@ -231,41 +247,48 @@ def scenario_extra(name):
         core2, calls2 = build(c, now + 10 * MIN, tmp, with_cursor_ms=None)
         core2.run_cycle(use_source_csv=False, poll_live=True)
         drain(core2)
-        emit("CONSUMED_SURVIVES_REAL_WRITERS_NOT_REUSED",
-             consumed_after_writes == "gen-CONSUMED-1" and not calls2 and persisted_cursor(c) == 0,
-             "consumed_after_writes=%s second_calls=%d cursor_after=%s" % (consumed_after_writes, len(calls2), persisted_cursor(c)))
+        a2 = [x for x in calls2 if x[0] == LEADER_A]
+        emit("CONSUMED_SURVIVES_WRITERS_RESTART_USES_SAME_CUTOFF",
+             consumed_after_writes == "gen-CONSUMED-1" and bool(a2) and
+             abs(a2[0][1] - (first - c.LEADER_POLL_OVERLAP_MS)) < 5 * MIN,
+             "consumed_after_writes=%s second_start_delta_ms=%s cursor_after=%s" %
+             (consumed_after_writes, a2[0][1] - first if a2 else None, persisted_cursor(c)))
     elif name == "BADSHAPE":
         # A marker with the wrong shape (short id, wrong procedure) is fatal for the poll: nothing read or written.
         bad = json.dumps({"generation_id": "x", "written_at_ms": 1, "procedure": "manual"}).encode()
         zero(c, None, raw=bad)
         core, calls = build(c, now, tmp, with_cursor_ms=None)
         zero(c, None, raw=bad)
-        core.run_cycle(use_source_csv=False, poll_live=True)
+        summary = core.run_cycle(use_source_csv=False, poll_live=True)
         drain(core)
         after = c.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").read_bytes()
-        emit("BADSHAPE_MARKER_REJECTED_NO_READ", not calls and after == bad and persisted_cursor(c) == 0,
-             "calls=%d cursor=%s" % (len(calls), persisted_cursor(c)))
+        emit("BADSHAPE_MARKER_REJECTED_NO_READ", not calls and after == bad and persisted_cursor(c) == 0
+             and summary.poll_loop_status == "ZERO_AUTH_UNREADABLE",
+             "calls=%d cursor=%s status=%s" % (len(calls), persisted_cursor(c), summary.poll_loop_status))
     elif name == "BADMARK":
         # A corrupt ZERO_AUTH.json is fatal for the poll: never treated as empty, nothing read, nothing written.
         bad = b"{broken"
         zero(c, None, raw=bad)
         core, calls = build(c, now, tmp, with_cursor_ms=None)
         zero(c, None, raw=bad)  # build() does not touch the marker; rewrite to be explicit
-        core.run_cycle(use_source_csv=False, poll_live=True)
+        summary = core.run_cycle(use_source_csv=False, poll_live=True)
         after = c.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").read_bytes()
-        emit("BADMARK_FATAL_NO_READ_NO_OVERWRITE", not calls and after == bad,
-             "calls=%d marker_unchanged=%s" % (len(calls), after == bad))
+        emit("BADMARK_FATAL_NO_READ_NO_OVERWRITE", not calls and after == bad
+             and summary.poll_loop_status == "ZERO_AUTH_UNREADABLE",
+             "calls=%d marker_unchanged=%s status=%s" % (len(calls), after == bad, summary.poll_loop_status))
     elif name == "CORRUPT":
-        # HIGH2: corrupt runtime state must fail loud: no poll, no seed, and the bytes are left untouched.
+        # Constructor validation must fail before service-state fallback can permit startup.
         bad = b"{not json"
         import HL_Live_Copy_Service_Core as cc
         cc.CORE_RUNTIME_STATE_FILE.write_bytes(bad)
-        core, calls = build(c, now, tmp, with_cursor_ms=None)
-        cc.CORE_RUNTIME_STATE_FILE.write_bytes(bad)  # build() rewrites the file; corrupt it again
-        core.run_cycle(use_source_csv=False, poll_live=True)
+        rejected = False
+        try:
+            c.LiveCopyCore(source_csv=tmp / "none.csv")
+        except RuntimeError as exc:
+            rejected = "STATE_UNREADABLE" in str(exc)
         after = cc.CORE_RUNTIME_STATE_FILE.read_bytes()
-        emit("CORRUPT_STATE_NO_POLL_NO_OVERWRITE", not calls and after == bad,
-             "calls=%d bytes_unchanged=%s" % (len(calls), after == bad))
+        emit("CORRUPT_CONSTRUCTOR_REJECTED_NO_OVERWRITE", rejected and after == bad,
+             "rejected=%s bytes_unchanged=%s" % (rejected, after == bad))
     elif name == "RESTART":
         # Rule 3: one cutoff persisted once. A second process after a later time must read the SAME cutoff,
         # never reseed to its own now.
@@ -285,12 +308,34 @@ def scenario_extra(name):
         # The cursor then advances by normal successful polls, so after >= first is the correct condition.
         emit("RESTART_CUTOFF_PERSISTED_ONCE", after >= first and bool(a2) and min(s for (_w, s, _e) in a2) <= first,
              "first_minus_now_s=%s after_minus_first_ms=%s" % ((first - now) // 1000, after - first))
+    elif name == "CRASH_SEED":
+        zero(c, "gen-process-crash")
+        core, _calls = build(c, now, tmp, with_cursor_ms=None)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        first = persisted_cursor(c)
+        drain(core)
+        before = c.CORE_RUNTIME_STATE_FILE.read_bytes()
+        drain(core)
+        after = c.CORE_RUNTIME_STATE_FILE.read_bytes()
+        print("BYTE_COMPARE_AFTER_DRAIN_%s" % ("PASS" if before == after else "FAIL"), flush=True)
+        print("CRASH_SEED_CUTOFF=%d" % first, flush=True)
+        os._exit(31)  # abrupt process termination after durable seed/cursor commit
+    elif name.startswith("CRASH_RESTART:"):
+        first = int(name.split(":", 1)[1])
+        core, calls = build(c, now, tmp, with_cursor_ms=None, preserve_runtime_state=True)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        a = [x for x in calls if x[0] == LEADER_A]
+        seed_cutoff = int((((c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("seed") or {}).get("cutoff_ms") or {}).get(LEADER_A, 0))
+        emit("PROCESS_CRASH_RESTART_USES_DURABLE_CUTOFF",
+             bool(a) and seed_cutoff == first and a[0][1] <= first and a[0][1] >= first - c.LEADER_POLL_OVERLAP_MS - 5 * MIN,
+             "saved_cutoff=%d poll_start=%s" % (seed_cutoff, a[0][1] if a else None))
 
 
 def main():
+    print(sys.version, flush=True)
     if "--scenario" in sys.argv:
         arg = sys.argv[sys.argv.index("--scenario") + 1]
-        if arg in ("N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK", "BADSHAPE"):
+        if arg in ("N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK", "BADSHAPE", "CRASH_SEED") or arg.startswith("CRASH_RESTART:"):
             scenario_extra(arg)
         else:
             scenario(arg)
@@ -305,6 +350,31 @@ def main():
         for ln in lines:
             print(ln)
             results.append("_PASS" in ln)
+    crash_dir = Path(tempfile.mkdtemp(prefix="seedb_crash_"))
+    crash_env = dict(os.environ, HL_LIVE_AUDIT_DIR=str(crash_dir), HL_LIVE_WS_ENABLED="0",
+                     HL_LIVE_MOCK_SEND="1", HL_LIVE_SCOPE_SWEEP_THREAD="0", HL_LIVE_PREWARM_SYMBOL_META="0",
+                     HL_LIVE_PREWARM_SDK_CLIENT="0", HL_LIVE_LEADER_POLL_INTERVAL_SEC="0",
+                     HL_LIVE_MIDS_CACHE_TTL_SEC="-1", HL_LIVE_LIQ_PARITY="0", HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS="0",
+                     HL_LIVE_ENV_FILE="/nonexistent")
+    seed_proc = subprocess.run([sys.executable, "-u", __file__, "--scenario", "CRASH_SEED", str(crash_dir)],
+                               capture_output=True, text=True, timeout=600, env=crash_env)
+    cutoff = ""
+    for line in (seed_proc.stdout or "").splitlines():
+        if line.startswith("BYTE_COMPARE_AFTER_DRAIN_"):
+            print(line)
+            results.append(line.endswith("PASS"))
+        if line.startswith("CRASH_SEED_CUTOFF="):
+            cutoff = line.split("=", 1)[1]
+    crashed = seed_proc.returncode == 31 and bool(cutoff)
+    print("PROCESS_CRASH_EXIT_%s" % ("PASS" if crashed else "FAIL"), "rc=%s" % seed_proc.returncode)
+    results.append(crashed)
+    if crashed:
+        restart_proc = subprocess.run([sys.executable, "-u", __file__, "--scenario", "CRASH_RESTART:" + cutoff, str(crash_dir)],
+                                     capture_output=True, text=True, timeout=600, env=crash_env)
+        lines = [ln for ln in (restart_proc.stdout or "").splitlines() if ln.startswith("RESULT::")]
+        for line in lines:
+            print(line)
+            results.append("_PASS" in line)
     print("TOTAL=%d FAILED=%d" % (len(results), results.count(False)))
     return 0 if all(results) else 1
 

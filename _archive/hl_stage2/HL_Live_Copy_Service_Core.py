@@ -3758,9 +3758,11 @@ class DedupeStore:
         self._migrate_from_legacy_json(state)
 
     def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
-        """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
+        """True when the fill predates the wallet's persisted effective cutoff."""
         with self._lock:
-            ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0) or self.live_start_ms  # enabled_at takes precedence; engine start is the fallback
+            enabled_at_ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0)
+            live_start_ms = self.live_start_ms
+        ms = copy_cutoff_ms(wallet, enabled_at_ms, live_start_ms)
         return ms > 0 and int(fnum(ts_ms, 0)) < ms
 
     def set_enable_times(self, times: Dict[str, int]) -> None:
@@ -3864,8 +3866,6 @@ class DedupeStore:
             "copy_account_baseline_at_ms": self.copy_account_baseline_at_ms,
             "copy_account_baseline_fill_count": self.copy_account_baseline_fill_count,
             "copy_account_baseline_max_ts_ms": self.copy_account_baseline_max_ts_ms,
-            "live_start_ms": self.live_start_ms,
-
         }
 
     def flush_jsonl(self) -> None:
@@ -4001,16 +4001,54 @@ class DedupeStore:
             return False
 
 
+def validate_runtime_state(state: Any) -> Dict[str, Any]:
+    """Validate the shared runtime document before any engine ingress or mutation."""
+    if not isinstance(state, dict):
+        raise RuntimeError("STATE_UNREADABLE: runtime state is not a JSON object")
+    seed = state.get("seed")
+    if "seed" in state and (not isinstance(seed, dict) or not isinstance(seed.get("cutoff_ms"), dict)
+                             or ("generation_id" in seed and
+                                 (not isinstance(seed.get("generation_id"), str) or not seed.get("generation_id")))):
+        raise RuntimeError("STATE_UNREADABLE: malformed durable seed record")
+    cutoffs = seed.get("cutoff_ms") if isinstance(seed, dict) else None
+    if isinstance(cutoffs, dict):
+        if any(not isinstance(wallet, str) or normalise_wallet(wallet) != wallet
+               or not isinstance(value, int) or isinstance(value, bool) or value <= 0
+               for wallet, value in cutoffs.items()):
+            raise RuntimeError("STATE_UNREADABLE: malformed durable seed cutoff value")
+    return state
+
+
+def copy_cutoff_ms(wallet: Any, enabled_at_ms: Any = 0, live_start_ms: Any = 0) -> int:
+    """Return the durable per-wallet cutoff, retaining established recovery fallbacks."""
+    with RUNTIME_STATE_LOCK:
+        state = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+    seed = state.get("seed") if isinstance(state.get("seed"), dict) else {}
+    cutoffs = seed.get("cutoff_ms")
+    value = cutoffs.get(normalise_wallet(wallet)) if isinstance(cutoffs, dict) else None
+    durable = int(fnum(value, 0))
+    enabled = int(fnum(enabled_at_ms, 0))
+    fallback = enabled or int(fnum(live_start_ms, 0))
+    return max(0, durable, fallback)
+
+
 class ManualLedger:
     def __init__(self, path: Optional[Path] = None):
         self._lock = threading.RLock()  # send workers read sleeves while the copy poll writes them (run 3 fixes)
         self.path = path or MANUAL_LIVE_POSITIONS_FILE
         self._last_seen_disk_mtime_ns = 0
+        self.load_failed = False
         self.data = self._load()
 
     def _load(self) -> Dict[str, Any]:
-        raw = load_json(self.path, {})
+        try:
+            raw = load_json_strict(self.path, {})
+        except Exception as exc:
+            self.load_failed = True
+            log_error("manual_ledger_load", exc)
+            raw = {}
         if not isinstance(raw, dict):
+            self.load_failed = True
             raw = {}
         raw.setdefault("schema", "manual_live_positions.v1.wallet_sleeves")
         raw.setdefault("by_wallet", {})
@@ -9919,7 +9957,7 @@ class LeaderFillIngestor:
             log_error("parse_leader_fill", exc)
             return None
 
-    def read_from_csv(self, source_csv: Path, wallets: Iterable[str], since_ms: int = 0) -> List[LeaderFill]:
+    def read_from_csv(self, source_csv: Path, wallets: Iterable[str], since_ms: Any = 0) -> List[LeaderFill]:
         wallet_set = {normalise_wallet(w) for w in wallets}
         out: List[LeaderFill] = []
         if not source_csv.exists():
@@ -9929,7 +9967,8 @@ class LeaderFillIngestor:
             if wallet_set and w not in wallet_set:
                 continue
             ts = int(fnum(row.get("timestamp_ms") or row.get("time"), 0))
-            if ts < since_ms:
+            wallet_cutoff = int(fnum(since_ms.get(w, 0), 0)) if isinstance(since_ms, dict) else int(fnum(since_ms, 0))
+            if wallet_cutoff <= 0 or ts < wallet_cutoff:
                 continue
             source = str(row.get("recording_method") or row.get("source") or "REBUILD").upper()
             fill = self.parse_fill(w, row, source)
@@ -9985,13 +10024,15 @@ class WSManager:
     for information only and does not influence the health grade.
     """
 
-    def __init__(self, wallets: Any, ingestor: LeaderFillIngestor, hot_fill_handler: Optional[Any] = None):
+    def __init__(self, wallets: Any, ingestor: LeaderFillIngestor, hot_fill_handler: Optional[Any] = None,
+                 cutoff_ms: Optional[Any] = None):
         # R0: wallets may be a live provider (callable), so a wallet enabled after start - or a different
         # active set after a restart - is subscribed on the next (re)connect instead of a frozen snapshot.
         self._wallet_source = wallets
         self.wallets = self.wallets_now()
         self.ingestor = ingestor
         self.hot_fill_handler = hot_fill_handler
+        self.cutoff_ms = cutoff_ms or copy_cutoff_ms
         self.queue: "queue.Queue[LeaderFill]" = queue.Queue(maxsize=50000)
         self.last_msg_ms: Dict[str, int] = {w: 0 for w in self.wallets}
         self.last_error: Dict[str, str] = {}
@@ -10025,6 +10066,13 @@ class WSManager:
 
     def start(self) -> None:
         if not self.enabled or websocket is None or self._thread is not None:
+            return
+        try:
+            for wallet in self.wallets_now():
+                if self.cutoff_ms(wallet) <= 0:
+                    raise RuntimeError("STATE_MISSING: no durable copy cutoff for WS wallet %s" % wallet)
+        except Exception as exc:
+            log_error("ws_start_state", exc)
             return
         self._started_ms = utc_now_ms()
         self._thread = threading.Thread(
@@ -10176,6 +10224,12 @@ class WSManager:
                 fill = self.ingestor.parse_fill(channel_wallet, raw_with_receive, source)
                 if fill:
                     w = fill.leader_wallet
+                    cutoff = self.cutoff_ms(w)
+                    if cutoff <= 0:
+                        log_error("ws_fill_cutoff", RuntimeError("STATE_MISSING: no durable copy cutoff for %s" % w))
+                        continue
+                    if fill.timestamp_ms < cutoff:
+                        continue
                     self.last_msg_ms[w] = received_ms  # R0: track a wallet enabled after start too
                     hot_dispatched = False
                     if source == "WS_CAPTURED" and self.hot_fill_handler is not None:
@@ -11433,6 +11487,21 @@ class ServiceStateWriter:
         self._hb_integrity_interval = max(1.0, fnum(os.getenv("HL_LIVE_INTEGRITY_HEARTBEAT_SEC"), 30.0))
         self._hb_next_integrity = 0.0
 
+    def commit_state(self, mutator: Callable[[Dict[str, Any]], Any]) -> bool:
+        """Apply one owner's changes to strict runtime state and atomically preserve every other key."""
+        try:
+            with RUNTIME_STATE_LOCK:
+                if runtime_state_unreadable():
+                    raise RuntimeError("runtime state unreadable; write refused")
+                state = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+                mutator(state)
+                validate_runtime_state(state)
+                atomic_write_json(CORE_RUNTIME_STATE_FILE, state)
+            return True
+        except Exception as exc:
+            log_error("runtime_state_commit", exc)
+            return False
+
     def start_heartbeat(self, interval_sec: float = 5.0) -> None:
         """Publish the status documents on their own timer, independent of the cycle.
 
@@ -11574,23 +11643,20 @@ class ServiceStateWriter:
                 "would_send_orders_exists": FORBIDDEN_WOULD_SEND_ORDERS_CSV.exists(),
             },
         }
-        # Publish the authoritative service heartbeat before waiting for the shared cursor file.
-        atomic_write_json(SERVICE_STATE_FILE, payload)
-        # Preserve poll cursors/status written earlier this cycle. Fast copy-only
-        # cycles must not erase the last leader-poll truth and then report
-        # POLL_DISABLED while the process is running with --poll-live.
         if not RUNTIME_STATE_LOCK.acquire(timeout=0.25):
             raise TimeoutError("RUNTIME_STATE_LOCK busy; skipped clean_core_runtime_state.json")
         try:
+            if runtime_state_unreadable():
+                raise RuntimeError("STATE_UNREADABLE: state heartbeat and runtime write refused")
+            validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+            # Publish only after validation while serialized with runtime commits.
+            atomic_write_json(SERVICE_STATE_FILE, payload)
             self._write_core_state(payload, dedupe, _eff_gc)
         finally:
             RUNTIME_STATE_LOCK.release()
 
     def _write_core_state(self, payload: Dict[str, Any], dedupe: "DedupeStore", _eff_gc: Dict[str, Any]) -> None:
-        if runtime_state_unreadable():  # SEED-FIX-B HIGH2: never rebuild over unreadable state
-            log_error("write_core_state", RuntimeError("runtime state unreadable: write refused, file left untouched"))
-            return
-        _existing_rt = load_json(CORE_RUNTIME_STATE_FILE, {})
+        _existing_rt = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
         _last_copy_poll_ms = copy_cursor_ms()  # mirrored here for older readers; the copy thread owns it
         _last_leader_poll_status = ""
         _last_leader_poll_status_ms = 0
@@ -11624,7 +11690,7 @@ class ServiceStateWriter:
         # SEED-FIX-B HIGH1: the consumed zero generation is durable state owned by the seed commit; carry it forward
         if isinstance(_existing_rt, dict) and "zero_generation_consumed" in _existing_rt:
             core_state["zero_generation_consumed"] = _existing_rt["zero_generation_consumed"]
-        atomic_write_json(CORE_RUNTIME_STATE_FILE, core_state)
+        self.commit_state(lambda state: state.update(core_state))
 
 
 def load_existing_intents() -> Dict[str, Intent]:
@@ -11635,16 +11701,20 @@ def load_existing_intents() -> Dict[str, Intent]:
 
 class LiveCopyCore:
     def __init__(self, source_csv: Optional[Path] = None):
+        try:
+            core_state = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+        except Exception as exc:
+            raise RuntimeError("STATE_UNREADABLE: refusing to start over corrupt runtime state") from exc
+        if not isinstance(core_state, dict):
+            raise RuntimeError("STATE_UNREADABLE: runtime state is not a JSON object")
         ensure_dirs()
         self.cfg = ConfigManager()
         self.ledger = ManualLedger()
         self.audit = AuditLogWriter()
         self.ingestor = LeaderFillIngestor()
         service_state = load_json(SERVICE_STATE_FILE, {})
-        core_state = load_json(CORE_RUNTIME_STATE_FILE, {})
         merged_state = service_state if isinstance(service_state, dict) else {}
-        if isinstance(core_state, dict):
-            merged_state = {**merged_state, **core_state}
+        merged_state = {**merged_state, **core_state}
         self.dedupe = DedupeStore(merged_state, state_dir=CORE_RUNTIME_STATE_FILE.parent)
         if self.dedupe.dedupe_load_failed:
             # the JSONL is the record of truth for the dedupe sets; if it could not be read the
@@ -11656,15 +11726,6 @@ class LiveCopyCore:
                 + str(CORE_RUNTIME_STATE_FILE.parent / DEDUPE_IDS_JSONL_NAME)
                 + " (skipped_lines=" + str(self.dedupe._jsonl_skipped_lines)
                 + "). Fix or remove the file, then restart; do not start with a partial dedupe set.")
-        if not self.dedupe.live_start_ms:
-            self.dedupe.live_start_ms = utc_now_ms()
-            with RUNTIME_STATE_LOCK:  # persist now: a restart before any cycle write must keep this cutover
-                if runtime_state_unreadable():  # SEED-FIX-B: fail loud at startup, never overwrite corrupt state
-                    raise RuntimeError("STATE_UNREADABLE: refusing to start over corrupt runtime state; fix or move the file")
-                _rt = load_json(CORE_RUNTIME_STATE_FILE, {})
-                _rt = _rt if isinstance(_rt, dict) else {}
-                _rt["live_start_ms"] = self.dedupe.live_start_ms
-                atomic_write_json(CORE_RUNTIME_STATE_FILE, _rt)
         self.wallets = self.cfg.stream_wallets()
         self._send_lock = TimedLock()  # held for local ledger/intent work only: no network call under it (run 5)
         # PRE-SEND IDEMPOTENCY GUARD â€" plain Lock (not RLock), so re-entrancy from the
@@ -11702,7 +11763,9 @@ class LiveCopyCore:
         self._deferred_thread: Optional[threading.Thread] = None
         self.async_dispatch = False  # main() turns this on in loop mode: polled fills go to the workers too
         # R0: pass a live provider, not a snapshot, so a wallet enabled later (or after a restart) is subscribed.
-        self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill)
+        self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill,
+                            cutoff_ms=lambda w: copy_cutoff_ms(
+                                w, self.cfg.enabled_at_ms(w), self.dedupe.live_start_ms))
         self.intent_builder = IntentBuilder(self.cfg, self.ledger)
         self.sender = SenderGateway(self.cfg, self.audit, self.ledger)
         if self.cfg.auto_send_enabled and not bval(os.getenv("HL_LIVE_MOCK_SEND"), False) and bval(os.getenv("HL_LIVE_PREWARM_SYMBOL_META"), True):
@@ -11718,6 +11781,32 @@ class LiveCopyCore:
         self._truth_refresh_lock = threading.Lock()
         self._last_truth_refresh = 0.0
         self.state_writer = ServiceStateWriter()
+        # Preserve every established positive recovery boundary in one durable record.
+        _seed = core_state.get("seed") if isinstance(core_state.get("seed"), dict) else {}
+        _cutoffs = dict(_seed.get("cutoff_ms") or {}) if isinstance(_seed.get("cutoff_ms"), dict) else {}
+        _cursors = core_state.get("last_leader_poll_cursor_ms")
+        _cursors = _cursors if isinstance(_cursors, dict) else {}
+        _legacy_cutoff = max(int(fnum(core_state.get("live_start_ms"), 0)),
+                             int(fnum(self.dedupe.live_start_ms, 0)))
+        for _wallet in {normalise_wallet(w) for w in self.poll_wallets()}:
+            _established = not self._provably_pristine(_wallet)
+            _cursor_cutoff = int(fnum(_cursors.get(_wallet), 0))
+            _cutoff = int(fnum(_cutoffs.get(_wallet), 0))
+            if _established:
+                _cutoff = max(_cutoff, int(fnum(self.dedupe.wallet_enabled_ms.get(_wallet), 0)),
+                              _legacy_cutoff, _cursor_cutoff)
+            if _cutoff > 0:
+                _cutoffs[_wallet] = _cutoff
+        if _cutoffs != (_seed.get("cutoff_ms") or {}):
+            self.state_writer.commit_state(lambda state: state.update(
+                seed={**_seed, "generation_id": _seed.get("generation_id") or "legacy-migration",
+                      "consumed": True, "cutoff_ms": _cutoffs}))
+        _marker_ok, _marker_gen = self._zero_auth_read()
+        if _marker_ok and _marker_gen:
+            _pristine_wallets = [w for w in self.poll_wallets()
+                                 if self.cfg.wallet_mode(w) != "OFF" and self._provably_pristine(w)]
+            if _pristine_wallets and not self._seed_pristine(_pristine_wallets, utc_now_ms(), _marker_gen):
+                raise RuntimeError("STATE_UNREADABLE: zero authorization could not be committed before ingress")
         self.source_csv = source_csv or RAW_LEADER_FILLS_CSV
         self.intents_by_id: Dict[str, Intent] = {}
         self._entry_sends_blocked_reason: str = ""
@@ -11799,6 +11888,18 @@ class LiveCopyCore:
         return int(hashlib.sha1(key).hexdigest()[:8], 16) % len(self._hot_queues)
 
     def _dispatch_fill(self, fill: LeaderFill) -> bool:
+        try:
+            cutoff = copy_cutoff_ms(fill.leader_wallet,
+                                    self.dedupe.wallet_enabled_ms.get(normalise_wallet(fill.leader_wallet), 0),
+                                    self.dedupe.live_start_ms)
+        except Exception as exc:
+            log_error("fill_dispatch_state", exc)
+            return False
+        if cutoff <= 0:
+            log_error("fill_dispatch_state", RuntimeError("STATE_MISSING: no durable copy cutoff"))
+            return False
+        if int(fnum(fill.timestamp_ms, 0)) < cutoff:
+            return True
         # a fill already waiting is never queued again (run 4: the live feed and every backstop poll re-queued the
         # same unprocessed fills while the queue was long, which made it longer)
         key = self._guard_key(fill)
@@ -11984,19 +12085,53 @@ class LiveCopyCore:
         if not CORE_RUNTIME_STATE_FILE.exists():
             return False
         try:
-            return not isinstance(json.loads(CORE_RUNTIME_STATE_FILE.read_text(encoding="utf-8-sig")), dict)
+            validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+            return False
         except Exception:
             return True
 
     def _provably_pristine(self, wallet: str) -> bool:
-        """SEED-FIX-B HIGH1: zero-start only on provably empty state for this leader: no dedupe history, no pending or
-        confirmed fills, no ledger entry. A missing cursor on any non-empty state is RECOVERY, not pristine."""
+        """Prove this wallet has no durable or in-memory history before allowing zero-start."""
         w = normalise_wallet(wallet)
-        with self.dedupe._lock:
-            if self.dedupe.processed or self.dedupe.processed_copy or self.dedupe._pending_leader or self.dedupe._confirmed_leader:
+        with RUNTIME_STATE_LOCK:
+            try:
+                state = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+                if state.get("seed") or state.get("zero_generation_consumed"):
+                    return False
+                if max(int(fnum(state.get("live_start_ms"), 0)),
+                       int(fnum(getattr(self.dedupe, "live_start_ms", 0), 0))) > 0:
+                    readable, generation = self._zero_auth_read()
+                    if not readable or not generation or state.get("zero_reset_id") != generation:
+                        return False
+                cursors = state.get("last_leader_poll_cursor_ms")
+                if isinstance(cursors, dict) and int(fnum(cursors.get(w), 0)) > 0:
+                    return False
+                with self.dedupe._lock:
+                    if (self.dedupe.processed or self.dedupe.processed_copy or self.dedupe._pending_leader
+                            or self.dedupe._confirmed_leader):
+                        return False
+                with self.ledger._lock:
+                    ledger_data = self.ledger.data
+                    if (getattr(self.ledger, "load_failed", False) or not isinstance(ledger_data, dict)
+                            or ledger_data.get("by_wallet") or ledger_data.get("by_coin_net")):
+                        return False
+                for path in (ORDER_INTENTS_CSV, SEND_ATTEMPTS_CSV, LIVE_FILLS_CSV, RECONCILIATION_CSV):
+                    for row in iter_audit_history(path):
+                        owner = normalise_wallet(row.get("leader_wallet") or row.get("wallet") or "")
+                        if owner == w:
+                            return False
+                for path in (RESTING_ENTRY_ORDERS_FILE, STANDING_CLOSES_FILE, PENDING_CLOSE_FILE, OWED_CLOSES_FILE):
+                    if not path.exists():
+                        continue
+                    record = load_json_strict(path, {})
+                    if not isinstance(record, dict):
+                        return False
+                    if record:
+                        return False
+                return True
+            except Exception as exc:
+                log_error("pristine_proof", exc)
                 return False
-        by_wallet = (self.ledger.data or {}).get("by_wallet") or {}
-        return not by_wallet.get(w)
 
     def _zero_auth_read(self) -> Tuple[bool, Optional[str]]:
         """SEED-FIX-B: the explicit zero authorization, ZERO_AUTH.json beside the runtime state, written atomically by the
@@ -12011,11 +12146,18 @@ class LiveCopyCore:
         if not isinstance(v, dict):
             return False, None
         gen = v.get("generation_id")
-        # SEED-FIX-B shape check: a stale or malformed marker must not accept any string
+        written = v.get("written_at_ms")
+        now = utc_now_ms()
+        try:
+            runtime = validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
+        except Exception:
+            runtime = None
         ok = (isinstance(gen, str) and 8 <= len(gen) <= 128
               and all(ch.isalnum() or ch in "-_." for ch in gen)
-              and isinstance(v.get("written_at_ms"), int) and not isinstance(v.get("written_at_ms"), bool)
-              and v.get("written_at_ms") > 0
+              and isinstance(written, int) and not isinstance(written, bool)
+              and 0 < written <= now and now - written <= 10 * 60 * 1000
+              and v.get("reset_id") == gen
+              and isinstance(runtime, dict) and runtime.get("zero_reset_id") == gen
               and v.get("procedure") == "zero-restart")
         return (bool(ok), gen if ok else None)
 
@@ -12023,21 +12165,31 @@ class LiveCopyCore:
         """SEED-FIX-B: commit the zero-start cutoff for these leaders, and mark the authorization generation consumed,
         in ONE atomic write before any dispatch. A generation is usable once; a second use fails (returns False)."""
         try:
-            with RUNTIME_STATE_LOCK:
-                _cs = load_json_strict(CORE_RUNTIME_STATE_FILE, {})
-                if not isinstance(_cs, dict):
-                    raise RuntimeError("runtime state is not a JSON object")
+            readable, authorized_gen = self._zero_auth_read()
+            if not readable or authorized_gen != gen:
+                raise RuntimeError("zero authorization is invalid, stale, or for another reset")
+            def seed(state: Dict[str, Any]) -> None:
+                _cs = state
                 if _cs.get("zero_generation_consumed") == gen:
                     raise RuntimeError("zero generation %s already consumed" % gen)
+                _valid, _authorized = self._zero_auth_read()
+                if not _valid or _authorized != gen:
+                    raise RuntimeError("zero authorization expired or changed before commit")
+                if not all(self._provably_pristine(w) for w in wallets):
+                    raise RuntimeError("pristine proof changed before seed commit")
                 _ec = _cs.get("last_leader_poll_cursor_ms")
                 if not isinstance(_ec, dict):
                     _ec = {}
+                _cutoffs = dict((_cs.get("seed") or {}).get("cutoff_ms") or {}) if isinstance(_cs.get("seed"), dict) else {}
                 for _w in wallets:
-                    _ec[str(_w).lower()] = int(now)
+                    _key = normalise_wallet(_w)
+                    _ec[_key] = int(now)
+                    _cutoffs[_key] = int(now)
                 _cs["last_leader_poll_cursor_ms"] = _ec
+                _cs["seed"] = {"generation_id": gen, "reset_id": gen, "consumed": True, "cutoff_ms": _cutoffs}
+                _cs["zero_reset_id"] = gen
                 _cs["zero_generation_consumed"] = gen
-                atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
-            return True
+            return self.state_writer.commit_state(seed)
         except Exception as _se:
             log_error("pristine_seed_commit", _se)
             return False
@@ -13209,6 +13361,9 @@ class LiveCopyCore:
             return self._copy_poll_once(summary, hot)
 
     def _copy_poll_once(self, summary: CycleSummary, hot: bool) -> Dict[str, Any]:
+        if runtime_state_unreadable():
+            raise RuntimeError("STATE_UNREADABLE: copy poll ingress refused")
+        validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
         t0 = time.monotonic()
         copy_state = load_json(COPY_POLL_STATE_FILE, {})
         copy_state = copy_state if isinstance(copy_state, dict) else {}
@@ -13330,15 +13485,10 @@ class LiveCopyCore:
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
             if not hot:  # the in-cycle poll (no copy thread) also checkpoints the de-dup sets, as before
-                with RUNTIME_STATE_LOCK:
-                    if runtime_state_unreadable():  # SEED-FIX-B: never overwrite corrupt state from this writer
-                        log_error("copy_poll_state", RuntimeError("runtime state unreadable: dedupe checkpoint skipped"))
-                    else:
-                        state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
-                        state_update = state_update if isinstance(state_update, dict) else {}
-                        state_update["last_copy_poll_ms"] = next_cursor
-                        state_update.update(self.dedupe.export())
-                        atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+                def checkpoint_copy(state_update: Dict[str, Any]) -> None:
+                    state_update["last_copy_poll_ms"] = next_cursor
+                    state_update.update(self.dedupe.export())
+                self.state_writer.commit_state(checkpoint_copy)
             summary.last_copy_poll_age_ms = 0
             self._copy_last = stats
             return stats
@@ -13383,6 +13533,9 @@ class LiveCopyCore:
                 else list(self.wallets))
 
     def run_cycle(self, use_source_csv: bool = True, poll_live: bool = False, poll_copy: bool = False, reconcile_exchange: bool = False) -> CycleSummary:
+        if runtime_state_unreadable():
+            raise RuntimeError("STATE_UNREADABLE: refusing ingress or writes with corrupt runtime state")
+        validate_runtime_state(load_json_strict(CORE_RUNTIME_STATE_FILE, {}))
         # HOT_CONFIG_RELOAD_WINAGENT: reload live_config/wallet_gate each cycle so UI/control changes affect a running core.
         try:
             self.cfg = ConfigManager()
@@ -13522,7 +13675,9 @@ class LiveCopyCore:
             fills: List[LeaderFill] = []
             fills.extend(self.ws.drain())
             if use_source_csv:
-                since = 0
+                since = {normalise_wallet(w): copy_cutoff_ms(
+                    w, self.dedupe.wallet_enabled_ms.get(normalise_wallet(w), 0), self.dedupe.live_start_ms)
+                    for w in self.wallets}
                 fills.extend(self.ingestor.read_from_csv(self.source_csv, self.wallets, since_ms=since))
             _cursor_updates: Optional[Dict[str, int]] = None
             if poll_live and self._leader_poll_due():
@@ -13532,10 +13687,13 @@ class LiveCopyCore:
                 _state_bad = self._runtime_state_unreadable()  # SEED-FIX-B HIGH2: unreadable state -> no poll, no write
                 if _state_bad:
                     poll_status = "STATE_UNREADABLE"  # SEED-FIX-B: the poll status must not claim POLL_OK here
+                    summary.poll_loop_status = poll_status
                     log_error("leader_poll_state", RuntimeError("runtime state unreadable: leader poll skipped, nothing written"))
                 _zok, _zgen = self._zero_auth_read()  # SEED-FIX-B: explicit zero authorization (ZERO_AUTH.json)
                 if not _zok:
                     _state_bad = True  # corrupt marker is fatal for the poll: never treated as empty
+                    poll_status = "ZERO_AUTH_UNREADABLE"
+                    summary.poll_loop_status = poll_status
                     log_error("zero_auth", RuntimeError("ZERO_AUTH.json unreadable: leader poll skipped, nothing written"))
                 _pool_wallets = [] if _state_bad else [w for w in self.poll_wallets() if self.cfg.wallet_mode(w) != "OFF"]
                 _seeded_now: set = set()
@@ -13560,8 +13718,13 @@ class LiveCopyCore:
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
                     if _cursor <= 0:
-                        # RECOVERY: a missing cursor on non-empty state replays as before, from enabled_at.
-                        _start = max(0, self.cfg.enabled_at_ms(w) - POLL_OVERLAP_MS)
+                        # Recovery remains bounded by the shared cutoff when no durable cursor exists.
+                        _cutoff = copy_cutoff_ms(w, self.cfg.enabled_at_ms(w), self.dedupe.live_start_ms)
+                        if _cutoff <= 0:
+                            _missing_state.add(w)
+                            poll_status = "STATE_MISSING"
+                            continue
+                        _start = max(0, _cutoff - POLL_OVERLAP_MS)
                     else:
                         _start = _cursor - LEADER_POLL_OVERLAP_MS
                     if _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
@@ -13655,10 +13818,7 @@ class LiveCopyCore:
             if _cursor_updates is not None and not _state_bad:
                 # Persist the cursor only after this cycle's fills are queued or handled.
                 try:
-                  with RUNTIME_STATE_LOCK:
-                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    if not isinstance(_cs, dict):
-                        _cs = {}
+                  def persist_cursor(_cs: Dict[str, Any]) -> None:
                     _ec = _cs.get("last_leader_poll_cursor_ms")
                     if not isinstance(_ec, dict):
                         _ec = {}
@@ -13673,7 +13833,7 @@ class LiveCopyCore:
                     _cs["last_leader_poll_cursor_ms"] = _ec
                     _cs["last_leader_poll_status"] = poll_status
                     _cs["last_leader_poll_status_ms"] = now
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
+                  self.state_writer.commit_state(persist_cursor)
                 except Exception as _ce:
                     log_error("leader_poll_cursor", _ce)
                 summary.poll_loop_status = poll_status
