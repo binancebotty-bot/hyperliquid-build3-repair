@@ -10570,6 +10570,7 @@ class LiveCopyCore:
         lags: List[int] = []
         lock_wait_ms = 0
         deferred = 0
+        deferred_cursor_ms = 0
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills:
             try:
                 update_xyz_position_state_from_fills(copy_fills, "copy_account_poll")
@@ -10614,6 +10615,7 @@ class LiveCopyCore:
                                        or self.matcher._fresh_sent_row_for_oid(oid) is not None)
                 if not known and now_ms - fill_ms < COPY_FILL_UNKNOWN_OID_GRACE_MS:
                     deferred += 1  # its send row is not written yet: the next read owns it by order id
+                    deferred_cursor_ms = min(deferred_cursor_ms or fill_ms, fill_ms)
                     continue
                 ready.append((raw_copy, copy_id, oid, fill_ms))
             # one lock acquisition per batch of new fills (each would otherwise queue behind the send workers
@@ -10639,7 +10641,7 @@ class LiveCopyCore:
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
-            next_cursor = copy_resume_ms or poll_end_ms
+            next_cursor = min(copy_resume_ms or poll_end_ms, deferred_cursor_ms or poll_end_ms)
             refresh_interval_ms = int(float(os.getenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "5")) * 1000)
             last_snapshot_refresh_ms = int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0))
             snapshot_ms = 0
