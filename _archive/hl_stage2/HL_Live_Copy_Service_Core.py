@@ -11659,6 +11659,8 @@ class LiveCopyCore:
         if not self.dedupe.live_start_ms:
             self.dedupe.live_start_ms = utc_now_ms()
             with RUNTIME_STATE_LOCK:  # persist now: a restart before any cycle write must keep this cutover
+                if runtime_state_unreadable():  # SEED-FIX-B: fail loud at startup, never overwrite corrupt state
+                    raise RuntimeError("STATE_UNREADABLE: refusing to start over corrupt runtime state; fix or move the file")
                 _rt = load_json(CORE_RUNTIME_STATE_FILE, {})
                 _rt = _rt if isinstance(_rt, dict) else {}
                 _rt["live_start_ms"] = self.dedupe.live_start_ms
@@ -12006,8 +12008,16 @@ class LiveCopyCore:
             v = json.loads(p.read_text(encoding="utf-8-sig"))
         except Exception:
             return False, None
-        gen = str(v.get("generation_id") or "").strip() if isinstance(v, dict) else ""
-        return (bool(gen), gen or None)
+        if not isinstance(v, dict):
+            return False, None
+        gen = v.get("generation_id")
+        # SEED-FIX-B shape check: a stale or malformed marker must not accept any string
+        ok = (isinstance(gen, str) and 8 <= len(gen) <= 128
+              and all(ch.isalnum() or ch in "-_." for ch in gen)
+              and isinstance(v.get("written_at_ms"), int) and not isinstance(v.get("written_at_ms"), bool)
+              and v.get("written_at_ms") > 0
+              and v.get("procedure") == "zero-restart")
+        return (bool(ok), gen if ok else None)
 
     def _seed_pristine(self, wallets: List[str], now: int, gen: str) -> bool:
         """SEED-FIX-B: commit the zero-start cutoff for these leaders, and mark the authorization generation consumed,
@@ -13321,11 +13331,14 @@ class LiveCopyCore:
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
             if not hot:  # the in-cycle poll (no copy thread) also checkpoints the de-dup sets, as before
                 with RUNTIME_STATE_LOCK:
-                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    state_update = state_update if isinstance(state_update, dict) else {}
-                    state_update["last_copy_poll_ms"] = next_cursor
-                    state_update.update(self.dedupe.export())
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+                    if runtime_state_unreadable():  # SEED-FIX-B: never overwrite corrupt state from this writer
+                        log_error("copy_poll_state", RuntimeError("runtime state unreadable: dedupe checkpoint skipped"))
+                    else:
+                        state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
+                        state_update = state_update if isinstance(state_update, dict) else {}
+                        state_update["last_copy_poll_ms"] = next_cursor
+                        state_update.update(self.dedupe.export())
+                        atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             summary.last_copy_poll_age_ms = 0
             self._copy_last = stats
             return stats

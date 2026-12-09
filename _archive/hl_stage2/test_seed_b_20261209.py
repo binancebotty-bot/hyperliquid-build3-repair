@@ -121,6 +121,7 @@ def zero(c, gen, raw=None):
     if raw is not None:
         p.write_bytes(raw)
     else:
+        gen = gen if gen and len(gen) >= 8 else (gen or "") + "-zerogen"
         p.write_text(json.dumps({"generation_id": gen, "written_at_ms": int(time.time() * 1000),
                                  "procedure": "zero-restart"}), encoding="utf-8")
     return p
@@ -233,6 +234,17 @@ def scenario_extra(name):
         emit("CONSUMED_SURVIVES_REAL_WRITERS_NOT_REUSED",
              consumed_after_writes == "gen-CONSUMED-1" and not calls2 and persisted_cursor(c) == 0,
              "consumed_after_writes=%s second_calls=%d cursor_after=%s" % (consumed_after_writes, len(calls2), persisted_cursor(c)))
+    elif name == "BADSHAPE":
+        # A marker with the wrong shape (short id, wrong procedure) is fatal for the poll: nothing read or written.
+        bad = json.dumps({"generation_id": "x", "written_at_ms": 1, "procedure": "manual"}).encode()
+        zero(c, None, raw=bad)
+        core, calls = build(c, now, tmp, with_cursor_ms=None)
+        zero(c, None, raw=bad)
+        core.run_cycle(use_source_csv=False, poll_live=True)
+        drain(core)
+        after = c.CORE_RUNTIME_STATE_FILE.parent.joinpath("ZERO_AUTH.json").read_bytes()
+        emit("BADSHAPE_MARKER_REJECTED_NO_READ", not calls and after == bad and persisted_cursor(c) == 0,
+             "calls=%d cursor=%s" % (len(calls), persisted_cursor(c)))
     elif name == "BADMARK":
         # A corrupt ZERO_AUTH.json is fatal for the poll: never treated as empty, nothing read, nothing written.
         bad = b"{broken"
@@ -278,13 +290,13 @@ def scenario_extra(name):
 def main():
     if "--scenario" in sys.argv:
         arg = sys.argv[sys.argv.index("--scenario") + 1]
-        if arg in ("N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK"):
+        if arg in ("N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK", "BADSHAPE"):
             scenario_extra(arg)
         else:
             scenario(arg)
         return 0
     results = []
-    for name in ("P1", "P2", "R3", "N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK"):
+    for name in ("P1", "P2", "R3", "N9", "CORRUPT", "RESTART", "NOMARK", "CONSUMED", "BADMARK", "BADSHAPE"):
         p = subprocess.run([sys.executable, "-u", __file__, "--scenario", name],
                            capture_output=True, text=True, timeout=600)
         lines = [ln for ln in (p.stdout or "").splitlines() if ln.startswith("RESULT::")]
