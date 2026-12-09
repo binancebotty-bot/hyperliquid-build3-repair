@@ -148,12 +148,15 @@ def _cycle_telemetry() -> Dict[str, Any]:
     started = _CYCLE_STARTED_MONO
     last_ms = _CYCLE_MS_RECENT[-1] if _CYCLE_MS_RECENT else 0
     budget_ms = int(fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0) * 1000)
+    in_progress_ms = int(max(0.0, (time.monotonic() - started) * 1000)) if started is not None else 0
+    # a cycle that is STILL running past the budget is already over budget; reporting the previous fast cycle
+    # here would describe a slow engine as healthy
     return {
         "cycle_in_progress": started is not None,
-        "cycle_in_progress_ms": int(max(0.0, (time.monotonic() - started) * 1000)) if started is not None else 0,
+        "cycle_in_progress_ms": in_progress_ms,
         "last_cycle_ms": last_ms,
         "last_cycle_completed_at_ms": _CYCLE_LAST_COMPLETED_MS,
-        "cycle_over_budget": bool(last_ms and last_ms > budget_ms),
+        "cycle_over_budget": bool((last_ms and last_ms > budget_ms) or in_progress_ms > budget_ms),
         "cycle_budget_ms": budget_ms,
     }
 
@@ -3037,6 +3040,7 @@ _LIVE_INTEGRITY_WRITER = _LatestStatusWriteWorker("live-integrity-status")
 
 def _drain_status_write_workers() -> None:
     """Drain all status writers against one shared deadline; safe to repeat at shutdown."""
+    stop_all_heartbeats()
     with _STATUS_WRITE_SHUTDOWN_LOCK:
         deadline = time.monotonic() + _STATUS_WRITE_SHUTDOWN_TIMEOUT_SEC
         with _STATUS_WRITE_WORKERS_LOCK:
@@ -11365,6 +11369,18 @@ class ExchangeReconciler:
         return "LEDGER_EXCHANGE_NET_MISMATCH" if mismatch else "EXCHANGE_MANUAL_NET_MATCH"
 
 
+_HEARTBEATS: List["ServiceStateWriter"] = []
+
+
+def stop_all_heartbeats() -> None:
+    """Stop every heartbeat before the process stops describing an engine it no longer runs."""
+    for writer in list(_HEARTBEATS):
+        try:
+            writer.stop_heartbeat()
+        except Exception:
+            pass
+
+
 class ServiceStateWriter:
     @staticmethod
     def active_exit_guard_state(sender: "SenderGateway", now_ms: int) -> Dict[str, Any]:
@@ -11393,6 +11409,8 @@ class ServiceStateWriter:
         self._hb_interval = 5.0
         self._hb_last: Optional[Tuple[Any, Any, Any]] = None
         self._hb_lock = threading.Lock()
+        self._hb_integrity_interval = max(1.0, fnum(os.getenv("HL_LIVE_INTEGRITY_HEARTBEAT_SEC"), 30.0))
+        self._hb_next_integrity = 0.0
 
     def start_heartbeat(self, interval_sec: float = 5.0) -> None:
         """Publish the status documents on their own timer, independent of the cycle.
@@ -11408,6 +11426,8 @@ class ServiceStateWriter:
             self._hb_stop.clear()
             self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="live-status-heartbeat", daemon=True)
             thread = self._hb_thread
+            _HEARTBEATS.append(self)
+        atexit.register(self.stop_heartbeat)  # F3: never leave it publishing after shutdown
         thread.start()
 
     def stop_heartbeat(self) -> None:
@@ -11420,10 +11440,12 @@ class ServiceStateWriter:
                 if last is not None:
                     self._worker.submit(self._write_now, last[0], last[1], last[2])
                 try:
-                    _LIVE_INTEGRITY_WRITER.submit(
-                        write_live_integrity_status,
-                        fnum(os.getenv("HL_LIVE_INTEGRITY_MIN_INTERVAL_SEC"), 5.0),
-                    )
+                    # the integrity builder scans the append-only files, so it runs on a slower clock than the
+                    # heartbeat: a 200 s cycle must not trigger 40 full rebuilds against itself
+                    _now = time.monotonic()
+                    if _now >= self._hb_next_integrity:
+                        self._hb_next_integrity = _now + self._hb_integrity_interval
+                        _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0)
                 except Exception as exc:
                     self.report_failure(exc)
             except Exception as exc:
@@ -15563,8 +15585,7 @@ def main() -> None:
             core.ws.enabled = True
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
-        if args.loop:
-            core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
+        core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
