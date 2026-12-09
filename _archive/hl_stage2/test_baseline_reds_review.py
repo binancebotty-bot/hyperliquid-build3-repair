@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -388,3 +389,106 @@ def test_windows_api_exception_holds_claim_and_logs(monkeypatch, tmp_path):
     assert not c._stale_claim_released(marker, "unknown-api", None)
     assert marker.exists()
     assert errors and errors[0][0] == "pid_liveness_unknown"
+
+
+class ClaimAudit:
+    def append_live_fill(self, row):
+        pass
+
+    def append_reconciliation(self, *args, **kwargs):
+        pass
+
+
+def make_claim_world(monkeypatch, tmp_path, copy_id):
+    monkeypatch.setattr(c, "AUDIT_DIR", tmp_path)
+    for name in ("LIVE_FILLS_CSV", "ORDER_INTENTS_CSV", "SEND_ATTEMPTS_CSV", "RECONCILIATION_CSV"):
+        monkeypatch.setattr(c, name, tmp_path / (name.lower() + ".csv"))
+    ledger = c.ManualLedger(path=tmp_path / "ledger.json")
+    matcher = c.CopyFillMatcher(ledger, ClaimAudit())
+    dedupe = c.DedupeStore()
+    matcher.on_complete = dedupe.confirm_copy
+    matcher.on_retry = getattr(dedupe, "release_copy", lambda fill_id: (
+        dedupe.processed_copy.discard(fill_id), dedupe._pending_copy.discard(fill_id)))
+    fill = c.LeaderFill("leader-fill", WALLET, "BTC", "BUY", 100.0, 1.0, NOW, "TEST", 0, {})
+    intent = c.Intent("intent-1", fill, "BUY", 1.0, 100.0, "ON", "fixed", "ENTRY_ALLOWED", "ENTRY",
+                      ledger.sleeve_id(WALLET, "BTC"), "", "FLAT", 0.0, 0.0, False, False)
+    copy_fill = {"hash": copy_id, "tid": 1, "intent_id": "intent-1", "coin": "BTC", "side": "BUY",
+                 "price": 100.0, "size": 0.25, "timestamp_ms": NOW}
+    dedupe.copy_account_baseline_set = True
+    core = c.LiveCopyCore.__new__(c.LiveCopyCore)
+    core.ledger = ledger
+    core.audit = matcher.audit
+    core.dedupe = dedupe
+    core.matcher = matcher
+    core.intents_by_id = {intent.intent_id: intent}
+    core.copy_ingestor = SimpleNamespace(
+        poll_copy_account_fills=lambda *args, **kwargs: ([copy_fill], "COPY_ACCOUNT_POLLED"))
+    core.reconciler = SimpleNamespace(fetch_snapshot=lambda: ({}, "SNAPSHOT_UNAVAILABLE"),
+                                      audit_orphan_attribution=lambda _snapshot: None)
+    core._copy_poll_lock = threading.Lock()
+    core._send_lock = threading.RLock()
+    core._copy_ingest_lock = threading.RLock()
+    core._snapshot_lock = threading.Lock()
+    core._last_copy_sweep = 0.0
+    core._copy_last = {}
+    monkeypatch.setattr(c, "copy_cursor_ms", lambda: 0)
+    monkeypatch.setattr(c, "COPY_POLL_STATE_FILE", tmp_path / "copy-poll.json")
+    monkeypatch.setattr(c, "CORE_RUNTIME_STATE_FILE", tmp_path / "core-runtime.json")
+    monkeypatch.setattr(c, "update_xyz_position_state_from_fills", lambda *_args: None)
+    return core, dedupe, ledger, copy_fill
+
+
+def test_transient_copy_claim_storage_error_retries_and_books_once(monkeypatch, tmp_path):
+    core, dedupe, ledger, copy_fill = make_claim_world(monkeypatch, tmp_path, "storage-retry")
+    copy_id = core.matcher.copy_fill_id(copy_fill)
+    real_open = c.os.open
+    failed = False
+
+    def fail_claim_once(path, flags, *args, **kwargs):
+        nonlocal failed
+        if not failed and "copy_fill_claims" in str(path):
+            failed = True
+            raise OSError("transient claim storage failure")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(c.os, "open", fail_claim_once)
+    first = core.copy_poll_once()
+    assert first["status"] == "COPY_ACCOUNT_POLLED"
+    assert copy_id not in dedupe.export()["processed_copy_fill_ids"]
+    assert copy_id not in dedupe._pending_copy
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == 0.0
+    assert c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"] >= NOW
+
+    core.copy_poll_once()
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
+    assert c.claim_copy_fill_process_marker(copy_id) is False
+    duplicate = core.copy_poll_once()
+    assert duplicate["matched"] == 0
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
+
+
+def test_live_uncertain_copy_claim_retries_and_books_once(monkeypatch, tmp_path):
+    core, dedupe, ledger, copy_fill = make_claim_world(monkeypatch, tmp_path, "live-retry")
+    copy_id = core.matcher.copy_fill_id(copy_fill)
+    marker_dir = tmp_path / "copy_fill_claims"
+    marker_dir.mkdir()
+    marker = marker_dir / (c._safe_marker_name(copy_id) + ".claim")
+    marker.write_text(f"copy_fill_id={copy_id}\r\npid={os.getpid()}\r\n", encoding="utf-8")
+    with c._INFLIGHT_CLAIMS_LOCK:
+        c._INFLIGHT_CLAIMS.add(copy_id)
+    first = core.copy_poll_once()
+    assert first["status"] == "COPY_ACCOUNT_POLLED"
+    assert copy_id not in dedupe.export()["processed_copy_fill_ids"]
+    assert copy_id not in dedupe._pending_copy
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == 0.0
+    assert c.load_json(c.COPY_POLL_STATE_FILE, {})["last_copy_poll_ms"] >= NOW
+
+    with c._INFLIGHT_CLAIMS_LOCK:
+        c._INFLIGHT_CLAIMS.discard(copy_id)
+    marker.unlink()
+    core.copy_poll_once()
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
+    assert c.claim_copy_fill_process_marker(copy_id) is False
+    duplicate = core.copy_poll_once()
+    assert duplicate["matched"] == 0
+    assert ledger.sleeve(WALLET, "BTC")["signed_size"] == pytest.approx(0.25)
