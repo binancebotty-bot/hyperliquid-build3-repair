@@ -134,12 +134,16 @@ def main() -> None:
         gw4 = gateway(cancels4, cancel_error=True)
         led4 = c.ManualLedger(path=tmp / "led4.json")
         led4.sleeve(LEADER, "BTC")["signed_size"] = 1.0
-        gw4._standing_closes[sid] = standing_row()
-        new_wire4, _ = send_path_close(gw4, led4, fill("SELL"), wire_size=1.0)
+        failed_cancel_row = standing_row()
+        gw4._standing_closes[sid] = failed_cancel_row
+        c.atomic_write_json(c.STANDING_CLOSES_FILE, {sid: failed_cancel_row})
+        new_wire4, _ = send_path_close(gw4, led4, fill("SELL"), wire_size=1.5)
         kept = gw4._standing_closes.get(sid, {})
+        persisted = c.load_json(c.STANDING_CLOSES_FILE, {}) or {}
         check("C4_FAILED_CANCEL_KEPT_AND_REMAINDER_RESERVED",
-              sid in gw4._standing_closes and not kept.get("withdrawing") and new_wire4 is not None and new_wire4 <= 0.0 + 1e-9,
-              f"wire={new_wire4} kept={sorted(kept)}")
+              sid in gw4._standing_closes and kept == failed_cancel_row and persisted.get(sid) == failed_cancel_row
+              and new_wire4 == 0.5,
+              f"wire={new_wire4} kept_fields={sorted(kept)} persisted={sid in persisted}")
 
         # ---- C5: restart: the persisted standing close is loaded and resolved once by the send path ------
         cancels5 = []
