@@ -4106,14 +4106,15 @@ class ManualLedger:
             max_age_ms = int(fnum(os.getenv("HL_LIVE_CLOSE_RESERVATION_MAX_SEC"), 300)) * 1000
             expired = False
             for expired_id, reservation in list(res.items()):
-                if int(fnum(reservation.get("ts_ms"), now_ms)) < now_ms - max_age_ms:
+                if not reservation.get("hold") and int(fnum(reservation.get("ts_ms"), now_ms)) < now_ms - max_age_ms:
                     res.pop(expired_id)
                     log_error("close_reservation_expired", RuntimeError(
                         f"RED: close {expired_id} for {reservation.get('sleeve', '')} unbooked after expiry; released"))
                     expired = True
             if available <= POSITION_EPSILON:
                 for stale_id, reservation in list(res.items()):
-                    if reservation.get("sleeve") == sleeve_id and stale_id != intent_id:
+                    if (reservation.get("sleeve") == sleeve_id and stale_id != intent_id
+                            and not reservation.get("hold")):
                         res.pop(stale_id)
                         expired = True
             taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
@@ -4136,6 +4137,8 @@ class ManualLedger:
             row["booked"] += booked
             if hold:
                 row["hold"] = True
+            elif final_size is not None:
+                row.pop("hold", None)
             if final_size is not None and not row.get("hold"):
                 row["size"] = min(row["size"], final_size)
             if row["size"] - row["booked"] <= POSITION_EPSILON:
@@ -5261,8 +5264,16 @@ class PendingCloseLedger:
 def _settles_close_reservation(send: Callable) -> Callable:
     """Settle reservations only when the exchange can no longer fill the close."""
     def wrapper(self, intent, timing=None):
-        # An exception out of send leaves the reservation held, to expire on age: no exchange evidence.
-        ok, status, result = send(self, intent, timing)
+        try:
+            ok, status, result = send(self, intent, timing)
+        except Exception:
+            settle = getattr(getattr(self, "ledger", None), "settle_close", None)
+            if settle is not None:
+                settle(intent.intent_id, hold=True)
+            raise
+        if isinstance(result, dict) and result.get("exchange_called"):
+            result["settlement_evidence"] = SenderGateway._settlement_evidence(
+                status, result.get("oid"), result.get("exchange_response"))
         try:
             return ok, status, result
         finally:
@@ -5271,30 +5282,48 @@ def _settles_close_reservation(send: Callable) -> Callable:
                 pass
             elif not isinstance(result, dict) or not result.get("exchange_called"):
                 settle(intent.intent_id, final_size=0.0)
+            elif result.get("recovery_live"):
+                settle(intent.intent_id, hold=True)
             elif status == "ORDER_REJECTED":
                 evidence = result.get("settlement_evidence")
                 if (isinstance(evidence, dict) and evidence.get("terminal_reject")
                         and evidence.get("no_fill_proved")
                         and not (result.get("oid") and evidence.get("oid_accepted"))):
                     settle(intent.intent_id, final_size=0.0)
+                else:
+                    settle(intent.intent_id, hold=True)
             elif status == "ORDER_FILLED":
                 filled = SenderGateway._filled_size(result.get("exchange_response"))
-                if filled > 0:
-                    settle(intent.intent_id, final_size=filled)
+                settle(intent.intent_id, final_size=filled) if filled > 0 else settle(intent.intent_id, hold=True)
+            elif status == "ORDER_RESTING":
+                settle(intent.intent_id, hold=True)
             elif status in {"EXCHANGE_ERROR", "ORDER_UNKNOWN"}:
                 oid = str(result.get("oid") or "").strip()
                 status_reader = getattr(self, "_close_reservation_order_status", None)
                 if oid and callable(status_reader):
                     try:
                         order_status = status_reader(oid)
-                        if order_status.get("state") in {"absent", "filled"}:
+                        if order_status.get("state") == "filled":
                             filled = max(
                                 fnum(order_status.get("filled_size")),
                                 SenderGateway._filled_size(result.get("exchange_response")),
                             )
-                            settle(intent.intent_id, final_size=max(0.0, filled))
+                            settle(intent.intent_id, final_size=filled)
+                        elif order_status.get("state") == "absent" and order_status.get("no_fill_proved"):
+                            filled = max(
+                                fnum(order_status.get("filled_size")),
+                                SenderGateway._filled_size(result.get("exchange_response")),
+                            )
+                            settle(intent.intent_id, final_size=filled)
+                        else:
+                            settle(intent.intent_id, hold=True)
                     except Exception as exc:
                         log_error("close_reservation_status", exc)
+                        settle(intent.intent_id, hold=True)
+                else:
+                    settle(intent.intent_id, hold=True)
+            else:
+                settle(intent.intent_id, hold=True)
     return wrapper
 
 
@@ -6730,11 +6759,11 @@ class SenderGateway:
         order = ((response.get("data") or {}).get("order") or {}).get("order")
         if not isinstance(order, dict):
             if str((response.get("data") or {}).get("status") or "").strip().lower() == "unknownoid":
-                return {"state": "absent", "filled_size": 0.0}
+                return self._close_order_absence_all_scopes(oid)
             raise RuntimeError("close order status record missing")
         order_state = str(order.get("status") or "").strip().lower()
         if order_state in {"unknownoid", "unknown oid"}:
-            return {"state": "absent", "filled_size": 0.0}
+            return self._close_order_absence_all_scopes(oid)
         if order_state in {"open", "resting"}:
             orig_size = abs(fnum(order.get("origSz"), 0.0))
             remaining = abs(fnum(order.get("sz"), 0.0))
@@ -6745,8 +6774,31 @@ class SenderGateway:
             orig_size = abs(fnum(order.get("origSz"), 0.0))
             remaining = abs(fnum(order.get("sz"), 0.0))
             filled = max(0.0, orig_size - remaining)
-            return {"state": "filled" if order_state == "filled" else "absent", "filled_size": filled}
+            return {
+                "state": "filled" if order_state == "filled" else "absent",
+                "filled_size": filled,
+                "no_fill_proved": order_state != "filled",
+            }
         raise RuntimeError(f"unrecognized close order status: {order_state or 'missing'}")
+
+    def _close_order_absence_all_scopes(self, oid: str) -> Dict[str, Any]:
+        """Unknown OIDs are releasable only after every follower DEX scope is readable and clear."""
+        dexes = _follower_dex_names()
+        if dexes is None:
+            raise RuntimeError("cannot prove close order absent across DEX scopes")
+        scopes = [""] + sorted(dexes)
+        results = _XNET.post_many(
+            OPEN_ORDERS_FETCHER,
+            [{"type": "openOrders", "user": USER_WALLET, **({"dex": dex} if dex else {})} for dex in scopes],
+            HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        if len(results) != len(scopes):
+            raise RuntimeError("incomplete all-scope open-orders response")
+        for dex, result in zip(scopes, results):
+            if not (isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), list)):
+                raise RuntimeError(f"open-orders read failed in DEX scope {dex!r}")
+            if any(isinstance(row, dict) and str(row.get("oid")) == str(oid) for row in result["data"]):
+                return {"state": "open", "filled_size": 0.0}
+        return {"state": "absent", "filled_size": 0.0, "no_fill_proved": True}
 
 
     def _queue_exit_recovery_if_needed(
@@ -6760,9 +6812,11 @@ class SenderGateway:
         parsed_error: str,
         remainder: Optional[float] = None,
         sz_dec: Optional[int] = None,
-    ) -> None:
-        if not self.ledger or not intent.reduce_only_intended or self._exit_recovery_exists(intent):
-            return
+    ) -> bool:
+        if not self.ledger or not intent.reduce_only_intended:
+            return False
+        if self._exit_recovery_exists(intent):
+            return True
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
         close_size = min(abs(wallet_pos), abs(wire_size), abs(intent.copy_size))
@@ -6797,7 +6851,7 @@ class SenderGateway:
                     "EXIT_RECOVERY", "STANDING_CLOSE_NOT_PLACED", leader_wallet=intent.fill.leader_wallet,
                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                     action="NO_STANDING_CLOSE", terminal_state="STANDING_CLOSE_NOT_PLACED", engine_can_send="False", notes=_skip)
-                return
+                return False
             close_size = _sz
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
@@ -6808,6 +6862,7 @@ class SenderGateway:
                 getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
             self._recovery_intent_ids.add(intent.intent_id)
             if ok and oid and status == "ORDER_RESTING":
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
                 with self._resting_lock:
                     self._standing_closes[intent.sleeve_id] = {
                         "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": close_size,
@@ -6834,6 +6889,7 @@ class SenderGateway:
                 exchange_order_id=oid,
                 notes=f"{notes}; recovery_status={status}; recovery_error={error}; recovery_response={json.dumps(recovery_response, default=str)}",
             )
+            return status != "ORDER_REJECTED"
         except Exception as exc:
             getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
             self.audit.append_reconciliation(
@@ -6847,6 +6903,7 @@ class SenderGateway:
                 terminal_state="EXIT_RECOVERY_QUEUE_FAILED",
                 notes=f"{notes}; recovery_error={repr(exc)}; original_ioc_response={json.dumps(response, default=str)}",
             )
+            return True
 
     def _entry_add_rate_limit_recovery(
         self,
@@ -8331,6 +8388,7 @@ class SenderGateway:
                 timing["close_to_target_size"] = f"{wire_size}->{close_size_planned}"
                 wire_size = close_size_planned
         netting_note = ""
+        recovery_live = False
         gtc_px = limit_px if rest_now else 0.0  # a resting limit is in flight: never re-send it after an exception
         # T1a: write the pending_send row (with the cloid) before the one physical call, then replace it below
         cloid = str(timing.get("send_cloid") or generate_cloid(intent.intent_id))
@@ -8347,6 +8405,8 @@ class SenderGateway:
                 "reject_category": "AUDIT_WRITE_FAILED", "terminal_state": "AUDIT_WRITE_FAILED",
                 "operator_action": "CHECK_DISK_AND_AUDIT_FILES", "timing": timing,
             }
+        if closing_now and self.ledger:
+            self.ledger.settle_close(intent.intent_id, hold=True)
         timing["pending_send_done_ms"] = utc_now_ms()
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
@@ -8403,7 +8463,7 @@ class SenderGateway:
                         notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
                               f"follower mid and position mark unavailable; last_error={parsed_error}; last_limit={limit_px}")
                     close_recovery_audited = True
-                    self._queue_exit_recovery_if_needed(
+                    recovery_live = self._queue_exit_recovery_if_needed(
                         exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
                     break
                 close_attempts += 1
@@ -8534,13 +8594,15 @@ class SenderGateway:
                 self._settle_owed_drain(intent, timing, filled)
                 left = self._floor_wire_size(round(wire_size - filled, 10), sz_dec) if filled > 0 else 0.0
                 if left > 0:
-                    self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response,
-                                                        f"close part-filled {filled} of {wire_size}", remainder=left, sz_dec=sz_dec)
+                    recovery_live = self._queue_exit_recovery_if_needed(
+                        exchange, sdk_coin, intent, limit_px, wire_size, response,
+                        f"close part-filled {filled} of {wire_size}", remainder=left, sz_dec=sz_dec)
             return ok, status, {
                 "exchange_response": response, "oid": oid,
                 "limit_px": limit_px, "wire_size": wire_size, "copy_notional": wire_notional,
                 "exchange_called": True, "error": parsed_error, "timing": timing,
                 "reject_category": reject_category,
+                "recovery_live": recovery_live,
                 "reduce_only_sent": use_reduce_only,
                 **({"notes": netting_note} if netting_note else {}),
             }
@@ -9740,6 +9802,23 @@ class SenderGateway:
         except Exception:
             pass
         return False, "ORDER_UNKNOWN", "", ""
+
+    @staticmethod
+    def _settlement_evidence(status: str, oid: str, response: Any) -> Dict[str, bool]:
+        """Derive settlement facts only from the exchange's terminal status payload."""
+        accepted = bool(str(oid or "").strip())
+        rejected = False
+        if status == "ORDER_REJECTED" and isinstance(response, dict):
+            body = response.get("response")
+            data = body.get("data") if isinstance(body, dict) else None
+            statuses = data.get("statuses", []) if isinstance(data, dict) else []
+            rejected = (str(response.get("status") or "").lower() == "err"
+                        or any(isinstance(row, dict) and bool(row.get("error")) for row in statuses))
+        return {
+            "terminal_reject": rejected and not accepted,
+            "no_fill_proved": rejected and not accepted,
+            "oid_accepted": accepted,
+        }
 
     def _append_real_attempt(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
         delta = ManualLedger.signed_delta(intent.copy_side, intent.copy_size)

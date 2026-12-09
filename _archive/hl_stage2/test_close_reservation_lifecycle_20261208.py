@@ -112,11 +112,13 @@ def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
         return
     raise AssertionError("malformed status was read as absent")
 
-def test_unknown_with_order_absent_releases_reservation(tmp_path):
+def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
-    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {"state": "absent", "filled_size": 0.0})
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {
+        "state": "absent", "filled_size": 0.0, "no_fill_proved": True
+    })
 
     assert "intent" not in ledger._close_reserved()
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
@@ -157,7 +159,7 @@ def test_unknown_status_read_failure_keeps_reservation(tmp_path):
     assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
-def test_dead_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
+def test_set003_proven_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     fill = c.LeaderFill("open", "wallet", "BTC", "BUY", 100.0, SIZE, c.utc_now_ms(), "TEST", raw={"dir": "Open Long"})
     opening = c.Intent(
@@ -170,6 +172,8 @@ def test_dead_unknown_reservation_does_not_cap_nonflat_close(tmp_path):
     assert ledger.sleeve("wallet", "BTC")["signed_size"] == SIZE
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     result = {"oid": "42", "exchange_called": True, "exchange_response": {}}
-    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {"state": "absent", "filled_size": 0.0})
+    _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), lambda _oid: {
+        "state": "absent", "filled_size": 0.0, "no_fill_proved": True
+    })
 
     assert ledger.reserve_close(SLEEVE, "real-close", SIZE, SIZE) == SIZE
