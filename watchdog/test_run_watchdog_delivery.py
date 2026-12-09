@@ -162,3 +162,22 @@ def test_distinct_send_rows_are_observed_as_distinct_faults():
     assert len(alerts) == 2
     assert "intent-a" in alerts[0]
     assert "intent-b" in alerts[1]
+
+
+def test_distinct_close_retry_rows_keep_distinct_fault_identities():
+    from engine_watchdog import check_close_retry
+
+    rows = [
+        {
+            "intent_id": intent_id,
+            "terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED",
+            "ts": "2026-12-08T17:00:00+00:00",
+        }
+        for intent_id in ("close-a", "close-b")
+    ]
+
+    alerts = check_close_retry(rows, NOW)
+
+    assert len(alerts) == 2
+    assert "close-a" in alerts[0]
+    assert "close-b" in alerts[1]
