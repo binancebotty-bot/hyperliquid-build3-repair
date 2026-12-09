@@ -1609,6 +1609,8 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
             with prof(f"append:{path.name}"), path.open("a", newline="", encoding="utf-8") as f:
                 written = f.write(buf.getvalue())
                 f.flush()
+                if path.name == "physical_send_attempts.csv":
+                    os.fsync(f.fileno())
             if written != len(buf.getvalue()):  # a short write stores fewer bytes and does NOT raise
                 raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} bytes")
         except OSError as exc:
@@ -5267,7 +5269,8 @@ class SenderGateway:
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
-                     cloid: Optional[str] = None, lifecycle: str = "ENTRY") -> Any:
+                     cloid: Optional[str] = None, lifecycle: str = "ENTRY",
+                     intent: Optional[Intent] = None) -> Any:
         """The ONE physical exchange order call. Every order (IOC, IOC retry, rate-limit recovery,
         exit recovery) is serialised and paced here."""
         # Only the time slot is serialised (pacing, and a distinct signing nonce per order): the exchange calls of
@@ -5280,16 +5283,65 @@ class SenderGateway:
             time.sleep(min(5.0, delay_ms / 1000.0))
         if timing is not None and started_key:
             timing[started_key] = utc_now_ms()
-        order_kwargs: Dict[str, Any] = {"reduce_only": reduce_only}
-        sdk_cloid = _sdk_cloid(cloid) if cloid else None  # T1a: SDK Cloid so the order is findable after a crash
-        if sdk_cloid is not None and _exchange_accepts_cloid(exchange):
-            order_kwargs["cloid"] = sdk_cloid
-        send_mode = self.cfg.send_mode_now()
-        if send_mode == "OFF":
-            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
-        if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
-            raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
-        response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+        def check_mode() -> None:
+            send_mode = self.cfg.send_mode_now()
+            if send_mode == "OFF":
+                raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+            if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
+                raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
+
+        check_mode()
+        physical_id = os.urandom(16).hex()
+        cloid = cloid or ("0x" + physical_id)
+        sdk_cloid = _sdk_cloid(cloid)
+        path = SEND_ATTEMPTS_CSV.with_name("physical_send_attempts.csv")
+        intent_id = getattr(intent, "intent_id", "")
+        fill = getattr(intent, "fill", None)
+        parent = (timing or {}).get("send_attempt_id") or (generate_attempt_id(intent_id) if intent_id else "")
+        row = {
+            "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
+            "attempt_id": physical_id, "intent_id": intent_id,
+            "leader_wallet": getattr(fill, "leader_wallet", ""), "leader_fill_id": getattr(fill, "leader_fill_id", ""),
+            "coin": getattr(fill, "coin", sdk_coin), "side": "BUY" if is_buy else "SELL",
+            "order_type": "PHYSICAL_" + tif.upper(), "limit_price": limit_px,
+            "copy_size": size, "copy_notional": abs(size * limit_px), "reduce_only_sent": str(bool(reduce_only)),
+            "sleeve_id": getattr(intent, "sleeve_id", ""), "position_id": getattr(intent, "position_id", ""),
+            "wallet_position_before": getattr(intent, "wallet_position_before", ""),
+            "coin_net_before": getattr(intent, "coin_net_before", ""), "cloid": cloid,
+            "notes": f"parent_attempt_id={parent}; lifecycle={lifecycle}; sdk_coin={sdk_coin}",
+            "status": "pending_send", "terminal_state": "PENDING_SEND",
+        }
+        if sdk_cloid is None or not _exchange_accepts_cloid(exchange):
+            state = "SEND_NOT_ATTEMPTED_CLOID_UNSUPPORTED"
+            append_csv(path, SEND_ATTEMPT_FIELDS, dict(row, status=state, terminal_state=state))
+            raise RuntimeError(state)
+        append_csv(path, SEND_ATTEMPT_FIELDS, row)  # must succeed BEFORE the physical call
+
+        def finish(state: str, oid: str = "", reply: Any = None) -> None:
+            try:
+                append_csv(path, SEND_ATTEMPT_FIELDS, dict(
+                    row, created_at=utc_now_iso(), created_at_ms=utc_now_ms(), status=state,
+                    terminal_state=state, exchange_order_id=oid, exchange_response=json.dumps(reply, default=str)))
+            except Exception as exc:
+                # Never hide an accepted response or retry because a final journal write failed.
+                # The durable pending row remains unresolved and must be reconciled.
+                log_error("physical_send_journal_final", exc)
+
+        try:
+            check_mode()  # OFF/CLOSE can change while the journal is being written
+        except Exception:
+            finish("SEND_NOT_ATTEMPTED")
+            raise
+        try:
+            response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}},
+                                      reduce_only=reduce_only, cloid=sdk_cloid)
+        except Exception:
+            finish("ORDER_UNKNOWN")  # transport failure is never proof of absence
+            raise
+        _, state, oid, _ = SenderGateway._parse_hl_response(response)
+        if state in {"ORDER_FILLED", "ORDER_RESTING"} and not oid:
+            state = "ORDER_UNKNOWN"
+        finish(state, oid, response)
         self._note_sender_key_rejection(response)
         return response
 
@@ -6704,7 +6756,7 @@ class SenderGateway:
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, lifecycle=classify_send_lifecycle(intent))
+                                                  limit_px, "Gtc", _ro, lifecycle=classify_send_lifecycle(intent), intent=intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
                 getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
@@ -6841,7 +6893,7 @@ class SenderGateway:
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
-                                                  lifecycle=lifecycle)
+                                                  lifecycle=lifecycle, intent=intent)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -7799,7 +7851,10 @@ class SenderGateway:
         timing.setdefault("send_real_started_ms", utc_now_ms())
         # T1a: one deterministic attempt_id + cloid for this send; the pending row and the final update share them
         timing.setdefault("send_attempt_id", generate_attempt_id(intent.intent_id))
-        timing.setdefault("send_cloid", generate_cloid(intent.intent_id))
+        if self._is_close_intent(intent):
+            timing["send_cloid"] = "0x" + os.urandom(16).hex()
+        else:
+            timing.setdefault("send_cloid", generate_cloid(intent.intent_id))
         timing["symbol_resolve_started_ms"] = utc_now_ms()
         resolved = self._resolve_coin(intent.fill.coin)
         timing["symbol_resolve_finished_ms"] = utc_now_ms()
@@ -8253,7 +8308,7 @@ class SenderGateway:
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid, lifecycle=lifecycle)
+                                         cloid=cloid, lifecycle=lifecycle, intent=intent)
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
@@ -8319,7 +8374,7 @@ class SenderGateway:
                 timing["close_ioc_retry_started_ms"] = utc_now_ms()
                 retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
                                                    retry_px, "Ioc", use_reduce_only, timing,
-                                                   "close_ioc_retry_exchange_started_ms", lifecycle=lifecycle)
+                                                   "close_ioc_retry_exchange_started_ms", lifecycle=lifecycle, intent=intent)
                 timing["close_ioc_retry_finished_ms"] = utc_now_ms()
                 response = retry_response
                 limit_px = retry_px
@@ -8348,7 +8403,7 @@ class SenderGateway:
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False, lifecycle=lifecycle)
+                                                           retry_px, "Ioc", False, lifecycle=lifecycle, intent=intent)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
                         if retry_ok:
@@ -8374,7 +8429,7 @@ class SenderGateway:
                     gtc_px = rest_px
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
                                                       "Gtc", False, timing, "missed_entry_limit_started_ms",
-                                                      lifecycle=lifecycle)
+                                                      lifecycle=lifecycle, intent=intent)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -8392,7 +8447,7 @@ class SenderGateway:
                         first_error = parsed_error
                         timing["netting_close_retry_started_ms"] = utc_now_ms()
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
-                                                     "Ioc", False, lifecycle=lifecycle)
+                                                     "Ioc", False, lifecycle=lifecycle, intent=intent)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
                         self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
