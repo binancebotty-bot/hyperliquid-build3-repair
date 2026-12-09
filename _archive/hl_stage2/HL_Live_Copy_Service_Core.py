@@ -140,6 +140,57 @@ _CYCLE_STARTED_MONO = None  # set while a cycle runs; the heartbeat reads it
 _CYCLE_LAST_COMPLETED_MS = 0  # wall clock of the last completed cycle
 
 
+def seed_leader_cursors_if_pristine(cfg: Any, dedupe: Any, state_path: Optional[Path] = None,
+                                   now_ms: Optional[int] = None) -> Dict[str, int]:
+    """On a pristine zero only: anchor every enabled leader cursor at NOW.
+
+    A zeroed state has no cursor, and the poll would otherwise start each leader at its config enabled_at_ms - a
+    wall-clock stamp from days earlier that survives the zero. That walks the whole leader history (measured: 8000
+    fills on the first poll, ~12k trace events, a 199 s cycle) and, worse, a stale enabled_at would let the
+    pre_enable guard treat the last 24 h of leader opens as post-enable and copy them.
+
+    On a normal restart or crash recovery the durable cursors exist and are returned untouched: any-age replay from
+    the saved cursor is preserved. Returns the seeded map, or {} when nothing was seeded.
+    """
+    path = Path(state_path) if state_path is not None else CORE_RUNTIME_STATE_FILE
+    now = int(now_ms if now_ms is not None else utc_now_ms())
+    rt = load_json(path, {})
+    existing = rt.get("last_leader_poll_cursor_ms") if isinstance(rt, dict) else None
+    if isinstance(existing, dict) and existing:
+        return {}  # restart / crash recovery: never reseed, replay from the durable cursor
+    try:
+        wallets = [w for w in cfg.wallets() if cfg.wallet_enabled(w) and cfg.wallet_mode(w) != "OFF"]
+    except Exception:
+        return {}
+    if not wallets:
+        return {}
+    seeded = {normalise_wallet(w): now for w in wallets}
+    base = rt if isinstance(rt, dict) else {}
+    base["last_leader_poll_cursor_ms"] = dict(seeded)
+    base["cursor_seeded_at_ms"] = now
+    base["cursor_seed_reason"] = "PRISTINE_ZERO_NO_CURSOR"
+    atomic_write_json(path, base)
+    try:
+        dedupe.set_enable_times(seeded)
+    except Exception:
+        pass
+    try:
+        cfg_path = getattr(cfg, "config_path", None)
+        if cfg_path:
+            cfg_doc = load_json(cfg_path, {})
+            if isinstance(cfg_doc, dict):
+                ws = cfg_doc.get("wallets")
+                if isinstance(ws, dict):
+                    for w in seeded:
+                        rec = ws.get(w)
+                        if isinstance(rec, dict):
+                            rec["enabled_at_ms"] = now
+                    atomic_write_json(cfg_path, cfg_doc)
+    except Exception:
+        pass  # the cursor seed already closed the history walk; a config write failure is reported, not fatal
+    return seeded
+
+
 def _cycle_telemetry() -> Dict[str, Any]:
     """Truthful in-progress and last-completed cycle telemetry for the heartbeat.
 
@@ -15565,6 +15616,9 @@ def main() -> None:
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
         if args.loop:
             core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
+            _seeded = seed_leader_cursors_if_pristine(core.cfg, core.dedupe)
+            if _seeded:
+                log_error("cursor_seed", RuntimeError(f"pristine start: {len(_seeded)} leader cursors anchored at now"))
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
