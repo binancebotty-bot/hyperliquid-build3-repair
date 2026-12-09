@@ -22,6 +22,7 @@ import argparse
 import atexit
 import concurrent.futures
 import csv
+import errno
 
 # Audit rows can hold fields over the 128 KB csv default (Q22 classifier, Q23 engine startup both died on it).
 csv.field_size_limit(2**31 - 1)
@@ -3595,33 +3596,54 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         import ctypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_process = kernel32.OpenProcess
-        open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
-        open_process.restype = ctypes.c_void_p
-        get_exit_code = kernel32.GetExitCodeProcess
-        get_exit_code.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
-        get_exit_code.restype = ctypes.c_int
-        close_handle = kernel32.CloseHandle
-        close_handle.argtypes = (ctypes.c_void_p,)
-        close_handle.restype = ctypes.c_int
-        handle = open_process(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5  # Access denied still proves the process exists
+        handle = None
+        close_handle = None
         try:
-            exit_code = ctypes.c_ulong()
-            if not get_exit_code(handle, ctypes.byref(exit_code)):
-                return True  # inability to inspect must not steal a possibly live claim
-            return exit_code.value == 259  # STILL_ACTIVE
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            open_process.restype = ctypes.c_void_p
+            wait_for_single_object = kernel32.WaitForSingleObject
+            wait_for_single_object.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+            wait_for_single_object.restype = ctypes.c_ulong
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (ctypes.c_void_p,)
+            close_handle.restype = ctypes.c_int
+            handle = open_process(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:  # ERROR_INVALID_PARAMETER: the PID is positively absent
+                    return False
+                if error != 5:  # ERROR_ACCESS_DENIED proves a process exists; other errors are unknown
+                    log_error("pid_liveness_unknown", OSError(error, "OpenProcess failed"))
+                return True
+            wait = wait_for_single_object(handle, 0)
+            if wait == 0:  # WAIT_OBJECT_0: the process is terminated
+                return False
+            if wait == 0x102:  # WAIT_TIMEOUT: the process is still running
+                return True
+            error = ctypes.get_last_error()
+            log_error("pid_liveness_unknown", OSError(error, f"WaitForSingleObject returned {wait}"))
+            return True
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return True
         finally:
-            close_handle(handle)
+            if handle and close_handle is not None:
+                try:
+                    close_handle(handle)
+                except Exception as exc:
+                    log_error("pid_handle_close_failed", exc)
     try:
         os.kill(pid, 0)
         return True
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        log_error("pid_liveness_unknown", exc)
+        return True
 
 
 def commit_copy_fill_process_marker(copy_fill_id: str) -> None:
@@ -9337,7 +9359,7 @@ class SenderGateway:
         return out
 
     def _release_intent(self, wallet: str, coin: str, side: str, amount: float, mid: float, now: int) -> "Intent":
-        """One reduce-only EXIT for a parked balance (copy side as recorded: BUY closes a short)."""
+        """One EXIT intent for a parked balance (copy side as recorded: BUY closes a short)."""
         fill = LeaderFill(f"pending_release:{wallet}:{coin}:{now}", wallet, coin, side, mid, amount, now, "PENDING_RELEASE")
         sleeve = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0)
         return Intent(f"pending_release:{wallet}:{coin}:{now}", fill, side, amount, amount * mid, "ON", "fixed", "EXIT_ALLOWED",

@@ -5,8 +5,9 @@ The branch's own test injects `send=`, so it never proves the sweep reaches the 
 sweep is called with no send argument, so it uses self.send_if_allowed, and only the innermost
 physical order call (_place_order) is replaced by a recorder that returns a filled response.
 
-Proves: the four parked rows each reach the exchange once, closing-side, reduce-only, at least the
-parked amount, never beyond the sleeve; balances zeroed and the once-per-row marker persisted.
+Proves: the four parked rows each pass the credential and SDK client path and reach the exchange
+once as closing intents, at least the parked amount and never beyond the sleeve; balances zeroed
+and the once-per-row marker persisted. The existing C5 close wire may be non-reduce-only.
 """
 import os
 import sys
@@ -19,8 +20,22 @@ os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexist
                    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet",
                    "HL_LIVE_HL_PRIVATE_KEY": "mock-sender-configured"})
 import HL_Live_Copy_Service_Core as c
-c.HLAccount = object
-c.HLExchange = object
+
+
+class SDKAccount:
+    @staticmethod
+    def from_key(private_key):
+        return object()
+
+
+class SDKExchange:
+    def __init__(self, account, **kwargs):
+        self.session = None
+        self.info = None
+
+
+c.HLAccount = SDKAccount
+c.HLExchange = SDKExchange
 
 R = []
 
@@ -75,7 +90,6 @@ def world():
     g._load_asset_universe_snapshot()
     g._ensure_margin_mode = lambda *a, **k: None
     g.sender_key_invalid = False
-    g._get_exchange_client = lambda *a, **k: object()
     g.cfg.send_mode_now = lambda: "ON"
     g.cfg.master_switch_now = lambda: True
     return g
