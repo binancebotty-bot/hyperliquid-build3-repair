@@ -4828,13 +4828,13 @@ class IntentBuilder:
         except Exception:
             return False
 
-    def build_all(self, fill: LeaderFill) -> List[Intent]:
+    def build_all(self, fill: LeaderFill, entry_block_reason: str = "") -> List[Intent]:
         raw = fill.raw or {}
         leader_start = _parse_leader_start(raw.get("startPosition"))
         signed_delta = self.ledger.signed_delta(fill.side, fill.size)
         if (not math.isfinite(leader_start) or abs(leader_start) <= POSITION_EPSILON
                 or leader_start * signed_delta >= 0 or abs(signed_delta) <= abs(leader_start) + POSITION_EPSILON):
-            return [self.build(fill)]
+            return [self.build(fill, entry_block_reason)]
         close_size = abs(leader_start)
         open_size = abs(signed_delta) - close_size
         close_fill = replace(
@@ -4850,24 +4850,35 @@ class IntentBuilder:
         previous_size = sleeve.get("signed_size", 0.0)
         sleeve["signed_size"] = 0.0
         try:
-            open_intent = self.build(open_fill)
+            open_intent = self.build(open_fill, entry_block_reason)
         finally:
             sleeve["signed_size"] = previous_size
         return [close_intent, open_intent]
 
-    def build(self, fill: LeaderFill) -> Intent:
+    def build(self, fill: LeaderFill, entry_block_reason: str = "") -> Intent:
         wallet = fill.leader_wallet
         coin = fill.coin
         wallet_mode = self.cfg.wallet_mode(wallet)
         copy_mode = self.cfg.copy_mode(wallet)
-        copy_notional = self._copy_notional(wallet, fill)
-        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
-        close_size_fallback = False
-        unproven_start = False
         sleeve_id = self.ledger.sleeve_id(wallet, coin)
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
+        if entry_block_reason == "COPY_POLL_STALE" and lifecycle in {"ENTRY", "ADD"}:
+            return Intent(
+                intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                wallet_mode=wallet_mode, copy_mode=copy_mode, decision="SEND_BLOCKED_RISK",
+                reason=entry_block_reason, sleeve_id=sleeve_id, position_id="",
+                position_direction_before=direction_before, wallet_position_before=before,
+                coin_net_before=self.ledger.coin_net(coin), reduce_only_intended=False,
+                reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                notes=f"lifecycle={lifecycle};blocked_before_sizing=true",
+            )
+        copy_notional = self._copy_notional(wallet, fill)
+        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
+        close_size_fallback = False
+        unproven_start = False
         if lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
             if raw_start is None:
@@ -12643,7 +12654,7 @@ class LiveCopyCore:
                 return False, "DEDUPED", None
             self.dedupe.processed.update(merged_ids)
             with prof("send_lock:intent_build"):
-                intents = self.intent_builder.build_all(fill)  # build order: flip closes precede replacement entries
+                intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
             if self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
@@ -13355,10 +13366,10 @@ class LiveCopyCore:
             if (not _block and bval(os.getenv("HL_LIVE_WS_ENABLED"), False)
                     and ws_health.get("ws_summary", {}).get("worst_health_grade") == "DEGRADED"):
                 _block = "WS_FEED_STALE"
-            # Gate 2: copy poll stale — only fires after at least one successful poll
+            # Gate 2: missing or stale scoped copy truth blocks new exposure.
             if not _block:
                 _copy_block_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-                if last_copy_poll_ms > 0 and summary.last_copy_poll_age_ms > _copy_block_ms:
+                if not last_copy_poll_ms or summary.last_copy_poll_age_ms > _copy_block_ms:
                     _block = "COPY_POLL_STALE"
             # Gate 3: previous-cycle integrity shows stale unreconciled filled sends
             if (not _block

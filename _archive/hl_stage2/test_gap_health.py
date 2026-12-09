@@ -365,6 +365,120 @@ def test_health_002_fresh_follower_truth_does_not_block_sizing(tmp_path, monkeyp
     ), f"HEALTH-002: fresh truth must not raise COPY_POLL_STALE; got {reason!r}"
 
 
+def test_health_002_stale_scoped_truth_blocks_entry_and_add_before_sizing_without_cap(
+    tmp_path, monkeypatch
+):
+    """Stale scoped follower truth blocks ENTRY/ADD before sizing even with caps off."""
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
+    monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "1")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    engine.atomic_write_json(
+        engine.CORE_RUNTIME_STATE_FILE,
+        {"last_copy_poll_ms": engine.utc_now_ms() - 5000},
+    )
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    core = _new_core()
+    sizing_calls = []
+    monkeypatch.setattr(core.intent_builder, "_order_value_px", lambda fill: fill.price)
+    original_copy_notional = core.intent_builder._copy_notional
+
+    def count_sizing(*args, **kwargs):
+        sizing_calls.append(1)
+        return original_copy_notional(*args, **kwargs)
+
+    monkeypatch.setattr(core.intent_builder, "_copy_notional", count_sizing)
+    try:
+        core.run_cycle(
+            use_source_csv=False,
+            poll_live=False,
+            poll_copy=False,
+            reconcile_exchange=False,
+        )
+        reason = core._entry_sends_blocked_reason
+        monkeypatch.setattr(core.intent_builder.cfg, "is_symbol_allowed", lambda coin: (True, ""))
+        monkeypatch.setattr(core.intent_builder.cfg, "liquidity_block", lambda coin: (True, ""))
+        intents = []
+        for cap in ("missing", "disabled"):
+            if cap == "missing":
+                core.intent_builder.cfg.global_controls.pop("max_order_notional_usd", None)
+            else:
+                core.intent_builder.cfg.global_controls["max_order_notional_usd"] = 0
+            for lifecycle in ("ENTRY", "ADD"):
+                if lifecycle == "ADD":
+                    core.intent_builder.ledger.sleeve(wallet, "BTC")["signed_size"] = 0.5
+                fill = engine.LeaderFill(
+                    f"health-002-stale-before-sizing-{cap}-{lifecycle.lower()}", wallet, "BTC", "BUY", 100.0, 1.0,
+                    engine.utc_now_ms(), "WS_CAPTURED",
+                )
+                _, _, intent = core._process_leader_fill(fill, entry_block_reason=reason)
+                intents.append(intent)
+    finally:
+        core.stop()
+
+    assert reason == "COPY_POLL_STALE", reason
+    assert all(intent.decision == "SEND_BLOCKED_RISK" for intent in intents), [
+        intent.decision for intent in intents
+    ]
+    assert all("stale" in intent.reason.lower() for intent in intents), [
+        intent.reason for intent in intents
+    ]
+    assert sizing_calls == [], "stale scoped truth must be checked before copy sizing"
+
+
+def test_health_002_missing_scoped_truth_fails_closed(tmp_path, monkeypatch):
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_WS_ENABLED", "0")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {})
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    core = _new_core()
+    try:
+        core.run_cycle(
+            use_source_csv=False,
+            poll_live=False,
+            poll_copy=False,
+            reconcile_exchange=False,
+        )
+        reason = core._entry_sends_blocked_reason
+    finally:
+        core.stop()
+
+    assert reason == "COPY_POLL_STALE", (
+        f"HEALTH-002: missing scoped follower truth must fail closed; got {reason!r}"
+    )
+
+
+def test_health_002_stale_truth_does_not_block_reduce_or_exit(tmp_path):
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    core.intent_builder.ledger.sleeve(wallet, "BTC")["signed_size"] = 1.0
+    try:
+        reduced = core.intent_builder.build(
+            engine.LeaderFill(
+                "health-002-stale-reduce", wallet, "BTC", "SELL", 100.0, 0.25,
+                engine.utc_now_ms(), "WS_CAPTURED", raw={"startPosition": 1.0},
+            ),
+            "COPY_POLL_STALE",
+        )
+        exited = core.intent_builder.build(
+            engine.LeaderFill(
+                "health-002-stale-exit", wallet, "BTC", "SELL", 100.0, 1.0,
+                engine.utc_now_ms(), "WS_CAPTURED", raw={"startPosition": 1.0},
+            ),
+            "COPY_POLL_STALE",
+        )
+    finally:
+        core.stop()
+
+    assert reduced.decision == "EXIT_ALLOWED", reduced.decision
+    assert exited.decision == "EXIT_ALLOWED", exited.decision
+
+
 # --------------------------------------------------------------------------- #
 # HEALTH-004 — local failure isolation
 # --------------------------------------------------------------------------- #
@@ -385,7 +499,10 @@ def test_health_004_one_bad_wallet_api_response_blocks_only_that_key(
     wallet_b = "0x" + "b" * 40
     _write_config([wallet_a, wallet_b])
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {})
-    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {})
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": engine.utc_now_ms()},
+    )
 
     class _Ingestor:
         def poll_hyperliquid_fills(self, wallet, start_ms, end_ms=None):
