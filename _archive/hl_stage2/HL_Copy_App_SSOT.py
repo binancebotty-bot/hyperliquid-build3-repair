@@ -1517,6 +1517,12 @@ def _engine_alert() -> str:
                 f"({st.get('sender_key_invalid')}). Fix the key in the {FOLLOWER_NETWORK} settings and restart the engine.")
     if st.get("entry_sends_blocked_reason"):
         return f"NEW ENTRIES PAUSED: {st.get('entry_sends_blocked_reason')} (exits still run)"
+    integrity = load_json(LIVE_COPY_INTEGRITY_STATUS_FILE, {})
+    reasons = integrity.get("reasons") if isinstance(integrity, dict) else []
+    unreadable = [str(reason) for reason in (reasons or [])
+                  if str(reason).startswith("24H_NOTIONAL_UNREADABLE for ")]
+    if unreadable:
+        return "UNREADABLE: " + "; ".join(unreadable)
     return ""
 
 

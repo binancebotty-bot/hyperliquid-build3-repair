@@ -2851,6 +2851,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"stale append-only audit proof files: {','.join(audit_proof_stale)}")
     if ownership_gate_blocks:
         reasons.append("ownership gate terminal blocks present; sends safely suppressed")
+    with _DAY_NOTIONAL_ALERT_LOCK:
+        unreadable_notional_coins = sorted(_DAY_NOTIONAL_UNREADABLE_ALERTED)
+    for coin in unreadable_notional_coins:
+        reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; opens/adds safely suppressed")
     if exchange_manual_mismatches:
         reasons.append("exchange/manual position mismatch requires assignment or repair")
     if risk == "RED":
