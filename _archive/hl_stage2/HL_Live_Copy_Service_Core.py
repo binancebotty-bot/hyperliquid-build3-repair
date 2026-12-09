@@ -192,7 +192,7 @@ DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -
 _DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
 _DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
 _DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
-DAY_NOTIONAL_TTL_MS = 60_000
+DAY_NOTIONAL_TTL_MS = 3_600_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
 _FOLLOWER_MIDS: Dict[str, Any] = {"px": {}, "ms": 0}
@@ -275,7 +275,7 @@ def effective_symbol_blocklist(gc: Any) -> List[str]:
     return [str(x).strip().upper() for x in raw] if isinstance(raw, list) else []
 
 
-DAY_NOTIONAL_STALE_MS = 300_000  # a cached 24h volume older than this reads as unreadable (opens fail closed)
+DAY_NOTIONAL_STALE_MS = 3_900_000  # a cached 24h volume older than this reads as unreadable (opens fail closed)
 _DAY_NOTIONAL_LOCK = threading.Lock()
 _DAY_NOTIONAL_THREAD: Optional[threading.Thread] = None
 
