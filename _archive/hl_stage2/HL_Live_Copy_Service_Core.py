@@ -304,13 +304,26 @@ def _fetch_day_notional_vals() -> Dict[str, float]:
     return vals
 
 
+def _refresh_day_notional_once() -> None:
+    vals = _fetch_day_notional_vals()
+    if not vals:
+        return
+    with _DAY_NOTIONAL_LOCK:
+        _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = utc_now_ms(), vals
+    with _DAY_NOTIONAL_ALERT_LOCK:
+        for coin, value in vals.items():
+            try:
+                readable = value is not None and not (float(value) < 0)
+            except (TypeError, ValueError, OverflowError):
+                readable = False
+            if readable:
+                _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(canonical_coin_key(coin))
+
+
 def _day_notional_refresher() -> None:
     while True:
         try:
-            vals = _fetch_day_notional_vals()
-            if vals:
-                with _DAY_NOTIONAL_LOCK:
-                    _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = utc_now_ms(), vals
+            _refresh_day_notional_once()
         except Exception:
             pass  # keep the last good read; once it is older than DAY_NOTIONAL_STALE_MS, opens fail closed
         time.sleep(DAY_NOTIONAL_TTL_MS / 1000.0)

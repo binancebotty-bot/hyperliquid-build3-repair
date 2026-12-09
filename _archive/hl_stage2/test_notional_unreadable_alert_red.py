@@ -76,3 +76,14 @@ def test_unreadable_open_add_is_named_in_integrity_and_banner(monkeypatch, tmp_p
     assert core.day_notional_usd("BTC") == 1
     assert "BTC" not in core._DAY_NOTIONAL_UNREADABLE_ALERTED
     assert not any("24H_NOTIONAL_UNREADABLE" in r for r in core.build_live_integrity_status()["reasons"])
+
+
+def test_successful_background_refresh_clears_unreadable_latch_without_fill_lookup(monkeypatch):
+    monkeypatch.setattr(core, "DAY_VOLUME_FETCHER", lambda: {"BTC": 123.0})
+    core._DAY_NOTIONAL_UNREADABLE_ALERTED.add("BTC")
+    try:
+        core._refresh_day_notional_once()
+        assert core._DAY_NOTIONAL_CACHE["vals"]["BTC"] == 123.0
+        assert "BTC" not in core._DAY_NOTIONAL_UNREADABLE_ALERTED
+    finally:
+        core._DAY_NOTIONAL_UNREADABLE_ALERTED.discard("BTC")
