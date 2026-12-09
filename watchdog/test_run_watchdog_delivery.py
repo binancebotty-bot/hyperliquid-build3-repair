@@ -30,6 +30,8 @@ def _audit(tmp_path, *, stale=True, rows=()):
 
 def _run_main(monkeypatch, audit, env_file, sender=_USE_DEFAULT_SENDER, *, cycles=1):
     sleeps = 0
+    # Launcher contract tests cover this guard; delivery tests use temporary audit paths.
+    monkeypatch.setattr(run_watchdog, "validate_current_runtime", lambda *_: None)
     frozen_time = SimpleNamespace(
         datetime=type("FrozenDateTime", (), {"now": staticmethod(lambda _tz: NOW)}),
         timezone=dt.timezone,
