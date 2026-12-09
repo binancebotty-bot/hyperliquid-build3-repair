@@ -3408,6 +3408,9 @@ def _build_live_wallet_rows(
         last_fill_d = perf.get("last_actual_fill", {})
         _account_only = False  # per-wallet P&L now comes from the engine's own ledger sleeves
         mode_label = "Exiting" if retired and _w_open_coins else ("Live" if (mode == "LIVE" and service_eligible) else ("Close-only" if (mode == "CLO" and service_eligible) else "Off"))
+        has_position = bool(_w_open_coins or open_positions)
+        if not ((not retired and service_eligible and mode in {"LIVE", "CLO"}) or has_position):
+            continue
 
         rows.append({
             "wallet": wallet,
