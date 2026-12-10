@@ -38,7 +38,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="restingclose_"))
-    os.environ.update({"HL_LIVE_LIQ_PARITY": "0", "HL_LIVE_AUDIT_DIR": str(tmp), "HL_LEADER_NETWORK": "mainnet",
+    os.environ.update({"HL_LIVE_LIQ_PARITY": "0", "HL_LIVE_AUDIT_DIR": str(tmp), "HL_LEADER_NETWORK": "testnet",
                        "HL_FOLLOWER_NETWORK": "testnet", "HL_LIVE_ENV_FILE": str(tmp / "none.env"),
                        "HL_LIVE_SCOPE_SWEEP_THREAD": "0", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"})
     import requests
@@ -214,6 +214,7 @@ def main() -> None:
 
     # ---- durable close withdrawal: pending, retry, race and terminal -------------------------------
     def durable_case(tag):
+        c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
         lg = c.ManualLedger(path=tmp / f"durable_{tag}.json")
         sleeve = lg.sleeve(LEADER, "BTC")
         sleeve["signed_size"], sleeve["position_id"] = 1.0, "POS-A"
@@ -300,6 +301,68 @@ def main() -> None:
           and any(row.get("terminal_state") == "STANDING_CLOSE_WITHDRAWN" for row in terminal_rows),
           f"calls={len(terminal_calls)} live={sidt in gt._standing_closes} disk={sidt in terminal_disk} "
           f"terminals={[row.get('terminal_state') for row in terminal_rows]}")
+
+    # ---- D5/D6: pending close marker survives the guard and exchange-open-order prune ----------------------
+    gg, _, sidg = durable_case("guard-pending")
+    pending_guard_row = standing_row()
+    pending_guard_row.update({"withdraw_pending": True, "withdraw_pending_fill_id": "guard-fill",
+                              "sleeve_signed": 0.5, "sleeve_tol": 0.0})
+    gg._standing_closes[sidg] = pending_guard_row
+    gg._standing_guard_ms = 0
+    gg._fresh_exchange_net = lambda coin: -1.0
+    guard_calls = []
+    gg._cancel_order = lambda *args: guard_calls.append("cancel") or {"response": {"data": {"statuses": ["success"]}}}
+    c.os.environ["HL_LIVE_STANDING_GUARD_SEC"] = "0"
+    c.os.environ["HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"] = "3600"
+    gg.guard_standing_closes()
+    check("D5_GUARD_PRESERVES_PENDING_WITHDRAWAL",
+          not guard_calls and gg._standing_closes.get(sidg, {}).get("withdraw_pending") is True,
+          f"calls={guard_calls} live={gg._standing_closes.get(sidg)}")
+
+    gp2, _, sidp2 = durable_case("prune-pending")
+    pending_prune_row = standing_row(placed_ms=1)
+    pending_prune_row.update({"withdraw_pending": True, "withdraw_pending_fill_id": "prune-fill"})
+    gp2._standing_closes[sidp2] = pending_prune_row
+    original_post_many = c._XNET.post_many
+    c._XNET.post_many = lambda *args, **kwargs: [{"ok": True, "data": []}]
+    try:
+        gp2.prune_standing_closes()
+    finally:
+        c._XNET.post_many = original_post_many
+    check("D6_PRUNE_PRESERVES_PENDING_WITHDRAWAL",
+          gp2._standing_closes.get(sidp2, {}).get("withdraw_pending") is True,
+          f"live={gp2._standing_closes.get(sidp2)}")
+
+    # ---- D7: retry scheduling returns while the retry worker is still running ------------------------------
+    gb, _, sidb = durable_case("background-retry")
+    gb._standing_closes[sidb]["withdraw_pending"] = True
+    retry_entered, retry_release, retry_finished, callback_finished = (
+        threading.Event(), threading.Event(), threading.Event(), threading.Event())
+    callback_rows, callback_threads = [], []
+    def blocked_retry():
+        retry_entered.set()
+        retry_release.wait(2.0)
+        retry_finished.set()
+        return [{"oid": "801"}]
+    gb.retry_pending_withdrawals = blocked_retry
+    def on_retried(rows):
+        callback_rows.extend(rows)
+        callback_threads.append(threading.get_ident())
+        callback_finished.set()
+    queue_retry = getattr(gb, "queue_pending_withdrawal_retry", None)
+    scheduled = queue_retry(on_retried) if callable(queue_retry) else False
+    entered = retry_entered.wait(1.0)
+    duplicate_not_started = callable(queue_retry) and not queue_retry()
+    returned_while_running = scheduled and entered and not retry_finished.is_set() and duplicate_not_started
+    retry_release.set()
+    retry_thread = getattr(gb, "_pending_withdrawal_retry_thread", None)
+    if retry_thread is not None:
+        retry_thread.join(3.0)
+    check("D7_PENDING_WITHDRAWAL_RETRY_QUEUED_IN_BACKGROUND",
+          returned_while_running and retry_finished.is_set() and callback_finished.is_set()
+          and callback_rows == [{"oid": "801"}] and callback_threads != [threading.get_ident()]
+          and retry_thread is not None and not retry_thread.is_alive(),
+          f"scheduled={scheduled} entered={entered} finished={retry_finished.is_set()} callback={callback_rows}")
 
     failed = [n for n, ok in RESULTS if not ok]
     print("RESULT::SUMMARY_%d_OF_%d_PASS" % (len(RESULTS) - len(failed), len(RESULTS)))

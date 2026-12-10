@@ -5316,6 +5316,8 @@ class SenderGateway:
         self._asset_snapshot_loaded: bool = False
         self._suppress_unknown_asset_persist: bool = False
         self._exchange_order_lock = threading.Lock()
+        self._pending_withdrawal_retry_lock = threading.Lock()
+        self._pending_withdrawal_retry_thread: Optional[threading.Thread] = None
         self.sender_key_invalid: str = ""  # set by a definite exchange rejection of the signing key; stops all sending
         self._resting_entries: Dict[str, Dict[str, Any]] = load_json(RESTING_ENTRY_ORDERS_FILE, {}) or {}
         for _row in self._resting_entries.values():
@@ -5935,7 +5937,7 @@ class SenderGateway:
             return 0
         self._standing_guard_ms = now
         with self._resting_lock:
-            rows = {k: dict(v) for k, v in self._standing_closes.items()}
+            rows = {k: dict(v) for k, v in self._standing_closes.items() if not v.get("withdraw_pending")}
         cancelled = 0
         reads: Dict[str, Optional[float]] = {}  # one account read per coin per round
         max_age = int(max(0.0, fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0)) * 1000)
@@ -5943,6 +5945,11 @@ class SenderGateway:
             try:
                 why = ""
                 coin, size = str(row.get("coin") or ""), fnum(row.get("size"), 0.0)
+                with self._resting_lock:
+                    live = self._standing_closes.get(sleeve_id)
+                    if (live is None or str(live.get("oid")) != str(row.get("oid"))
+                            or live.get("withdraw_pending")):
+                        continue
                 delta = ManualLedger.signed_delta(str(row.get("side") or ""), size)
                 if now - int(fnum(row.get("placed_ms"), 0)) > max_age:
                     why = "older than the maximum age"
@@ -5969,6 +5976,11 @@ class SenderGateway:
                 # an aged reduce-only close is only pulled when its replacement can be sent at once
                 if why == "older than the maximum age" and row.get("reduce_only") and not self.cfg.master_switch_now():
                     continue
+                with self._resting_lock:
+                    live = self._standing_closes.get(sleeve_id)
+                    if (live is None or str(live.get("oid")) != str(row.get("oid"))
+                            or live.get("withdraw_pending")):
+                        continue
                 exchange, sdk_coin = self._exchange_client_for_coin(coin)
                 response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
                 statuses = (response or {}).get("response", {}).get("data", {}).get("statuses", []) if isinstance(response, dict) else []
@@ -6090,7 +6102,7 @@ class SenderGateway:
                 oid = str(row.get("oid") or "")
                 if dex in read_ok:
                     live["exchange_open_confirmed"] = bool(oid and oid in open_oids)
-                    if (not live["exchange_open_confirmed"]
+                    if (not live.get("withdraw_pending") and not live["exchange_open_confirmed"]
                             and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
                         self._standing_closes.pop(sleeve_id, None)
                 else:
@@ -6301,6 +6313,29 @@ class SenderGateway:
         if standing:
             self._withdraw_standing_closes(standing, None)
         return withdrawn
+
+    def queue_pending_withdrawal_retry(self, on_withdrawn: Optional[Callable[[List[Dict[str, Any]]], None]] = None) -> bool:
+        """Retry pending withdrawals off-cycle; only one retry worker may run at a time."""
+        with self._pending_withdrawal_retry_lock:
+            if self._pending_withdrawal_retry_thread is not None and self._pending_withdrawal_retry_thread.is_alive():
+                return False
+            with self._resting_lock:
+                if not (any(r.get("withdraw_pending") for r in self._resting_entries.values())
+                        or any(r.get("withdraw_pending") for r in self._standing_closes.values())):
+                    return False
+
+            def run() -> None:
+                try:
+                    withdrawn = self.retry_pending_withdrawals()
+                    if withdrawn and on_withdrawn is not None:
+                        on_withdrawn(withdrawn)
+                except Exception as exc:
+                    log_error("retry_pending_withdrawals", exc)
+
+            worker = threading.Thread(target=run, name="pending-withdrawal-retry", daemon=True)
+            self._pending_withdrawal_retry_thread = worker
+            worker.start()
+            return True
 
     def _claim_rows(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Under _resting_lock: mark rows as being withdrawn so no other path cancels the same limit at the same
@@ -13549,7 +13584,18 @@ class LiveCopyCore:
                 except Exception as exc:
                     log_error("refresh_resting_open_sizes", exc)
             # Verified leader-close cancellations survive restart and retry even if no entry limit remains.
-            retried = self.sender.retry_pending_withdrawals()
+            def apply_retried_withdrawals(retried: List[Dict[str, Any]]) -> None:
+                try:
+                    read = self._read_fills_of_withdrawn_limits(retried)
+                    with self._send_lock:
+                        self._apply_fills_of_withdrawn_limits(retried, read)
+                except Exception as exc:
+                    log_error("retry_pending_withdrawals_ownership", exc)
+            try:
+                self.sender.queue_pending_withdrawal_retry(apply_retried_withdrawals)
+            except Exception as exc:
+                log_error("retry_pending_withdrawals_queue", exc)
+            retried: List[Dict[str, Any]] = []
             if self.sender.resting_entries() and (not master_enabled or self.cfg.send_mode == "CLOSE"):
                 retried += self.sender.withdraw_resting_entries_sending_off()
             if retried:
