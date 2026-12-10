@@ -64,7 +64,7 @@ def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
     sleeve = led.sleeve(LEADER, "BTC")
     sleeve["signed_size"] = held
     # Explicit entry basis enables the profitable-close case.
-    sleeve["entry_price"] = entry
+    sleeve["avg_entry_px"] = entry
     led._recompute_net(led.data)
     c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
