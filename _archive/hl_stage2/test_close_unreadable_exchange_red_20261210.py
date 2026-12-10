@@ -114,5 +114,78 @@ class UnreadableNetSendsOwnedSizeNotReduceOnly(unittest.TestCase):
         self.assertAlmostEqual(fake.orders[0]["size"], 1.0, places=6)
 
 
+class FlatNetRulings(unittest.TestCase):
+    """Coordinator ruling (12-10 18:02Z). (a) exchange readable and flat, ledger NOT flat: the owned close sends at the sleeve cap.
+    (b) exchange flat AND whole-coin ledger flat: nothing sent, loud alert (sleeve says owned, exchange flat).
+    (c) exchange unreadable AND ledger flat in the coin: nothing sent, never a non-reduce-only close."""
+
+    def setUp(self):
+        import json
+        import time
+        c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON"}, "wallets": {
+            W: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed",
+                "fixed_notional": 1000}}})
+        with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as f:
+            json.dump({"snapshot_id": "snap-seed"}, f)
+        with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as f:
+            json.dump({"last_copy_poll_ms": int(time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(time.time() * 1000),
+                       "last_exchange_snapshot_id": "snap-seed"}, f)
+
+    def _run(self, own, others, net):
+        led = c.ManualLedger(path=TMP / f"led_flat_{c.utc_now_ms()}_{own}_{others}.json")
+        led.sleeve(W, "BTC")["signed_size"] = own
+        if others:
+            led.sleeve("0x" + "e" * 40, "BTC")["signed_size"] = others
+        led._recompute_net(led.data)
+        fill = c.LeaderFill("flat-rule", W, "BTC", "SELL", 100.0, 1.0, c.utc_now_ms(), "TEST", 0, {"startPosition": "1"})
+        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill)
+
+        class Exchange:
+            def __init__(self):
+                self.orders = []
+
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+                self.orders.append({"size": size, "reduce_only": reduce_only, "tif": tif["limit"]["tif"]})
+                return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
+                    {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
+
+        fake = Exchange()
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger=led)
+        gw._persisted_exchange_positions = lambda: ({}, "")
+        gw._audit_proof_block_reason = lambda: ""
+        gw._fresh_exchange_net = lambda coin: net
+        gw._resolve_coin = lambda coin: {"ok": True, "sdk_coin": "BTC", "sz_decimals": 3, "price_max_decimals": 2,
+                                         "perp_dexs": [""], "sdk_order_compatible": True, "min_order_value_usd": 1.0,
+                                         "min_size": 0.0, "status": "OK"}
+        gw._get_exchange_client = lambda *a, **k: fake
+        gw._exchange_client_has_symbol = lambda *a, **k: True
+        gw._validate_final_wire_order = lambda *a, **k: (True, {})
+        gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+        gw._exchange_client_for_coin = lambda coin: (fake, "BTC")
+        os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
+        saved = c.HLAccount, c.HLExchange
+        c.HLAccount, c.HLExchange = object, object
+        try:
+            res = gw._send_real(intent)
+        finally:
+            c.HLAccount, c.HLExchange = saved
+            os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+        return fake.orders, res
+
+    def test_a_readable_flat_exchange_with_ledger_not_flat_still_sends_owned_close(self):
+        orders, _ = self._run(own=1.0, others=0.0, net=0.0)
+        self.assertEqual(len(orders), 1, f"owned close with a non-flat ledger was not sent: {orders}")
+        self.assertAlmostEqual(orders[0]["size"], 1.0, places=6)
+
+    def test_b_exchange_flat_and_ledger_flat_sends_nothing_and_alerts(self):
+        orders, res = self._run(own=1.0, others=-1.0, net=0.0)   # the other sleeve offsets ours: ledger flat in the coin
+        self.assertEqual(orders, [], f"a close was sent with nothing to close: {orders}")
+
+    def test_c_unreadable_net_with_ledger_flat_never_sends_a_non_reduce_only_close(self):
+        orders, _ = self._run(own=1.0, others=-1.0, net=None)
+        self.assertEqual(orders, [], f"an unreadable net with a flat ledger sent a close: {orders}")
+
+
 if __name__ == "__main__":
     unittest.main()

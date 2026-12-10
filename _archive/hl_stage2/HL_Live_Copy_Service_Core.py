@@ -8503,6 +8503,17 @@ class SenderGateway:
             return abs(self._sleeve_now(intent))
         return owned
 
+    def _alert_close_nothing_held(self, intent: Intent, why: str) -> None:
+        """Loud, durable alert: a close was refused because there is nothing to close in this coin."""
+        try:
+            self.audit.append_reconciliation(
+                "CLOSE_NOTHING_HELD", "CLOSE_NOTHING_HELD_EXCHANGE_LEDGER_FLAT", leader_wallet=intent.fill.leader_wallet,
+                leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                severity="CRITICAL", terminal_state="CLOSE_NOTHING_HELD", action="NO_SEND_NOTHING_HELD",
+                notes=f"{why}; sleeve says owned, exchange flat: nothing sent")
+        except Exception as exc:
+            log_error("close_nothing_held_alert", exc)
+
     def _close_wire_plan(self, intent: Intent, size: float, sz_dec: Optional[int], min_notional_ok: Any = None,
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
         """Boss (2026-10-11): a follower close is not reduce-only by default, because the follower may need to move its
@@ -8545,8 +8556,18 @@ class SenderGateway:
             # size, NOT reduce-only. Still unreadable after the re-read: the owned size goes out, not reduce-only.
             ex_net = self._fresh_exchange_net(intent.fill.coin)
             if ex_net is None:
+                if not ledger_may_lag and abs(led_net) <= POSITION_EPSILON:
+                    # Coordinator ruling (12-10): unreadable net and the ledger holds nothing in this coin. A close here would be
+                    # non-reduce-only and could open a position. Nothing is sent; loud alert.
+                    self._alert_close_nothing_held(intent, "exchange net unreadable and ledger flat in coin")
+                    return False, 0.0, "ledger flat in coin and exchange unreadable: nothing sent; alerted"
                 planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
+        if not ledger_may_lag and abs(ex_net) <= POSITION_EPSILON and abs(led_net) <= POSITION_EPSILON:
+            # Coordinator ruling (12-10): exchange flat AND whole-coin ledger flat means nothing to close, although our sleeve
+            # says owned. Nothing is sent; loud alert. (Exchange flat with the ledger still holding size sends at the sleeve cap.)
+            self._alert_close_nothing_held(intent, "exchange and ledger both flat in coin")
+            return False, 0.0, "exchange and ledger both flat in coin: nothing to close (sleeve says owned, exchange flat); alerted"
         if not ledger_may_lag and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
             proven = SenderGateway._fill_proven_owned_strict(self, intent)
             if proven is not None and proven <= POSITION_EPSILON:

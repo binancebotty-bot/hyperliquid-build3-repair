@@ -381,10 +381,10 @@ def main() -> None:
     os.environ["HL_LIVE_NETTING_RETRY_WAIT_SEC"] = "3"
     set_mid(100.0)
     ok, status, res = send_real(g, it)
-    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
-    check("N9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY_ONCE", [x["reduce_only"] for x in fake.calls] == [False]
-          and res.get("reduce_only_sent") is False,
-          f"{status} {fake.calls} {res.get('notes', '')[:120]}")
+    # Coordinator ruling (12-10 18:02Z): the coin ledger is flat (B's sleeve offsets A's) and the exchange reads flat after the
+    # catch-up, so there is nothing to close: nothing is sent and an alert is raised. Boss line 9 (re-read once, then the owned
+    # size NOT reduce-only) applies while the ledger holds the coin; that send is covered by test_close_unreadable_exchange_red.
+    check("N9_FLAT_LEDGER_AND_FLAT_EXCHANGE_SENDS_NOTHING", fake.calls == [], f"{status} {fake.calls} {res.get('notes', '')[:120]}")
     led = ledger(a=447.0)
     snapshot(0.0)     # records never catch up: stays reduce-only, gives up after the wait, diff as usual
     fake = FakeExchange([RO_REJECT])

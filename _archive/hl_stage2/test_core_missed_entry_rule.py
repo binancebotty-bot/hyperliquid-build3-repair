@@ -532,6 +532,7 @@ def main() -> None:
     c.HLAccount, c.HLExchange = object, object
     try:
         # A1 the leader's close was handled before its (late) entry arrived: the entry is not copied
+        config(marketable_bps=20)  # own switch state: M8 leaves sending OFF, so R7 must not depend on a later reset (isolation)
         fake7 = FakeExchange()
         gw7 = gateway(fake7)
         late_sell = fill("SELL")
