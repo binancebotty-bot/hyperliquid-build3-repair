@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -210,6 +211,95 @@ def main() -> None:
     check("V12_NO_LEDGER_PRESERVED", cs12 == [] and "sleeve-v" in g12._standing_closes, str(cs12))
     cs13, g13 = verified_case("add", sleeve_pos=1.0, row_side="BUY", fill_side="BUY")
     check("V13_ADD_SIDE_PRESERVED", cs13 == [] and "sleeve-v" in g13._standing_closes, str(cs13))
+
+    # ---- durable close withdrawal: pending, retry, race and terminal -------------------------------
+    def durable_case(tag):
+        lg = c.ManualLedger(path=tmp / f"durable_{tag}.json")
+        sleeve = lg.sleeve(LEADER, "BTC")
+        sleeve["signed_size"], sleeve["position_id"] = 1.0, "POS-A"
+        g = gateway([])
+        g.ledger = lg
+        g._standing_closes[f"sleeve-{tag}"] = standing_row()
+        return g, lg, f"sleeve-{tag}"
+
+    # D1: record close intent durably before making the cancel call.
+    gp, _, sidp = durable_case("pending")
+    pending_seen = []
+    def observe_pending(*args):
+        saved = c.load_json(c.STANDING_CLOSES_FILE, {}) or {}
+        pending_seen.append(bool((saved.get(sidp) or {}).get("withdraw_pending")))
+        return {"response": {"data": {"statuses": [{"error": "network down"}]}}}
+    gp._cancel_order = observe_pending
+    gp.cancel_resting_entries_against(fill("SELL"))
+    pending_live = gp._standing_closes.get(sidp, {})
+    pending_disk = (c.load_json(c.STANDING_CLOSES_FILE, {}) or {}).get(sidp, {})
+    check("D1_CLOSE_WITHDRAWAL_PENDING_IS_DURABLE_BEFORE_CANCEL",
+          pending_seen == [True] and pending_live.get("withdraw_pending") and pending_disk.get("withdraw_pending"),
+          f"seen={pending_seen} live={pending_live.get('withdraw_pending')} disk={pending_disk.get('withdraw_pending')}")
+
+    # D2: a cycle retries a failed close withdrawal even when no new leader fill arrives.
+    gr, _, sidr = durable_case("retry")
+    retry_calls = []
+    def fail_then_retry(*args):
+        retry_calls.append("cancel")
+        if len(retry_calls) == 1:
+            return {"response": {"data": {"statuses": [{"error": "network down"}]}}}
+        return {"response": {"data": {"statuses": ["success"]}}}
+    gr._cancel_order = fail_then_retry
+    gr.cancel_resting_entries_against(fill("SELL"))
+    gr_restart = gateway([])
+    gr_restart.ledger = gr.ledger
+    gr_restart._cancel_order = fail_then_retry
+    gr_restart.retry_pending_withdrawals()
+    retry_disk = c.load_json(c.STANDING_CLOSES_FILE, {}) or {}
+    check("D2_PENDING_CLOSE_WITHDRAWAL_RETRIES_TO_TERMINAL",
+          retry_calls == ["cancel", "cancel"] and sidr not in gr_restart._standing_closes and sidr not in retry_disk,
+          f"calls={len(retry_calls)} restarted_live={sidr in gr_restart._standing_closes} disk={sidr in retry_disk}")
+
+    # D3: a simultaneous send-path withdrawal cannot race a verified leader-close withdrawal.
+    gx, ledx, _ = durable_case("race")
+    probe_x = c.IntentBuilder(c.ConfigManager(), ledx).build(fill("SELL"))
+    sidx = str(probe_x.sleeve_id) if probe_x is not None else ""
+    gx._standing_closes = {sidx: standing_row()}
+    race_calls, cancel_entered, allow_cancel = [], threading.Event(), threading.Event()
+    def racing_cancel(*args):
+        race_calls.append("cancel")
+        cancel_entered.set()
+        allow_cancel.wait(2.0)
+        return {"response": {"data": {"statuses": ["success"]}}}
+    gx._cancel_order = racing_cancel
+    gx._exchange_client_for_coin = lambda coin: (Exchange(), "BTC")
+    gx.ledger = ledx
+    worker = threading.Thread(target=lambda: gx.cancel_resting_entries_against(fill("SELL")))
+    worker.start()
+    entered = cancel_entered.wait(1.0)
+    race_wire = None
+    if entered and probe_x is not None:
+        race_wire, _ = gx._withdraw_standing_close(Exchange(), probe_x, 1.0, 3, {})
+    allow_cancel.set()
+    worker.join(3.0)
+    check("D3_SEND_AND_LEADER_CLOSE_WITHDRAWALS_DO_NOT_RACE",
+          entered and not worker.is_alive() and len(race_calls) == 1 and race_wire == 0.0,
+          f"entered={entered} calls={len(race_calls)} wire={race_wire} alive={worker.is_alive()}")
+
+    # D4: exchange-confirmed cancellation writes a terminal audit and cannot be retried after restart.
+    gt, _, sidt = durable_case("terminal")
+    terminal_rows = []
+    gt.audit.append_reconciliation = lambda *args, **kwargs: terminal_rows.append(kwargs)
+    terminal_calls = []
+    def terminal_cancel(*args):
+        terminal_calls.append("cancel")
+        return {"response": {"data": {"statuses": ["success"]}}}
+    gt._cancel_order = terminal_cancel
+    terminal_fill = fill("SELL")
+    gt.cancel_resting_entries_against(terminal_fill)
+    gt.cancel_resting_entries_against(terminal_fill)
+    terminal_disk = c.load_json(c.STANDING_CLOSES_FILE, {}) or {}
+    check("D4_CLOSE_WITHDRAWAL_TERMINAL_IS_DURABLE_AND_IDEMPOTENT",
+          terminal_calls == ["cancel"] and sidt not in gt._standing_closes and sidt not in terminal_disk
+          and any(row.get("terminal_state") == "STANDING_CLOSE_WITHDRAWN" for row in terminal_rows),
+          f"calls={len(terminal_calls)} live={sidt in gt._standing_closes} disk={sidt in terminal_disk} "
+          f"terminals={[row.get('terminal_state') for row in terminal_rows]}")
 
     failed = [n for n, ok in RESULTS if not ok]
     print("RESULT::SUMMARY_%d_OF_%d_PASS" % (len(RESULTS) - len(failed), len(RESULTS)))
