@@ -7695,7 +7695,8 @@ class SenderGateway:
             filled = self._standing_filled_size(oid, fnum(row.get("size")))  # conservative sizing, as before
             fills_proven = False
         if _rid and self.ledger is not None and fills_proven:
-            getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=0.0)
+            # Keep the proved unbooked fill reserved until it is booked; only a zero fill releases the reservation.
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=max(0.0, filled))
         if filled > 0 and self.ledger is not None:
             # it (part-)filled: never close more than the sleeve holds once that fill is counted, whether or not the
             # ledger has seen it yet (a surplus would close another leader's position on the shared account)
@@ -14258,7 +14259,7 @@ class LiveCopyCore:
         settled in the ledger."""
         if stale_snapshot_replay_reason(intent.fill):
             return False
-        _positions, truth_reason = self._persisted_exchange_positions()
+        _positions, truth_reason = self.sender._persisted_exchange_positions()
         return not truth_reason and self._flip_close_settled(intent)
 
     def _resize_flip_open(self, intent: "Intent") -> Optional["Intent"]:
