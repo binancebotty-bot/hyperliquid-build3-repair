@@ -59,7 +59,12 @@ def test_unreadable_open_add_is_named_in_integrity_and_banner(monkeypatch, tmp_p
     intent = SimpleNamespace(decision="SYMBOL_UNAVAILABLE", reason="24H_NOTIONAL_UNREADABLE",
                              intent_id="intent-1", notes="lifecycle=ENTRY", copy_size=0)
     core._DAY_NOTIONAL_UNREADABLE_ALERTED.clear()
-    core.LiveCopyCore._append_send_terminal(fake_engine, fill, intent, "INTENT_NOT_SEND_ALLOWED")
+    # Ruling 10 Dec: an unreadable notional copies the leader's open or add with a CRITICAL alert. The alert
+    # state is set by the liquidity check itself, which is the path a real open takes.
+    cfg = core.ConfigManager.__new__(core.ConfigManager)
+    cfg.config = {"global_controls": {"min_24h_notional_usd": 10000}}
+    allowed, msg = cfg.liquidity_block("BTC")
+    assert allowed is True and "24H_NOTIONAL_UNREADABLE" in msg, msg
 
     # The ordinary readable-but-below-floor case must not enter the unreadable alert state.
     reasons = core.build_live_integrity_status()["reasons"]

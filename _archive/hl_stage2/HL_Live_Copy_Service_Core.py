@@ -3988,6 +3988,7 @@ class ConfigManager:
             print("CRITICAL: " + msg, file=sys.stderr)
             with _DAY_NOTIONAL_ALERT_LOCK:
                 _UNREADABLE_COPY_ALERT_PENDING.add(canonical_coin_key(coin))
+                _DAY_NOTIONAL_UNREADABLE_ALERTED.add(canonical_coin_key(coin))  # integrity names it and forces RED
             return True, msg
         if vol < threshold:
             return False, f"ILLIQUID_BELOW_24H_NOTIONAL {vol:.0f} < {threshold:.0f} USD"
@@ -13575,7 +13576,7 @@ class LiveCopyCore:
                     _BLOCKED_FILL_ALERTED.add(key)
 
     def _append_send_terminal(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
-        self._record_blocked_leader_fill(fill, intent, send_status)  # alert rows first; the rest is unchanged
+        LiveCopyCore._record_blocked_leader_fill(self, fill, intent, send_status)  # alert rows first; the rest is unchanged
         if send_status == "SEND_BLOCKED_LEADER_ALREADY_REDUCED":
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",

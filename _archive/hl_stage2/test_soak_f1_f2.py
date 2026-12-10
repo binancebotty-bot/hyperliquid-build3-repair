@@ -37,8 +37,13 @@ def test_day_notional_fetch_keeps_successful_dex_when_another_dex_fails(monkeypa
     assert values == {"BTC": 12000.0}
 
 
-def test_unreadable_open_emits_one_critical_alert_per_unreadable_period(monkeypatch):
+def test_unreadable_open_copies_with_one_critical_row_per_copied_open(monkeypatch):
+    # Ruling 10 Dec (Boss): an unreadable 24h notional never blocks the leader's own open or add. The copy goes
+    # through and writes a CRITICAL ALERT row on its send. Each copied open is loud; a readable read clears the state.
     monkeypatch.setattr(core, "_DAY_NOTIONAL_UNREADABLE_ALERTED", set())
+    monkeypatch.setattr(core, "_UNREADABLE_COPY_ALERT_PENDING", set())
+    monkeypatch.setattr(core, "_DAY_NOTIONAL_CACHE", {"ms": 0, "vals": {}})
+    monkeypatch.setattr(core, "DAY_VOLUME_FETCHER", lambda: (_ for _ in ()).throw(RuntimeError("info down")))
     rows = []
     audit = SimpleNamespace(append_reconciliation=lambda event, status, **kwargs: rows.append(
         {"event": event, "status": status, **kwargs}
@@ -50,23 +55,29 @@ def test_unreadable_open_emits_one_critical_alert_per_unreadable_period(monkeypa
         side="BUY",
     )
     intent = SimpleNamespace(
-        fill=fill, intent_id="intent-f1", decision="SYMBOL_UNAVAILABLE",
-        reason="24H_NOTIONAL_UNREADABLE for XYZ:NVDA; opens blocked (fail closed)",
-        notes="lifecycle=ENTRY", send_allowed=False, copy_side="BUY", copy_size=1.0,
+        fill=fill, intent_id="intent-f1", decision="COPY", reason="",
+        notes="lifecycle=ENTRY", send_allowed=True, copy_side="BUY", copy_size=1.0,
     )
+    cfg = core.ConfigManager.__new__(core.ConfigManager)
+    cfg.config = {"global_controls": {"min_24h_notional_usd": 10000}}
 
-    live._append_send_terminal(fill, intent, "INTENT_NOT_SEND_ALLOWED")
-    live._append_send_terminal(fill, intent, "INTENT_NOT_SEND_ALLOWED")
+    allowed, msg = cfg.liquidity_block("xyz:NVDA")
+    assert allowed is True and "CRITICAL" in msg
+    live._append_send_terminal(fill, intent, "SEND_FILLED")
     alerts = [row for row in rows if row["event"] == "ALERT"]
-
     assert len(alerts) == 1
     assert alerts[0]["severity"] == "CRITICAL"
-    assert alerts[0]["terminal_state"] == "24H_NOTIONAL_UNREADABLE"
+    assert alerts[0]["terminal_state"] == "24H_NOTIONAL_UNREADABLE_COPY_ALLOWED"
 
+    # A second copied open in the same unreadable spell is loud again.
+    assert cfg.liquidity_block("xyz:NVDA")[0] is True
+    live._append_send_terminal(fill, intent, "SEND_FILLED")
+    assert len([row for row in rows if row["event"] == "ALERT"]) == 2
+
+    # The read comes back: the unreadable state clears and the coin is no longer named as unreadable.
     monkeypatch.setattr(core, "DAY_VOLUME_FETCHER", lambda: {"XYZ:NVDA": 196.768})
     assert core.day_notional_usd("xyz:NVDA") == 196.768
-    live._append_send_terminal(fill, intent, "INTENT_NOT_SEND_ALLOWED")
-    assert len([row for row in rows if row["event"] == "ALERT"]) == 2
+    assert "XYZ:NVDA" not in core._DAY_NOTIONAL_UNREADABLE_ALERTED
 
 
 def _bare_live(rows):

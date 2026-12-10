@@ -178,12 +178,14 @@ class SwitchRowsTests(unittest.TestCase):
         self.assertEqual(exit_, "EXIT_ALLOWED")
 
     # SW-09: unknown 24h volume fails closed for opens (never silently opens)
-    def test_SW09_unknown_volume_fails_closed_for_opens(self):
+    def test_SW09_unknown_volume_copies_open_with_critical(self):
+        # Ruling 10 Dec: an unreadable 24h notional never blocks the leader's own open or add; it copies with CRITICAL.
         path = _write_cfg(self.dir / "live_config.json", "ON", extra_gc={"min_24h_notional_usd": 10000})
         cfg = core.ConfigManager(path)
         with mock.patch.object(core, "day_notional_usd", return_value=None):
-            liquid, _ = cfg.liquidity_block("PNUT")
-        self.assertFalse(liquid)
+            liquid, msg = cfg.liquidity_block("PNUT")
+        self.assertTrue(liquid)
+        self.assertIn("CRITICAL", msg)
 
     # SW-10: builder-exchange (perpDexs) list unavailable -> entries fail closed, no fixed fallback list (12-07 ruling)
     def test_SW10_builder_list_unavailable_fails_closed(self):

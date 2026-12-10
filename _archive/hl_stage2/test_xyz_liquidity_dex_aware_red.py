@@ -53,9 +53,9 @@ c._DAY_NOTIONAL_CACHE.update({"ms": c.utc_now_ms(), "vals": vals})
 ok_a, why_a = cfg.liquidity_block("XYZ:NVDA")
 check("A_XYZ_REAL_VOLUME_OPEN_ALLOWED", ok_a, f"allowed={ok_a} reason={why_a!r} vals_has_nvda={'XYZ:NVDA' in vals}")
 
-# B: XYZ coin whose volume is unreadable still fails closed for an open.
+# B: XYZ coin whose volume is unreadable copies the leader's open with a CRITICAL alert (ruling 10 Dec).
 ok_b, why_b = cfg.liquidity_block("XYZ:UNLISTED")
-check("B_XYZ_UNREADABLE_OPEN_FAILS_CLOSED", (not ok_b) and "UNREADABLE" in why_b, f"allowed={ok_b} reason={why_b!r}")
+check("B_XYZ_UNREADABLE_OPEN_COPIES_WITH_CRITICAL", ok_b and "CRITICAL" in why_b, f"allowed={ok_b} reason={why_b!r}")
 
 # C: a close/reduction is never blocked by liquidity (the gateway only checks ENTRY and ADD).
 src = Path(c.__file__).read_text(encoding="utf-8", errors="replace")

@@ -8,8 +8,9 @@ D: Global Controls max_daily_loss_usd stops entries once the follower account lo
    the exchange's rolling 24 h window; 0 = off; unreadable PnL fails closed; exits keep flowing.
 E: proportional copies scale by the leader's REAL account value on the leader network (every perp
    DEX); the old leader_equity_base setting (UI default 10,000) is ignored; no equity = no size.
-W: more LIVE/CLO wallets than the leader stream follows is refused at start and blocks entries on
-   reload; OFF wallets never take a live wallet's slot.
+W: the eleventh LIVE/CLO wallet (past the 10 websocket slots) is refused LOUDLY on the websocket and is still
+   polled over REST; it never stops the engine and never blocks entries (ruling 10 Dec); OFF wallets never take a
+   live wallet's slot.
 
 Run: python test_core_engine_gaps.py   # RESULT:: markers, exit 0/1. No network, no orders.
 """
@@ -252,32 +253,28 @@ def main() -> None:
     cm = c.ConfigManager()
     stream = cm.stream_wallets()
     check("W1_OFF_WALLETS_NEVER_TAKE_A_LIVE_SLOT", len(stream) == 10 and set(cm.active_wallets()) <= set(stream), str(len(stream)))
-    run_dir = Path(tempfile.mkdtemp(prefix="w2_"))
-    c.atomic_write_json(run_dir / "live_config.json", {"auto_send_enabled": False, "wallets": wallets(11)})
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HL_")}
-    env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env"),
-                "HL_LIVE_CONFIG_FILE": str(run_dir / "live_config.json")})
-    # test-only: the child gets a temp machine-wide lock path so the live engine lock is never touched
-    child = ("import sys, tempfile; from pathlib import Path; sys.argv=['HL_Live_Copy_Service_Core.py','--once']; "
-             "import HL_Live_Copy_Service_Core as c; "
-             "c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix='gl_')) / 'engine-global.lock'; c.main()")
-    r = subprocess.run([sys.executable, "-c", child], cwd=str(HERE), env=env,
-                       capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
-    w2_ok = r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr
-    if not w2_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in r.stderr:
-        # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
-        # Reported as ENV_BLOCKED, not PASS or FAIL, and not counted in the total.
-        ENV_BLOCKED.append("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START")
-        print("RESULT::W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
-    else:
-        check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", w2_ok, r.stderr[-300:])
+    # Eleventh-wallet rule (BOSS_RULES_CHECKLIST line 11, 2026-12-10): the 11th websocket wallet is refused
+    # LOUDLY on the websocket and stays on REST polling. It never stops the engine and never blocks entries.
     config(all_wallets=wallets(11))
+    cm11 = c.ConfigManager()
+    stream11 = cm11.stream_wallets()
+    eleventh = [w for w in cm11.active_wallets() if w not in stream11]
+    check("W2_ELEVENTH_WALLET_NOT_ON_WS_SLOTS", len(stream11) == 10 and len(eleventh) == 1, f"{len(stream11)} {len(eleventh)}")
+    ws = c.WSManager(lambda: list(stream11) + eleventh, ingestor=None)
+    ws.wallets_now()
+    check("W2_ELEVENTH_WALLET_REFUSED_LOUDLY_ON_WS", tuple(getattr(ws, "_ws_refused_wallets", ())) == tuple(eleventh),
+          str(getattr(ws, "_ws_refused_wallets", None)))
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
-    core.run_cycle(use_source_csv=False)
-    # TRIAGE 12-08: both gates block entries. BUILDER_DEX_LIST_UNAVAILABLE (fail-closed, 12-07 ruling) is checked first, so
-    # the reason can differ from TOO_MANY_ACTIVE_WALLETS. The behaviour is blocking entries; accept either reason.
-    check("W3_RELOAD_OVER_LIMIT_BLOCKS_ENTRIES", core._entry_sends_blocked_reason in {"TOO_MANY_ACTIVE_WALLETS", "BUILDER_DEX_LIST_UNAVAILABLE"},
-          core._entry_sends_blocked_reason)
+    saved_dex = c._follower_dex_names
+    c._follower_dex_names = lambda: set()  # isolate the wallet gate from the builder DEX list
+    try:
+        core.run_cycle(use_source_csv=False)
+        check("W2_ELEVENTH_WALLET_STILL_POLLED_REST", set(eleventh) <= set(core.poll_wallets()), str(core.poll_wallets()))
+        # W3: reload with 11 wallets must NOT be a wallet-count entry block under the new rule.
+        check("W3_RELOAD_OVER_LIMIT_DOES_NOT_BLOCK_ENTRIES", core._entry_sends_blocked_reason != "TOO_MANY_ACTIVE_WALLETS",
+              core._entry_sends_blocked_reason)
+    finally:
+        c._follower_dex_names = saved_dex
     config(gc={"max_daily_loss_usd": 50}, all_wallets=wallets(1))
     pnl["rows"] = [[0, "0"], [1, "-60"]]
     core._daily_pnl = None

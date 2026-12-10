@@ -292,6 +292,7 @@ def run_checks():
         calls = RejectingExchange(fill_after=1)
         gw = gateway()
         gw.cfg.marketable_bps = lambda: 20.0
+        gw.cfg.max_close_adverse_diff_pct = lambda: 0.2  # header tolerance caps the price at leader + 20 bps (ruling)
         gw._place_order = calls
         c.leader_mid = lambda coin, use_cached=False: 100.0
         gw._send_real(intent("ENTRY", "BUY"))

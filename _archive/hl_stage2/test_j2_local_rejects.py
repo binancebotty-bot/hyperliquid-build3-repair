@@ -354,6 +354,8 @@ gw4b = make_gateway(fake4b, ledger4b)
 c._FOLLOWER_MIDS.update(px={"BTC": 100.1}, ms=c.utc_now_ms(), scope=[""])
 c._LEADER_MIDS.update(px={"BTC": 100.0}, ms=c.utc_now_ms(), scope=[""])
 
+# Header tolerance (max_close_adverse_diff_pct, 20 bps) governs admission; marketable_bps only prices the IOC.
+gw4b.cfg.max_close_adverse_diff_pct = lambda: 0.2
 intent4b = make_intent("ENTRY", "BUY", 1.0, 100.0)
 ok4b, status4b, result4b, calls4b = send_via_send_real(gw4b, intent4b)
 

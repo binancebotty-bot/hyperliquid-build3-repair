@@ -40,9 +40,10 @@ c.DAY_VOLUME_FETCHER = lambda: {"BTC": 5000.0, "ETH": 20000.0}
 cfg = cfg_with({"min_24h_notional_usd": 10000})
 check("UNDER_FLOOR_BLOCKS_OPEN", cfg.liquidity_block("BTC")[0] is False and "ILLIQUID_BELOW_24H_NOTIONAL" in cfg.liquidity_block("BTC")[1])
 check("ABOVE_FLOOR_ALLOWS_OPEN", cfg.liquidity_block("ETH") == (True, ""))
-check("UNREADABLE_VOLUME_FAILS_CLOSED_FOR_OPENS", cfg.liquidity_block("NOPE")[0] is False and "UNREADABLE" in cfg.liquidity_block("NOPE")[1])
+# Ruling 10 Dec (Boss): an unreadable 24h notional never blocks a leader's own open or add; it copies with a CRITICAL alert.
+check("UNREADABLE_VOLUME_COPIES_OPEN_WITH_CRITICAL", cfg.liquidity_block("NOPE")[0] is True and "CRITICAL" in cfg.liquidity_block("NOPE")[1])
 c.DAY_VOLUME_FETCHER = lambda: (_ for _ in ()).throw(RuntimeError("info down"))
-check("FETCH_ERROR_IS_UNREADABLE", cfg.liquidity_block("BTC")[0] is False)
+check("FETCH_ERROR_COPIES_OPEN_WITH_CRITICAL", cfg.liquidity_block("BTC")[0] is True and "CRITICAL" in cfg.liquidity_block("BTC")[1])
 c.DAY_VOLUME_FETCHER = lambda: {"BTC": 5000.0}
 check("FLOOR_ZERO_TURNS_IT_OFF", cfg_with({"min_24h_notional_usd": 0}).liquidity_block("BTC") == (True, ""))
 check("UNSET_KEY_USES_10000_DEFAULT_ON_TESTNET", cfg_with({}).liquidity_block("BTC")[0] is False)
@@ -61,7 +62,7 @@ c.DAY_VOLUME_FETCHER = None
 c.HL_INFO_URL = HANG_URL
 c._DAY_NOTIONAL_CACHE.update(ms=0, vals={})
 t0 = _t.time(); outs = [cfg.liquidity_block("BTC") for _ in range(3)]; el = _t.time() - t0
-check("HUNG_VOLUME_ENDPOINT_ADDS_NO_HOT_PATH_DELAY", el < 0.5 and all(o[0] is False for o in outs), "%.4fs for 3 entries (HTTP timeout %ss)" % (el, c.HTTP_TIMEOUT_SEC))
+check("HUNG_VOLUME_ENDPOINT_ADDS_NO_HOT_PATH_DELAY", el < 0.5 and all(o[0] is True for o in outs), "%.4fs for 3 entries (HTTP timeout %ss)" % (el, c.HTTP_TIMEOUT_SEC))
 hang.close()
 
 # ---- the refresher's real read path, against a stub info server, in a fresh process ----
@@ -104,7 +105,7 @@ srv.shutdown()
 c.DAY_VOLUME_FETCHER = None
 c.HL_INFO_URL = "http://127.0.0.1:9/info"   # refused at once; the refresher keeps the last good read
 c._DAY_NOTIONAL_CACHE.update(ms=c.utc_now_ms() - c.DAY_NOTIONAL_STALE_MS - 60_000, vals={"BTC": 5000.0})
-check("STALE_CACHE_FAILS_CLOSED", cfg.liquidity_block("BTC")[0] is False and "UNREADABLE" in cfg.liquidity_block("BTC")[1])
+check("STALE_CACHE_COPIES_OPEN_WITH_CRITICAL", cfg.liquidity_block("BTC")[0] is True and "CRITICAL" in cfg.liquidity_block("BTC")[1])
 c._DAY_NOTIONAL_CACHE.update(ms=c.utc_now_ms(), vals={"BTC": 5000.0})
 check("FRESH_CACHE_IS_USED", cfg.liquidity_block("BTC")[0] is False and "ILLIQUID" in cfg.liquidity_block("BTC")[1])
 

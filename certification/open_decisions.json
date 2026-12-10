@@ -79,7 +79,7 @@
   },
   {
    "id": "OD-07",
-   "decision": "Per-wallet daily loss limit. The UI accepts it, but the Core engine does not reference daily loss anywhere",
+   "decision": "Per-wallet daily loss limit. Not enforced: the Core never reads the per-wallet field and drops it on save. (The GLOBAL Max daily loss, $ over the last 24 h, IS enforced: Core Gate 5, opens and adds only, unreadable fails closed. Ruling 10 Dec; test_daily_loss_wiring_20261210.)",
    "evidence": "Core source census",
    "owner": "Architect/Controller",
    "records_affected": "RISK-009, UI-LCC-ADD",

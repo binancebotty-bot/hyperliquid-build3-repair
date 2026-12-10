@@ -549,7 +549,7 @@ CORE_NOTES = {
  "RISK-006": "Core: max_close_adverse_diff_pct has an accessor (L1942) but is only reported in status (L5675); no enforcement was found.",
  "RISK-007": "Core: symbol_allowlist (also allow_symbols / allowlist) read at L1944 and applied at L2430.",
  "RISK-008": "Core: symbol_blocklist (also block_symbols / blocklist) read at L1944 and applied at L2430.",
- "RISK-009": "Core: daily loss is not referenced anywhere.",
+ "RISK-009": "Core: the per-wallet daily loss field is never read and is dropped on save. The GLOBAL Max daily loss is enforced (Gate 5; test_daily_loss_wiring_20261210).",
  "RISK-011": "Core: MAX_WALLETS (env HL_LIVE_WS_MAX_WALLETS, default 10, L145) truncates the leader WS subscription list (L4537, L5757, L6052). A wallet beyond the 10th would be silently unsubscribed rather than rejected.",
  "ORD-001": "Core has four exchange.order() call sites (L2726, L2843, L3350, L3379) behind one gate (L4036). ARCH requires one physical order site; the repair must reconcile this.",
  "ORD-003": "Core: DEFAULT_MIN_NOTIONAL = env HL_LIVE_MIN_NOTIONAL, default 10 (L138); global min_notional read at L1926; the minimum check at L2439 covers ENTRY/ADD only.",
