@@ -5235,7 +5235,10 @@ class IntentBuilder:
             return
         if LEADER_NETWORK != FOLLOWER_NETWORK:
             jobs.append(lambda: leader_mid(fill.coin))
-        if is_valid_wallet(normalise_wallet(USER_WALLET)):
+        # The removed coin-ownership veto no longer needs account exposure on every fill.
+        # Preserve exposure prefetch when either configured exposure cap consumes it.
+        if (is_valid_wallet(normalise_wallet(USER_WALLET)) and
+                (self.cfg.max_total_exposure() > 0 or self.cfg.max_asset_directional_exposure() > 0)):
             jobs.append(self._prefetch_exposure)
 
         def guarded(job):
@@ -13015,7 +13018,7 @@ class LiveCopyCore:
         # Run 3: one worker took ~3.5 s per order and lag grew to 81 s. Fills are spread over several workers by
         # coin: one coin always goes to the same worker, so its fills (every leader's, as they net on one
         # account) stay in order, while different coins are sent in parallel.
-        self.hot_send_workers = max(1, min(32, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 24))))
+        self.hot_send_workers = max(1, min(32, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 32))))
         self._hot_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
         self._hot_queue = self._hot_queues[0]
         # Leader exits get their own lane per worker, which the worker empties before every fill it sends.
