@@ -49,8 +49,21 @@ def test_r2_plural_cancel_keeps_proven_unbooked_fills() -> None:
     check("R2_PLURAL_CANCEL_KEEPS_PROVEN_FILLS", settle and abs(settle[0][1] - 0.4) < 1e-9, str(gw.ledger.settles))
 
 
+def test_f2_failed_flip_release_clears_merged_ids_from_idem_set() -> None:
+    core = c.LiveCopyCore.__new__(c.LiveCopyCore)
+    core.dedupe = SimpleNamespace(release_leader=lambda fid: None)
+    core._idem_lock = threading.Lock()
+    core._idem_accepted = {"parent-1", "merged-2", "merged-3", "other"}
+    fill = SimpleNamespace(leader_fill_id="parent-1", leader_wallet="0xw", coin="BTC", side="B", timestamp_ms=1,
+                           size=1.0, price=1.0)
+    core._release_failed_flip_hold("parent-1", ["merged-2", "merged-3"], fill)
+    leftover = sorted(core._idem_accepted)
+    check("F2_MERGED_IDS_RELEASED_WITH_DURABLE_IDS", leftover == ["other"], str(leftover))
+
+
 if __name__ == "__main__":
     test_r2_plural_cancel_keeps_proven_unbooked_fills()
+    test_f2_failed_flip_release_clears_merged_ids_from_idem_set()
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")
     sys.exit(1 if failed else 0)

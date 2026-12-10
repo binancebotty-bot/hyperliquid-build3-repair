@@ -14337,11 +14337,14 @@ class LiveCopyCore:
     def _release_failed_flip_hold(self, parent_fill_id: str, merged_ids: Any, fill: LeaderFill) -> None:
         """A failed durable write sent nothing: clear the dedupe latch for the parent fill AND every merged leader fill,
         so replay can offer them again."""
-        for fid in {str(parent_fill_id or "")} | {str(m) for m in (merged_ids or [])}:
+        ids = {str(parent_fill_id or "")} | {str(m) for m in (merged_ids or [])}
+        for fid in ids:
             if fid:
                 self.dedupe.release_leader(fid)
         with self._idem_lock:
             self._idem_accepted.discard(self._guard_key(fill))
+            # merged fills were added to _idem_accepted under their own ids; release them with the durable ids (F2)
+            self._idem_accepted.difference_update(i for i in ids if i)
 
     def _alert_flip_open_held(self, intent_id: str, fill: LeaderFill, why: str) -> None:
         """One visible row per held flip open (not terminal): it stays held and is re-checked every round."""
