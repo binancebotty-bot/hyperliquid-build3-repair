@@ -48,6 +48,9 @@ def main() -> None:
     import requests
     import exchange_truth as X
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     c._FOLLOWER_DEX_NAMES["names"] = {"", "xyz", "abc"}  # abc: the leader's new market exists on the follower network
     import HL_Copy_App_SSOT as ui

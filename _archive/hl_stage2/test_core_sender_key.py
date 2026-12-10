@@ -62,6 +62,9 @@ def main() -> None:
         os.environ.pop(k, None)
     import requests
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
     c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix="gl_")) / "engine-global.lock"  # test-only: isolate from the live machine-wide engine lock
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     import HL_Copy_App_SSOT as ui

@@ -66,6 +66,10 @@ def main() -> None:
     from fastapi.testclient import TestClient
     ui.LIVE_COPY_CONFIG_FILE = c.LIVE_CONFIG_FILE
     c.USER_WALLET = FOLLOWER
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    # Without it every entry reads blocked before sizing, so these checks never reached the rule they test.
+    import json as _json, time as _time
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")

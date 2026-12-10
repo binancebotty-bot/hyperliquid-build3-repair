@@ -193,6 +193,9 @@ def global_controls_tests() -> None:
                        "HL_LIVE_ENV_FILE": str(tmp / "none.env"), "HL_FOLLOWER_DEXES": "xyz"})  # HIP-3 DEX in scope
     os.environ["HL_LIVE_CAP_SIZE_DOWN"] = "0"  # these tests pin the block-whole accounting; size-down has its own test file
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     c.DAY_VOLUME_FETCHER = _LiquidEverything
     import HL_Copy_App_SSOT as ui
