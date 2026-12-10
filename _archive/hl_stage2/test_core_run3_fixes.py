@@ -211,6 +211,7 @@ def main() -> None:
 
     # ---- S1: exchange calls overlap, the pacing slot does not ---------------------------------------------
     os.environ["HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"] = "50"
+    config(send_enabled=True)  # harness switch: the wire call is refused with send mode OFF (MASTER_REAL_ORDERS_OFF)
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     began = []
 
@@ -270,6 +271,8 @@ def main() -> None:
 
     # ---- S2: stale entries ------------------------------------------------------------------------------------
     config(send_enabled=True, marketable_bps=20)   # Triage C: sends need send_mode ON; missing send_mode is OFF
+    # harness: a validated follower snapshot stamp is fresh (entries fail closed on COPY_POLL_STALE without it)
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
     set_mid(100.1)   # 10 bps worse than the leader: inside tolerance
     led = c.ManualLedger(path=tmp / "s2.json")
     fresh = c.IntentBuilder(c.ConfigManager(), led).build(fill("BUY"))

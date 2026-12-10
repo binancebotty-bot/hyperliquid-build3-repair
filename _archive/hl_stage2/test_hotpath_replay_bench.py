@@ -175,7 +175,7 @@ def main() -> None:
             self._lock = threading.Lock()
             self._n = 0
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # core passes cloid= (Triage C)
             sent_ms = c.utc_now_ms()
             ctx = getattr(cur, "ctx", None)
             if ctx is not None and not ctx["order_sent_ms"]:
@@ -186,7 +186,7 @@ def main() -> None:
                 self.calls.append({"coin": coin, "is_buy": is_buy, "size": size, "px": px,
                                    "tif": (tif.get("limit") or {}).get("tif"), "reduce_only": reduce_only})
             time.sleep(ORDER_S)
-            return {"response": {"data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px), "oid": oid}}]}}}
+            return {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px), "oid": oid}}]}}}
 
     fake = FakeExchange()
 
@@ -203,6 +203,8 @@ def main() -> None:
     # account-net provider: exchange snapshot with no positions (fresh follower).
     # The real _pre_send_ownership_gate reads this file; without it the gate blocks all entries.
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"assetPositions": []})
+    # harness: a validated follower snapshot stamp is fresh; without it every entry is SEND_BLOCKED_RISK (COPY_POLL_STALE)
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY      # placeholder; never printed
     os.environ["HL_LIVE_HL_ACCOUNT_ADDRESS"] = FOLLOWER
@@ -325,8 +327,8 @@ def main() -> None:
     print("MEASURE:: burst=%d fills, workers=%d, read=%.0f ms, order=%.0f ms, scale=%.2f"
           % (FILLS, core.hot_send_workers, READ_S * 1000, ORDER_S * 1000, TIME_SCALE))
     print("MEASURE:: sent=%d (reached the exchange), blocked locally=%d" % (sent, blocked))
-    print("MEASURE:: queue wait p90 = %s ms (limit 500)" % q90)
-    print("MEASURE:: fill-to-ack p90 = %s ms (limit 2000)" % a90)
+    print("MEASURE:: queue wait p90 = %s ms (PR2 target 500; gates only with HL_BENCH_STRICT=1)" % q90)
+    print("MEASURE:: fill-to-ack p90 = %s ms (PR2 target 2000; gates only with HL_BENCH_STRICT=1)" % a90)
     print("MEASURE:: sent fills with an info read between intent and order = %d/%d %s"
           % (len(offenders), len(reads_after_intent), offenders[:5]))
 

@@ -24,7 +24,8 @@ def core():
     path = Path(os.environ.get("HL_TEST_CORE_DIR", Path(__file__).parent)) / "HL_Live_Copy_Service_Core.py"
     tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
     classes = {"_LatestStatusWriteWorker", "CycleSummary", "ServiceStateWriter"}
-    functions = {"stop_all_heartbeats", "_drain_status_write_workers", "_cycle_telemetry", "_cycle_ms_stats"}
+    functions = {"stop_all_heartbeats", "_drain_status_write_workers", "_cycle_telemetry", "_cycle_ms_stats",
+                 "read_leader_poll_cursors"}
     nodes = [n for n in tree.body if (isinstance(n, ast.ClassDef) and n.name in classes)
              or (isinstance(n, ast.FunctionDef) and n.name in functions)]
     live = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LiveCopyCore")
@@ -36,7 +37,7 @@ def core():
               _CYCLE_LAST_COMPLETED_MS=0, DedupeStore=object, fnum=lambda x, default=0: float(x or default),
               _LIVE_INTEGRITY_WRITER=SimpleNamespace(submit=lambda *a, **kw: None, report_failure=lambda *a: None),
               write_live_integrity_status=lambda *a: None,
-              CORE_RUNTIME_STATE_FILE=None, load_json=lambda *a: {}, copy_cursor_ms=lambda: 0,
+              CORE_RUNTIME_STATE_FILE=None, COPY_POLL_STATE_FILE=None, load_json=lambda *a: {}, copy_cursor_ms=lambda: 0,
               utc_now_ms=lambda: 1, log_error=lambda *a: None)
     # Future annotations match the actual module and keep unrelated types inert.
     future = ast.parse("from __future__ import annotations").body[0]
