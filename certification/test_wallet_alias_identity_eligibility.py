@@ -129,16 +129,16 @@ class NewWalletEligibilityTest(unittest.TestCase):
 
 
 class OwnedCloseRetentionTest(unittest.TestCase):
-    def test_owned_close_is_written_as_an_intent_before_the_admission_gate(self):
+    def test_owned_close_is_written_as_an_intent_with_no_label_hold(self):
         tree = _tree(CORE_SOURCE)
         proc = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                     and n.name == "_process_leader_fill_inner")
         calls = [(c.lineno, c) for c in ast.walk(proc) if isinstance(c, ast.Call)]
         append_lines = [ln for ln, c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "append_order_intent"]
         gate_lines = [ln for ln, c in calls if isinstance(c.func, ast.Name) and c.func.id == "_wallet_admission_holds_intent"]
-        self.assertTrue(append_lines and gate_lines)
-        self.assertLess(min(append_lines), min(gate_lines),
-                        "an owned close must be durably recorded before any admission hold can apply")
+        # Current rule: a label never holds a wallet, so there is no admission-hold call at all.
+        self.assertTrue(append_lines)
+        self.assertEqual(gate_lines, [])
 
 
 if __name__ == "__main__":
@@ -155,31 +155,30 @@ def _core_method(name: str):
 
 
 class HeldEntryTest(unittest.TestCase):
-    def test_intent_level_admission_hold_keeps_the_built_entry(self):
+    def test_no_label_hold_branch_on_the_leader_fill_path(self):
         tree = _tree(CORE_HELD)
         proc = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                     and n.name == "_process_leader_fill_inner")
         holds = [n for n in ast.walk(proc) if isinstance(n, ast.If)
                  and "_wallet_admission_holds_intent" in ast.unparse(n.test)]
-        self.assertTrue(holds)
-        branch_calls = [_calls_in(ast.Module(body=h.body, type_ignores=[])) for h in holds]
-        self.assertTrue(all("_hold_built_entry" in c for c in branch_calls),
-                        "a held flip entry must be kept for re-send, not left to a fill re-offer that dedupe drops")
+        # Current rule: a label never holds a built entry, so no branch keyed on a label hold exists.
+        self.assertEqual(holds, [])
 
-    def test_held_entry_waits_while_the_alias_is_unresolved(self):
+    def test_held_entry_is_not_held_by_an_unresolved_label(self):
         retry = _core_method("_retry_held_entries")
         sent = []
         held_intent = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), intent_id="i-1", notes="")
         engine = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), 
-            cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: "SENDER_ALIAS_UNRESOLVED"),
+            cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: ""),
             _deferred_lock=threading.Lock(),
             _held_entries={"i-1": (SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), leader_wallet=WALLET_B), held_intent, "SENDER_ALIAS_UNRESOLVED")},
             sender=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
             _append_send_terminal=lambda *_a: None,
+            _persist_held_entries=lambda *_a: None,
         )
         retry(engine)
-        self.assertEqual(sent, [])
-        self.assertIn("i-1", engine._held_entries)
+        # Current rule: an unresolved label does not hold the wallet, so the held entry is sent.
+        self.assertEqual(len(sent), 1)
 
     def test_held_entry_is_sent_once_when_the_alias_resolves(self):
         retry = _core_method("_retry_held_entries")
@@ -207,9 +206,10 @@ class AliasCannotRedirectTest(unittest.TestCase):
             WALLET_A: {"mode": "LIVE", "enabled": True, "name": "desk-x"},
             WALLET_B: {"mode": "LIVE", "enabled": True, "sender_alias": "desk-a"},
         }}
-        self.assertIsNone(cfg.resolve_sender_alias("desk-x"))
-        self.assertEqual(cfg.wallet_admission(WALLET_B), "")
-        self.assertEqual(cfg.wallet_admission(WALLET_A), "SENDER_ALIAS_UNRESOLVED")
+        # Current rule: no alias-to-wallet resolution exists, so a label cannot redirect one wallet to another.
+        self.assertFalse(hasattr(cfg, "resolve_sender_alias"))
+        # A label never gates a wallet: no label-based admission method exists on the config.
+        self.assertFalse(hasattr(cfg, "wallet_admission"))
 
 
 class HeldEntryRestartTest(unittest.TestCase):

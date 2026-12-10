@@ -44,33 +44,15 @@ class Wallet013AccountIdentityTest(unittest.TestCase):
         self.assertIsNotNone(row_payload)
         self.assertNotIn("sender_alias", row_payload.group(1))
 
-    def test_alias_gate_does_not_hold_an_owned_close_intent(self):
+    def test_alias_label_never_holds_an_owned_close_intent(self):
+        """Current rule: a label never gates or holds a wallet, so no label-driven hold exists in the core.
+        Replaces the old per-intent SENDER_ALIAS_UNRESOLVED hold check (owned close, entry, unowned close)."""
         source = APP_SOURCE.parents[0] / "HL_Live_Copy_Service_Core.py"
-        tree = ast.parse(source.read_text(encoding="utf-8-sig"))
-        node = next(
-            (node for node in tree.body if isinstance(node, ast.FunctionDef)
-             and node.name == "_wallet_admission_holds_intent"),
-            None,
-        )
-        self.assertIsNotNone(node, "alias admission must be evaluated per built intent")
-        namespace = {"POSITION_EPSILON": 1e-9, "abs": abs}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
-        holds = namespace["_wallet_admission_holds_intent"]
-        owned_close = type("IntentStub", (), {
-            "reduce_only_intended": True,
-            "wallet_position_before": 0.5,
-        })()
-        self.assertFalse(holds("SENDER_ALIAS_UNRESOLVED", owned_close))
-        entry = type("IntentStub", (), {
-            "reduce_only_intended": False,
-            "wallet_position_before": 0.0,
-        })()
-        self.assertTrue(holds("SENDER_ALIAS_UNRESOLVED", entry))
-        unowned_close = type("IntentStub", (), {
-            "reduce_only_intended": True,
-            "wallet_position_before": 0.0,
-        })()
-        self.assertTrue(holds("SENDER_ALIAS_UNRESOLVED", unowned_close))
+        text = source.read_text(encoding="utf-8-sig")
+        defs = [n.name for n in ast.parse(text).body if isinstance(n, ast.FunctionDef)]
+        self.assertNotIn("_wallet_admission_holds_intent", defs)
+        self.assertNotIn("SENDER_ALIAS_UNRESOLVED", text)
+
 
 
 if __name__ == "__main__":
