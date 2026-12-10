@@ -24,6 +24,11 @@ def check(n, ok, d=""):
 
 
 def core_with(sleeve_signed):
+    # Since d7932634 an ENTRY/ADD is blocked (COPY_POLL_STALE) unless the validated snapshot stamp is fresh. A fresh stamp
+    # is the normal live condition, so the fixture provides one; the fail-closed guard itself is unchanged.
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "c14-snap"})
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(),
+                                                 "last_exchange_snapshot_id": "c14-snap"})
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"},
                                              "wallets": {W: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 200.0, "norm_base": 200.0}}})
     led = c.ManualLedger(path=TMP / ("l_%s.json" % str(sleeve_signed).replace("-", "m")))
