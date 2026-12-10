@@ -172,6 +172,7 @@ def main() -> None:
             self._n = 0
 
         def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # core passes cloid= (Triage C)
+            started_ns = time.monotonic_ns()
             sent_ms = c.utc_now_ms()
             ctx = getattr(cur, "ctx", None)
             if ctx is not None and not ctx["order_sent_ms"]:
@@ -179,10 +180,16 @@ def main() -> None:
             with self._lock:
                 self._n += 1
                 oid = 900000 + self._n
-                self.calls.append({"coin": coin, "is_buy": is_buy, "size": size, "px": px,
-                                   "tif": (tif.get("limit") or {}).get("tif"), "reduce_only": reduce_only})
-            time.sleep(ORDER_S)
-            return {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px), "oid": oid}}]}}}
+                call = {"coin": coin, "is_buy": is_buy, "size": size, "px": px,
+                        "tif": (tif.get("limit") or {}).get("tif"), "reduce_only": reduce_only,
+                        "fill_id": ctx["fill_id"] if ctx is not None else None,
+                        "started_ns": started_ns}
+                self.calls.append(call)
+            try:
+                time.sleep(ORDER_S)
+                return {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px), "oid": oid}}]}}}
+            finally:
+                call["finished_ns"] = time.monotonic_ns()
 
     fake = FakeExchange()
 
@@ -405,6 +412,19 @@ def main() -> None:
         print("MEASURE:: stage=%s_to_%s n=%d p50_ms=%s p90_ms=%s p95_ms=%s" %
               (start, finish, len(samples), percentile(samples, 0.50), p90(samples),
                percentile(samples, 0.95)))
+    # Measure the fake exchange call itself, not the later process completion or
+    # an audit row whose finish stamp may not yet have been written.
+    call_times = [(call["finished_ns"] - call["started_ns"]) / 1_000_000
+                  for call in fake.calls if "finished_ns" in call]
+    call_ids = [call["fill_id"] for call in fake.calls]
+    print("MEASURE:: stage=fake_exchange_call_start_to_finish n=%d p50_ms=%s p90_ms=%s p95_ms=%s source=monotonic_ns" %
+          (len(call_times), percentile(call_times, 0.50), p90(call_times), percentile(call_times, 0.95)))
+    check("BENCH_EXCHANGE_CALL_TIMING_COVERS_ALL_FILLS",
+          len(call_times) == len(call_ids) == FILLS
+          and len(set(call_ids)) == FILLS
+          and set(call_ids) == {fill.leader_fill_id for fill in fills}
+          and all(duration >= 0 for duration in call_times),
+          f"samples={len(call_times)} calls={len(call_ids)} unique_ids={len(set(call_ids))} expected={FILLS}")
     check("BENCH_STAGE_METRICS_COVER_ALL_FILLS", len(stage_rows) == FILLS,
           f"stage_rows={len(stage_rows)} expected={FILLS}")
     bad = []
