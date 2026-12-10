@@ -3947,7 +3947,11 @@ class ConfigManager:
             return True, ""
         vol = day_notional_usd(coin)
         if vol is None:
-            return False, f"24H_NOTIONAL_UNREADABLE for {canonical_coin_key(coin)}; opens blocked (fail closed)"
+            # Boss 10 Dec: an unreadable 24h notional must not block the leader's own open or add. The copy goes
+            # through; the per-order and exposure caps remain the safety net. Loud, never silent.
+            msg = f"24H_NOTIONAL_UNREADABLE for {canonical_coin_key(coin)}; copy allowed, CRITICAL (per-order caps apply)"
+            print("CRITICAL: " + msg, file=sys.stderr)
+            return True, msg
         if vol < threshold:
             return False, f"ILLIQUID_BELOW_24H_NOTIONAL {vol:.0f} < {threshold:.0f} USD"
         return True, ""
