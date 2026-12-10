@@ -981,6 +981,7 @@ def _normalise_wallet_address(wallet: Any) -> str:
 def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) -> Dict[str, Any]:
     raw = cfg if isinstance(cfg, dict) else {}
     wallet_value = str(wallet or "").lower().strip()
+    sender_alias = str(raw.get("sender_alias") or "").strip()
     mode = str(raw.get("mode", "OFF")).upper()
     if mode not in {"LIVE", "CLO", "OFF"}:
         mode = "OFF"
@@ -1000,11 +1001,13 @@ def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) ->
     account_wallet = str(USER_WALLET or "").lower().strip()
     if account_wallet and wallet_value == account_wallet:
         mode, enabled, reason = "OFF", False, "ACCOUNT_WALLET"
+    elif mode in {"LIVE", "CLO"} and enabled and not sender_alias:
+        reason = "SENDER_ALIAS_REQUIRED"
     return {
         "wallet": wallet_value,
         "mode": mode,
         "enabled": enabled,
-        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled),
+        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled and sender_alias),
         "service_eligibility_reason": reason,
     }
 
@@ -1049,6 +1052,7 @@ def _normalise_live_wallet_payload(payload: Dict[str, Any], existing: Optional[D
         "norm_base": max(1.0, fnum(payload.get("norm_base", base.get("norm_base", 100)), 100)),
         "fixed_notional": max(0.01, fnum(payload.get("fixed_notional", base.get("fixed_notional", 10)), 10)),
         "enabled": enabled,
+        "sender_alias": str(payload.get("sender_alias", base.get("sender_alias", "")) or "").strip(),
     }
     for key, value in base.items():
         if key not in out and key not in ENGINE_IGNORED_WALLET_KEYS:
@@ -1082,6 +1086,16 @@ def _live_config_error(error: str, status_code: int = 400) -> JSONResponse:
 def _enforce_live_copy_cap(config: Dict[str, Any]) -> None:
     if _active_live_copy_wallet_count(config) > 10:
         raise ValueError("MAX_WALLETS_EXCEEDED")
+
+
+def _enforce_sender_alias_uniqueness(config: Dict[str, Any]) -> None:
+    seen: set[str] = set()
+    for cfg in (config.get("wallets") or {}).values():
+        alias = str(cfg.get("sender_alias") or "") if isinstance(cfg, dict) else ""
+        if alias and alias in seen:
+            raise ValueError("DUPLICATE_SENDER_ALIAS")
+        if alias:
+            seen.add(alias)
 
 
 def _load_live_ws_health() -> Dict[str, Any]:
@@ -7488,6 +7502,7 @@ def render_live_copy_control_panel() -> str:
       <div class="lc-modal-head"><h3>Add Wallet</h3><button type="button" data-lc-close>close</button></div>
       <div class="lc-form-grid">
         <label class="wide">Wallet address<input name="wallet" placeholder="0x wallet address" autocomplete="off"></label>
+        <label class="wide">Explicit sender alias<input name="sender_alias" placeholder="name mapped to this wallet" autocomplete="off"></label>
         <label>Initial mode<select name="mode"><option>LIVE</option><option>CLO</option><option>OFF</option></select></label>
         <label>Copy model<select name="copy_mode"><option value="fixed">fixed</option><option value="proportional">proportional</option></select></label>
         <label>Norm base<input name="norm_base" value="100"></label>
@@ -7534,7 +7549,7 @@ function pair(a,b,cls){return `<div class="lc-pair"><span>${h(a)}</span><b class
 function signed(v){const s=String(v||'—');return s.trim().startsWith('-')?'lc-neg':(s.trim().startsWith('+')?'lc-pos':'');}
 function count(obj,key){return Number((obj||{})[key]||0);}
 function sourceOf(r){return first(r,['source','fill_source'])||String(first(r,['reason'])).replace('LIVE_','').replace('_DETECTED','')||'—';}
-function rowPayload(tr){return {wallet:tr.dataset.wallet,mode:tr.querySelector('[name=mode]').value,copy_mode:tr.querySelector('[name=copy_mode]').value,norm_base:num(tr.querySelector('[name=norm_base]').value,100),fixed_notional:num(tr.querySelector('[name=fixed_notional]').value,10)};}
+function rowPayload(tr){return {wallet:tr.dataset.wallet,mode:tr.querySelector('[name=mode]').value,copy_mode:tr.querySelector('[name=copy_mode]').value,sender_alias:tr.querySelector('[name=sender_alias]').value,norm_base:num(tr.querySelector('[name=norm_base]').value,100),fixed_notional:num(tr.querySelector('[name=fixed_notional]').value,10)};}
 function age(ms){const n=Number(ms||0);if(!n)return '—';const d=Math.max(0,Date.now()-n);return d<60000?Math.round(d/1000)+'s':Math.round(d/60000)+'m';}
 function time(ms){const n=Number(ms||0);return n?new Date(n).toLocaleTimeString():'—';}
 function tsOf(p){const raw=p.fetched_at_ms||p.timestamp_ms||p.ts||p.time_ms; if(Number(raw)>0)return Number(raw); const s=p.timestamp||p.updated_at||p.created_at||p.time||''; const t=Date.parse(s); return Number.isFinite(t)?t:0;}
@@ -7772,7 +7787,7 @@ function renderWallets(){
     <td>${execHtml}</td>
     <td>${riskHtml}</td>
     <td style="font-size:11px">${lfStr}</td>
-    <td><div class="lc-cell-stack"><div class="lc-inline-controls"><select name="mode"><option ${mode==='LIVE'?'selected':''}>LIVE</option><option ${mode==='CLO'?'selected':''}>CLO</option><option ${mode==='OFF'?'selected':''}>OFF</option></select><select name="copy_mode"><option value="proportional" ${model!=='fixed'?'selected':''}>prop</option><option value="fixed" ${model==='fixed'?'selected':''}>fixed</option></select></div><div class="lc-inline-controls"><span class="lc-muted">F</span><input name="fixed_notional" value="${h(d.fixed_notional??10)}" style="width:58px"><span class="lc-muted">N</span><input name="norm_base" value="${h(d.norm_base??100)}" style="width:52px"></div><div class="lc-mini-actions"><button data-act="save" type="button">Save</button><button data-act="clo" type="button" title="Close-only: follow this leader's closes only, no new entries">CLO</button><button data-act="off" type="button">OFF</button><button data-act="archive" class="lc-danger" type="button">Archive</button></div></div></td>
+    <td><div class="lc-cell-stack"><div class="lc-inline-controls"><select name="mode"><option ${mode==='LIVE'?'selected':''}>LIVE</option><option ${mode==='CLO'?'selected':''}>CLO</option><option ${mode==='OFF'?'selected':''}>OFF</option></select><select name="copy_mode"><option value="proportional" ${model!=='fixed'?'selected':''}>prop</option><option value="fixed" ${model==='fixed'?'selected':''}>fixed</option></select></div><div class="lc-inline-controls"><label class="lc-muted">Alias</label><input name="sender_alias" value="${h((lcConfig.wallets||{})[d.wallet]?.sender_alias||'')}" placeholder="explicit alias" style="width:110px"><span class="lc-muted">F</span><input name="fixed_notional" value="${h(d.fixed_notional??10)}" style="width:58px"><span class="lc-muted">N</span><input name="norm_base" value="${h(d.norm_base??100)}" style="width:52px"></div><div class="lc-mini-actions"><button data-act="save" type="button">Save</button><button data-act="clo" type="button" title="Close-only: follow this leader's closes only, no new entries">CLO</button><button data-act="off" type="button">OFF</button><button data-act="archive" class="lc-danger" type="button">Archive</button></div></div></td>
   </tr>`;
  }).join('');
  root.querySelector('#lcWalletRows').innerHTML=rows||'<tr><td colspan="9">No live-copy wallets configured.</td></tr>';
@@ -8446,6 +8461,7 @@ async def add_live_config_wallet(req: Request):
         existing = config["wallets"].get(wallet) or archived.pop(wallet, {})
         config["wallets"][wallet] = _normalise_live_wallet_payload(body, existing)
         repair_live_config_consistency(config)
+        _enforce_sender_alias_uniqueness(config)
         _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
@@ -8470,6 +8486,7 @@ async def set_live_config_wallet(req: Request):
         else:
             raise ValueError("WALLET_NOT_FOUND")
         repair_live_config_consistency(config)
+        _enforce_sender_alias_uniqueness(config)
         _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))

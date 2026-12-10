@@ -3462,6 +3462,25 @@ class ConfigManager:
     def wallet_enabled(self, wallet: str) -> bool:
         return bval(self.wallet_cfg(wallet).get("enabled"), True)
 
+    def resolve_sender_alias(self, alias: str) -> Optional[str]:
+        """Resolve only a configured sender_alias; names and wallet fragments are never inferred."""
+        alias = str(alias or "")
+        if not alias:
+            return None
+        matches = [wallet for wallet, cfg in self.wallets().items()
+                   if str(cfg.get("sender_alias") or "") == alias]
+        return matches[0] if len(matches) == 1 else None
+
+    def wallet_admission(self, wallet: str) -> str:
+        wallet = normalise_wallet(wallet)
+        cfg = self.wallet_cfg(wallet)
+        if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
+            return "WALLET_DISABLED"
+        alias = str(cfg.get("sender_alias") or "")
+        if not alias or self.resolve_sender_alias(alias) != wallet:
+            return "SENDER_ALIAS_UNRESOLVED"
+        return ""
+
     def copy_mode(self, wallet: str) -> str:
         mode = str(self.wallet_cfg(wallet).get("copy_mode", "fixed")).lower().strip()
         return mode if mode in {"fixed", "proportional"} else "fixed"
@@ -11680,6 +11699,7 @@ class LiveCopyCore:
         self._deferred: Dict[str, Tuple[LeaderFill, float]] = {}  # fills held for unreadable exchange truth: guard key -> (fill, due)
         self._deferred_lock = threading.Lock()
         self._deferred_thread: Optional[threading.Thread] = None
+        self._admission_hold_logged: set[str] = set()
         self.async_dispatch = False  # main() turns this on in loop mode: polled fills go to the workers too
         # R0: pass a live provider, not a snapshot, so a wallet enabled later (or after a restart) is subscribed.
         self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill)
@@ -12549,6 +12569,11 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        admission = self.cfg.wallet_admission(fill.leader_wallet)
+        if admission:
+            self._hold_wallet_admission(fill, admission)
+            return False, "WALLET_ADMISSION_HELD", None
+        self._admission_hold_logged.discard(self._guard_key(fill))
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
@@ -12721,6 +12746,25 @@ class LiveCopyCore:
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
+
+    def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
+        key = self._guard_key(fill)
+        if key not in self._admission_hold_logged:
+            self._admission_hold_logged.add(key)
+            self.audit.append_reconciliation(
+                "FILL_ADMISSION_HELD", "WALLET_ADMISSION_HELD",
+                leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id, coin=fill.coin,
+                action="HOLD_UNTIL_WALLET_ENABLED_AND_ALIAS_RESOLVES", reject_category=reason,
+                terminal_state="WALLET_ADMISSION_HELD", engine_can_send="False",
+                notes=f"fill held without dedupe until this leader is enabled and its explicit sender alias resolves; reason={reason}",
+            )
+        delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
+        with self._deferred_lock:
+            self._deferred[key] = (fill, time.monotonic() + delay)
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not

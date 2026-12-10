@@ -48,7 +48,8 @@ def test_UI_WALLET_010_wallet_status_and_position_target_representation():
     normalize, namespace = wallet_normalizer()
     namespace["normalize_live_wallet_config"] = normalize
     payload = app_function("_normalise_live_wallet_payload", namespace)(
-        {"mode": "LIVE", "copy_mode": "proportional", "norm_base": 7500, "fixed_notional": 25}
+        {"mode": "LIVE", "copy_mode": "proportional", "norm_base": 7500, "fixed_notional": 25,
+         "sender_alias": "leader-b"}
     )
     status = normalize("0x" + "b" * 40, payload)
 
@@ -122,7 +123,7 @@ def test_UI_WALLET_019_active_wallet_subscription_coverage_is_reported():
     build_status = app_function("_build_live_top_status", namespace)
 
     status = build_status(
-        {"wallets": {"0x" + "b" * 40: {"mode": "LIVE", "enabled": True}}},
+        {"wallets": {"0x" + "b" * 40: {"mode": "LIVE", "enabled": True, "sender_alias": "leader-b"}}},
         {"ws_summary": {"ws_status": "WS_OK", "wallet_count": 0}, "wallets": {}},
         {}, {}, [], [], [],
     )
