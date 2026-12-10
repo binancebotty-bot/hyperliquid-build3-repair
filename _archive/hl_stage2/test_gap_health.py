@@ -553,6 +553,65 @@ def test_health_005_unrecognised_entry_hold_does_not_consume_fill(tmp_path):
     assert held is True
 
 
+def test_health_006_stale_truth_hold_is_replayable_not_consumed(tmp_path):
+    """A stale-truth ENTRY block (COPY_POLL_STALE) is a held fill, replayed once truth is fresh; never dropped."""
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    fill = engine.LeaderFill(
+        "health-006-stale-hold", wallet, "BTC", "BUY", 100.0, 1.0,
+        engine.utc_now_ms(), "WS_CAPTURED",
+    )
+    intent = core.intent_builder.build(fill, "COPY_POLL_STALE")
+    try:
+        deferred = core._defer_unreadable_truth(fill, intent, [fill.leader_fill_id])
+        held = core._guard_key(fill) in core._deferred
+    finally:
+        core.stop()
+
+    assert intent.decision == "SEND_BLOCKED_RISK", intent.decision
+    assert deferred is True, "stale-truth ENTRY block must be held for replay, not consumed"
+    assert held is True
+
+
+def test_health_007_stale_truth_checked_at_each_entry_sizing_decision(tmp_path, monkeypatch):
+    """The stale check runs per ENTRY sizing decision against the validated snapshot stamp, not only once per cycle:
+    a cycle that started fresh must not size an ENTRY after the stamp has gone stale."""
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "1000")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": engine.utc_now_ms(), "last_exchange_snapshot_refresh_ms": engine.utc_now_ms() - 60000},
+    )
+    core = _new_core()
+    sizing_calls = []
+    original_copy_notional = core.intent_builder._copy_notional
+
+    def count_sizing(*args, **kwargs):
+        sizing_calls.append(1)
+        return original_copy_notional(*args, **kwargs)
+
+    monkeypatch.setattr(core.intent_builder, "_copy_notional", count_sizing)
+    monkeypatch.setattr(core.intent_builder, "_order_value_px", lambda fill: fill.price)
+    monkeypatch.setattr(core.intent_builder.cfg, "is_symbol_allowed", lambda coin: (True, ""))
+    monkeypatch.setattr(core.intent_builder.cfg, "liquidity_block", lambda coin: (True, ""))
+    fill = engine.LeaderFill(
+        "health-007-stale-sizing", wallet, "BTC", "BUY", 100.0, 1.0,
+        engine.utc_now_ms(), "WS_CAPTURED",
+    )
+    try:
+        intent = core.intent_builder.build(fill, "")  # cycle gate passed: no reason carried in
+    finally:
+        core.stop()
+
+    assert intent.decision == "SEND_BLOCKED_RISK", intent.decision
+    assert "COPY_POLL_STALE" in intent.reason, intent.reason
+    assert sizing_calls == [], "stale validated stamp must block before copy sizing"
+
+
 # --------------------------------------------------------------------------- #
 # HEALTH-004 — local failure isolation
 # --------------------------------------------------------------------------- #

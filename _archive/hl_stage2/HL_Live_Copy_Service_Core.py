@@ -1187,6 +1187,19 @@ def send_terminal_state(status: str) -> str:
     return classify_terminal_state(status, "", "UNKNOWN_LIFECYCLE", True)
 
 
+def _validated_truth_stale_reason() -> str:
+    """COPY_POLL_STALE when the validated follower snapshot stamp is older than
+    HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS; "" when fresh. Only the complete-read stamp counts (see copy_poll_once)."""
+    state = load_json(COPY_POLL_STATE_FILE, {})
+    stamp = int(fnum(state.get("last_exchange_snapshot_refresh_ms"), 0)) if isinstance(state, dict) else 0
+    limit_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
+    # A missing stamp is already refused once per cycle by the cycle gate (fail closed there); this per-decision check
+    # refuses a stamp that exists and has gone stale since the cycle started.
+    if stamp and utc_now_ms() - stamp > limit_ms:
+        return "COPY_POLL_STALE"
+    return ""
+
+
 def stale_snapshot_replay_reason(fill: "LeaderFill", core_started_at_ms: int = PROCESS_STARTED_AT_MS) -> str:
     source = str(getattr(fill, "source", "") or "").upper()
     if not any(marker in source for marker in ("SNAPSHOT", "REPLAY", "REBUILD")):
@@ -4864,6 +4877,10 @@ class IntentBuilder:
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
+        if lifecycle in {"ENTRY", "ADD"} and not entry_block_reason:
+            # Per sizing decision: the cycle gate runs once per cycle, so the validated snapshot stamp is re-checked here
+            # before any ENTRY/ADD sizing (fails closed when the stamp is missing).
+            entry_block_reason = _validated_truth_stale_reason()
         if entry_block_reason == "COPY_POLL_STALE" and lifecycle in {"ENTRY", "ADD"}:
             return Intent(
                 intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
@@ -12731,7 +12748,7 @@ class LiveCopyCore:
             result = (sent, send_status, intent)
         return result
 
-    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "hold")
+    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "hold", "copy_poll_stale")
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
