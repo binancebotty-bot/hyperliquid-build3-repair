@@ -99,6 +99,43 @@ class SettleProducerTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen, ["cloid-0", "cloid-1"])
 
+    def test_duplicate_no_send_preserves_original_held_reservation(self):
+        self.ledger.reserve_close("wallet|BTC", "held", 0.5, 1.0)
+        self.ledger.settle_close("held", hold=True)
+        owner = type("Owner", (), {"ledger": self.ledger})()
+        wrapped = core._settles_close_reservation(
+            lambda *_args: (False, "SEND_NOT_ATTEMPTED", {"exchange_called": False})
+        )
+
+        wrapped(owner, type("Intent", (), {"intent_id": "held"})())
+
+        self.assertTrue(self.ledger._close_reserved()["held"]["hold"])
+        self.assertEqual(self.ledger.reserve_close("wallet|BTC", "next", 1.0, 1.0), 0.5)
+
+    def test_legacy_no_oid_row_outside_tail_recovers_by_cloid(self):
+        self.ledger.reserve_close("wallet|BTC", "legacy-held", 0.5, 1.0)
+        self.ledger.settle_close("legacy-held", hold=True)
+        seen = []
+        self.gateway._close_reservation_order_status = lambda oid="", cloid="": seen.append((oid, cloid)) or {
+            "state": "absent", "filled_size": 0.0, "no_fill_proved": True
+        }
+        old_tail_reader = core.read_csv_tail_rows
+        old_full_reader = core.read_csv_rows
+        core.read_csv_tail_rows = lambda *_args: []
+        core.read_csv_rows = lambda _path: [
+            {"intent_id": "legacy-held", "created_at_ms": "1", "exchange_order_id": "", "cloid": "legacy-cloid"},
+            {"intent_id": "legacy-held", "created_at_ms": "2", "exchange_order_id": "", "cloid": ""},
+        ]
+        try:
+            result = self.gateway.recover_held_close_reservations(limit=1)
+        finally:
+            core.read_csv_tail_rows = old_tail_reader
+            core.read_csv_rows = old_full_reader
+
+        self.assertEqual(result, {"attempted": 1, "resolved": 1})
+        self.assertEqual(seen, [("", "legacy-cloid")])
+        self.assertNotIn("legacy-held", self.ledger._close_reserved())
+
     def test_absence_without_terminal_proof_keeps_held_reservation(self):
         self.ledger.reserve_close("wallet|BTC", "held", 0.5, 1.0)
         self.ledger.settle_close("held", hold=True)

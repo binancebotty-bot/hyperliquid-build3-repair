@@ -5268,6 +5268,12 @@ class PendingCloseLedger:
 def _settles_close_reservation(send: Callable) -> Callable:
     """Settle reservations only when the exchange can no longer fill the close."""
     def wrapper(self, intent, timing=None):
+        ledger = getattr(self, "ledger", None)
+        prior_held = False
+        if ledger is not None:
+            with ledger._lock:
+                prior = ledger._close_reserved().get(intent.intent_id)
+                prior_held = bool(isinstance(prior, dict) and prior.get("hold"))
         recover = getattr(self, "recover_held_close_reservations", None)
         if callable(recover):
             try:
@@ -5277,7 +5283,7 @@ def _settles_close_reservation(send: Callable) -> Callable:
         try:
             ok, status, result = send(self, intent, timing)
         except Exception:
-            settle = getattr(getattr(self, "ledger", None), "settle_close", None)
+            settle = getattr(ledger, "settle_close", None)
             if settle is not None:
                 settle(intent.intent_id, hold=True)
             raise
@@ -5287,11 +5293,12 @@ def _settles_close_reservation(send: Callable) -> Callable:
         try:
             return ok, status, result
         finally:
-            settle = getattr(getattr(self, "ledger", None), "settle_close", None)
+            settle = getattr(ledger, "settle_close", None)
             if settle is None:
                 pass
             elif not isinstance(result, dict) or not result.get("exchange_called"):
-                settle(intent.intent_id, final_size=0.0)
+                if not prior_held:
+                    settle(intent.intent_id, final_size=0.0)
             elif result.get("recovery_live"):
                 settle(intent.intent_id, hold=True)
             elif status == "ORDER_REJECTED":
@@ -6834,7 +6841,8 @@ class SenderGateway:
         latest: Dict[str, Dict[str, Any]] = {}
         for row in sends:
             intent_id = str(row.get("intent_id") or "").strip()
-            if not intent_id:
+            if not intent_id or not (str(row.get("exchange_order_id") or "").strip()
+                                     or str(row.get("cloid") or "").strip()):
                 continue
             prior = latest.get(intent_id)
             if prior is None or fnum(row.get("created_at_ms"), 0) >= fnum(prior.get("created_at_ms"), 0):
@@ -6844,6 +6852,19 @@ class SenderGateway:
                 if isinstance(row, dict) and row.get("hold")]
         if not held:
             return {"attempted": 0, "resolved": 0}
+        if any(not (str(row.get("exchange_order_id") or "").strip()
+                    or str(row.get("cloid") or "").strip()) for _, row in held):
+            try:
+                for row in read_csv_rows(SEND_ATTEMPTS_CSV):
+                    intent_id = str(row.get("intent_id") or "").strip()
+                    if not intent_id or not (str(row.get("exchange_order_id") or "").strip()
+                                             or str(row.get("cloid") or "").strip()):
+                        continue
+                    prior = latest.get(intent_id)
+                    if prior is None or fnum(row.get("created_at_ms"), 0) >= fnum(prior.get("created_at_ms"), 0):
+                        latest[intent_id] = row
+            except Exception as exc:
+                log_error("close_reservation_recovery_history_read", exc)
         held.sort(key=lambda item: (int(fnum(item[1].get("recovery_attempts"), 0)),
                                    int(fnum(item[1].get("ts_ms"), 0)), item[0]))
         cap = min(32, max(0, int(fnum(limit, 8))))

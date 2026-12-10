@@ -11,13 +11,13 @@ HERE = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="settle_restart_critical_"))
 os.environ.update({
     "HL_LIVE_AUDIT_DIR": str(TMP),
-    "HL_LIVE_CONFIG_FILE": str(TMP / "live-config.json"),
     "HL_LIVE_ENV_FILE": str(TMP / "missing.env"),
     "HL_LEADER_NETWORK": "testnet",
     "HL_FOLLOWER_NETWORK": "testnet",
     "HL_LIVE_WS_ENABLED": "0",
     "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
 })
+os.environ.setdefault("HL_LIVE_CONFIG_FILE", str(TMP / "live-config.json"))
 sys.path.insert(0, str(HERE))
 import HL_Live_Copy_Service_Core as c  # noqa: E402
 
@@ -222,3 +222,9 @@ def test_set001_held_reservation_survives_restart_and_expiry_without_starving_ot
     restarted = c.ManualLedger(path=path)
     assert restarted.reserve_close("wallet|BTC", "later-close", 1.0, 1.0) == 0.0
     assert restarted.reserve_close("wallet2|BTC", "other-leader-close", 1.0, 1.0) == 1.0
+
+
+def test_fixture_preserves_lane_config_path():
+    expected = os.environ.get("SETTLE_TEST_CONFIG_FILE")
+    if expected:
+        assert os.environ["HL_LIVE_CONFIG_FILE"] == expected
