@@ -851,6 +851,8 @@ def save_ui_state(patch: Dict[str, Any]) -> Dict[str, Any]:
     raw_has_user_base = isinstance(raw_existing, dict) and "user_norm_base" in raw_existing
     existing = load_ui_state()
     merged = {**existing, **patch}
+    if isinstance(existing.get("ranking"), dict) and isinstance(patch.get("ranking"), dict):
+        merged["ranking"] = {**existing["ranking"], **patch["ranking"]}
     mode = str(merged.get("copy_mode", "proportional")).lower()
     merged["copy_mode"] = mode if mode in {"proportional", "fixed"} else "proportional"
     merged["norm_base"] = max(1.0, fnum(merged.get("norm_base"), DEFAULT_NORM_BASE))

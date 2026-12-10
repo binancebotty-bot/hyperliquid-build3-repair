@@ -22,6 +22,7 @@ import argparse
 import atexit
 import concurrent.futures
 import csv
+import errno
 
 # Audit rows can hold fields over the 128 KB csv default (Q22 classifier, Q23 engine startup both died on it).
 csv.field_size_limit(2**31 - 1)
@@ -3586,33 +3587,101 @@ def _safe_marker_name(value: str) -> str:
 
 
 _INFLIGHT_CLAIMS: set = set()  # copy fill ids this process is applying right now
+_INFLIGHT_CLAIM_TOKENS: Dict[str, str] = {}
+_INFLIGHT_CLAIM_OWNERS: Dict[str, int] = {}  # copy fill id -> thread ident of the claimant
 _INFLIGHT_CLAIMS_LOCK = threading.Lock()
 
 
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = None
+        close_handle = None
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            open_process.restype = ctypes.c_void_p
+            wait_for_single_object = kernel32.WaitForSingleObject
+            wait_for_single_object.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+            wait_for_single_object.restype = ctypes.c_ulong
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (ctypes.c_void_p,)
+            close_handle.restype = ctypes.c_int
+            handle = open_process(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:  # ERROR_INVALID_PARAMETER: the PID is positively absent
+                    return False
+                if error != 5:  # ERROR_ACCESS_DENIED proves a process exists; other errors are unknown
+                    log_error("pid_liveness_unknown", OSError(error, "OpenProcess failed"))
+                return True
+            wait = wait_for_single_object(handle, 0)
+            if wait == 0:  # WAIT_OBJECT_0: the process is terminated
+                return False
+            if wait == 0x102:  # WAIT_TIMEOUT: the process is still running
+                return True
+            error = ctypes.get_last_error()
+            log_error("pid_liveness_unknown", OSError(error, f"WaitForSingleObject returned {wait}"))
+            return True
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return True
+        finally:
+            if handle and close_handle is not None:
+                try:
+                    close_handle(handle)
+                except Exception as exc:
+                    log_error("pid_handle_close_failed", exc)
     try:
         os.kill(pid, 0)
         return True
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        log_error("pid_liveness_unknown", exc)
+        return True
 
 
-def commit_copy_fill_process_marker(copy_fill_id: str) -> None:
-    """The fill is fully applied and recorded: its claim becomes permanent (a .done sidecar)."""
+def commit_copy_fill_process_marker(copy_fill_id: str, owner_token: Optional[str] = None) -> bool:
+    """The fill is fully applied and recorded: its owned claim becomes permanent (a .done sidecar)."""
     try:
         marker_dir = AUDIT_DIR / "copy_fill_claims"
+        marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        marker_token = ""
+        if marker.exists():
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    marker_token = line[len("owner_token="):]
+                    break
+        with _INFLIGHT_CLAIMS_LOCK:
+            active_token = _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "")
+        expected_token = owner_token if owner_token is not None else active_token
+        if marker_token and expected_token != marker_token:
+            return False
+        if expected_token and not marker_token:
+            return False
         done = marker_dir / (_safe_marker_name(copy_fill_id) + ".done")
         fd = os.open(str(done), os.O_CREAT | os.O_WRONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+        with _INFLIGHT_CLAIMS_LOCK:
+            # release only this claimant's own token: a sibling's live claim on the same fill stays in flight
+            if _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "") in ("", expected_token):
+                _INFLIGHT_CLAIMS.discard(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
+                _INFLIGHT_CLAIM_OWNERS.pop(copy_fill_id, None)
+        return True
     except Exception as exc:
         log_error("commit_copy_fill_process_marker", exc)
+        return False
 
 
 def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Optional[Callable[[str], bool]]) -> bool:
@@ -3632,11 +3701,21 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
                 pid = int(fnum(line[4:], 0))
     except Exception:
         return False
-    if pid != os.getpid() and _pid_alive(pid):
-        return False  # another live process is working on it
+    if pid != os.getpid():
+        try:
+            if _pid_alive(pid):
+                return False  # another live process is working on it
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return False
     if applied_check is not None and applied_check(copy_fill_id):
         try:
-            commit_copy_fill_process_marker(copy_fill_id)  # the ledger has it: finish the claim, never apply twice
+            owner_token = ""
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    owner_token = line[len("owner_token="):]
+                    break
+            commit_copy_fill_process_marker(copy_fill_id, owner_token)  # saved ledger: finish the claim, never apply twice
         except Exception:
             pass
         return False
@@ -3647,37 +3726,59 @@ def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Option
     return True
 
 
-def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+class CopyFillClaimRetry(Exception):
+    """The claim could not be established or disproved; leave the fill eligible for another poll."""
+
+
+def _claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
     """COPY_FILL_XPROC_DEDUPE_WINAGENT: cross-process copy fill claim guard. Two-phase: a claim is only permanent once
     commit_copy_fill_process_marker ran; an uncommitted claim left by a crash is recovered (see _stale_claim_released)."""
     try:
         marker_dir = AUDIT_DIR / "copy_fill_claims"
         marker_dir.mkdir(parents=True, exist_ok=True)
         marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        if marker.with_suffix(".done").exists():
+            return False
         # a marker written while the poll doubled the tid (hash:tid:tid) also claims hash:tid
         tid = str(copy_fill_id).rsplit(":", 1)[-1] if str(copy_fill_id).count(":") >= 1 else ""
         if tid and (marker_dir / (_safe_marker_name(f"{copy_fill_id}:{tid}") + ".claim")).exists():
-            return False
+            raise CopyFillClaimRetry(copy_fill_id)
         for _attempt in (0, 1):
             try:
                 fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 if _attempt == 0 and _stale_claim_released(marker, copy_fill_id, applied_check):
                     continue
-                return False
+                if marker.with_suffix(".done").exists() or (applied_check is not None and applied_check(copy_fill_id)):
+                    return False
+                raise CopyFillClaimRetry(copy_fill_id)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n")
+                owner_token = os.urandom(16).hex()
+                f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n"
+                        f"owner_token={owner_token}\n")
                 f.flush()
                 os.fsync(f.fileno())
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIMS.add(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS[copy_fill_id] = owner_token
+                _INFLIGHT_CLAIM_OWNERS[copy_fill_id] = threading.get_ident()
             return True
-        return False
+        raise CopyFillClaimRetry(copy_fill_id)
+    except CopyFillClaimRetry:
+        raise
     except FileExistsError:
-        return False
+        raise CopyFillClaimRetry(copy_fill_id)
     except Exception as exc:
         log_error("claim_copy_fill_process_marker", exc)
-        return True
+        raise CopyFillClaimRetry(copy_fill_id) from exc
+
+
+def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+    """Boolean compatibility API; matchers use the retry-aware form above."""
+    try:
+        return _claim_copy_fill_process_marker(copy_fill_id, applied_check)
+    except CopyFillClaimRetry:
+        return False
 
 
 DEDUPE_IDS_JSONL_NAME = "dedupe_ids.jsonl"
@@ -3795,6 +3896,18 @@ class DedupeStore:
             self.processed_copy.add(fill_id)
             self._pending_copy.add(fill_id)
             return True
+
+    def release_copy(self, fill_id: str) -> None:
+        """Return an unconfirmed copy fill to the poll after a transient claim refusal."""
+        with self._lock:
+            if fill_id not in self._pending_copy:
+                return
+            self.processed_copy.discard(fill_id)
+            self._pending_copy.discard(fill_id)
+            try:
+                self._jsonl_new_copy.remove(fill_id)
+            except ValueError:
+                pass
 
     def confirm_copy(self, fill_id: str) -> None:
         """The copy fill was applied/recorded: now (and only now) the id is persisted."""
@@ -9314,7 +9427,7 @@ class SenderGateway:
         return out
 
     def _release_intent(self, wallet: str, coin: str, side: str, amount: float, mid: float, now: int) -> "Intent":
-        """One reduce-only EXIT for a parked balance (copy side as recorded: BUY closes a short)."""
+        """One EXIT intent for a parked balance (copy side as recorded: BUY closes a short)."""
         fill = LeaderFill(f"pending_release:{wallet}:{coin}:{now}", wallet, coin, side, mid, amount, now, "PENDING_RELEASE")
         sleeve = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0)
         return Intent(f"pending_release:{wallet}:{coin}:{now}", fill, side, amount, amount * mid, "ON", "fixed", "EXIT_ALLOWED",
@@ -10565,7 +10678,7 @@ class CopyFillMatcher:
             return False
         # Pre-set copy_fill_id so apply_copy_fill uses the execution-event key (hash:tid)
         # rather than hash alone, ensuring the sleeve and live_fills both track by execution event.
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -10865,7 +10978,7 @@ class CopyFillMatcher:
                 exchange_net=start + delta, action="MANUAL_REVIEW_LIQUIDATION", terminal_state="LIQUIDATION_NOT_APPLIED",
                 notes=f"exchange liquidation {side} {size} @ {price}: {why}; ledger left unchanged")
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             return False
         left = size
         for i, (wallet, sz) in enumerate(sorted(sleeves, key=lambda r: -abs(r[1]))):
@@ -10943,7 +11056,7 @@ class CopyFillMatcher:
                 candidates.append((normalise_wallet(wallet), sleeve, manual_size))
         if len(candidates) != 1:
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -10988,14 +11101,36 @@ class CopyFillMatcher:
 
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
+        retry_claim = False
+        result = False
         try:
             with prof("send_lock:copy_fill_apply"):
                 result = self._match_and_apply(copy_fill, intents_by_id)
-        finally:  # whatever happened, this process is no longer working on the claim
+        except CopyFillClaimRetry:
+            retry_claim = True
+        finally:  # only the claim this thread holds is finished or released here; a live sibling's claim is untouched
+            me = threading.get_ident()
             with _INFLIGHT_CLAIMS_LOCK:
-                _INFLIGHT_CLAIMS.discard(copy_id)
-        if result:
-            commit_copy_fill_process_marker(copy_id)
+                my_token = _INFLIGHT_CLAIM_TOKENS.get(copy_id, "") if _INFLIGHT_CLAIM_OWNERS.get(copy_id) == me else ""
+                sibling_holds = bool(_INFLIGHT_CLAIM_TOKENS.get(copy_id)) and not my_token
+                if my_token:
+                    _INFLIGHT_CLAIMS.discard(copy_id)
+                    if not result:  # failed or raised: nothing was applied, so the claim is released for a replay
+                        _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                        _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        if result and my_token:
+            commit_copy_fill_process_marker(copy_id, my_token)
+            with _INFLIGHT_CLAIMS_LOCK:
+                if _INFLIGHT_CLAIM_TOKENS.get(copy_id) == my_token:
+                    _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                    _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        elif result and not sibling_holds:
+            commit_copy_fill_process_marker(copy_id)  # applied with no claim in flight: record it as done
+        if retry_claim:
+            cb = self.__dict__.get("on_retry")
+            if cb is not None:
+                cb(copy_id)
+            return False
         cb = self.__dict__.get("on_complete")
         if cb is not None:  # reached only when no exception escaped: the outcome is on record, persist the id
             cb(copy_id)
@@ -11060,7 +11195,7 @@ class CopyFillMatcher:
                 notes=f"copy fill has no matching intent; side={side}; oid={oid}; reason={reason}; terminal_state={terminal_state}",
             )
             return False
-        if not claim_copy_fill_process_marker(copy_id, self._applied_check):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -11692,6 +11827,7 @@ class LiveCopyCore:
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
         self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
+        self.matcher.on_retry = self.dedupe.release_copy
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
         self.intent_builder.resting_exposure = self.sender.resting_entry_exposure
@@ -13134,6 +13270,14 @@ class LiveCopyCore:
         poll_end_ms = utc_now_ms()
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
+        fetched_copy_fills = copy_fills
+        if copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
+            retained = copy_state.get("pending_copy_fills", [])
+            retained = [row for row in retained if isinstance(row, dict)] if isinstance(retained, list) else []
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for raw_copy in retained + [row for row in fetched_copy_fills if isinstance(row, dict)]:
+                by_id.setdefault(CopyAccountIngestor.copy_fill_id(raw_copy), raw_copy)
+            copy_fills = list(by_id.values())
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
         copy_resume_ms = 0
@@ -13149,7 +13293,7 @@ class LiveCopyCore:
         deferred = 0
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills:
             try:
-                update_xyz_position_state_from_fills(copy_fills, "copy_account_poll")
+                update_xyz_position_state_from_fills(fetched_copy_fills, "copy_account_poll")
             except Exception as exc:
                 log_error("xyz_position_state_update", exc)
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills and not self.dedupe.copy_account_baseline_set:
@@ -13213,6 +13357,11 @@ class LiveCopyCore:
                     else:
                         summary.copy_fills_unmatched += 1
         if copy_status == "COPY_ACCOUNT_POLLED":
+            retry_copy_fills = [
+                raw_copy for raw_copy in copy_fills
+                if CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
+                and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.matcher.matched_copy_fill_ids
+            ]
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
@@ -13241,6 +13390,7 @@ class LiveCopyCore:
                      "poll_ms": int((time.monotonic() - t0) * 1000), "status": summary.copy_account_status,
                      "slowest_sections": prof_take()}
             small = {"last_copy_poll_ms": next_cursor,
+                     "pending_copy_fills": retry_copy_fills,
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             with prof("copy_state_write"):
@@ -13536,6 +13686,9 @@ class LiveCopyCore:
                     self._fill_trace("poll_queue_full", fill)
                     # queue full: never send on this thread (it would break one-worker-per-coin); the fill is
                     # not marked handled, so the next poll offers it again
+                    if _cursor_updates is not None:
+                        _wallet = str(fill.leader_wallet)
+                        _cursor_updates[_wallet] = min(_cursor_updates.get(_wallet, fill.timestamp_ms), fill.timestamp_ms)
                     log_error("poll_dispatch_deferred", RuntimeError(f"send queue full, fill {fill.leader_fill_id} deferred"))
                     continue
                 sync_fills.append(fill)
@@ -13543,6 +13696,10 @@ class LiveCopyCore:
                 self._process_leader_fill(fill, summary, self._entry_sends_blocked_reason)
             if _cursor_updates is not None:
                 # Persist the cursor only after this cycle's fills are queued or handled.
+                # Recheck after dispatch: this cycle's WS and poll fills were not in _pending_ts when
+                # the proposed cursor was first calculated above.
+                for _w, _cursor in list(_cursor_updates.items()):
+                    _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
                 try:
                   with RUNTIME_STATE_LOCK:
                     _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
