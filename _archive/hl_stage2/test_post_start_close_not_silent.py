@@ -16,7 +16,7 @@ def _run() -> int:
     wallet = "0x6e88dc3708afc2b0032eeff625df78dcde1e741a"
     now_ms = m.utc_now_ms()
     cfg = {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"},
-           "wallets": {wallet: {"enabled": True, "mode": "LIVE", "copy_mode": "proportional", "fixed_notional": 10.0,
+           "wallets": {wallet: {"enabled": True, "sender_alias": "alias-post-start", "mode": "LIVE", "copy_mode": "proportional", "fixed_notional": 10.0,
                                 "max_diff_pct": 0.1, "norm_base": 100.0, "leader_equity_base": 1000.0, "daily_loss_limit": 0.0}}}
     m.atomic_write_json(m.LIVE_CONFIG_FILE, cfg)
     m.atomic_write_json(m.CORE_RUNTIME_STATE_FILE, {"live_start_ms": now_ms - 60_000})

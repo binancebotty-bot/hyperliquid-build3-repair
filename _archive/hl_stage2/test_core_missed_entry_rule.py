@@ -70,7 +70,7 @@ def main() -> None:
 
     def config(**gc):
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON", **gc}, "wallets": {
-            LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
+            LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 
     seq = [0]
 
@@ -247,7 +247,7 @@ def main() -> None:
 
     # the running engine withdraws before it handles the leader's reduce
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     fake.cancel_reply = {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"]}}}
     core.sender._exchange_client_for_coin = lambda coin: (fake, "BTC")
@@ -265,7 +265,7 @@ def main() -> None:
     def m8_core(send_on):
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send_on,
                                                   "global_controls": {"send_mode": "ON" if send_on else "OFF"}, "wallets": {
-            LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
+            LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
         k = c.LiveCopyCore(source_csv=tmp / "none.csv")
         k.sender._exchange_client_for_coin = lambda coin: (fake, "BTC")
         # the fill read is made outside the send lock, the ledger half inside it (run 5)
@@ -342,7 +342,7 @@ def main() -> None:
     check("M6_LATE_ENTRY_WITH_A_FRESH_CLOSE_IS_SEEN", list(skip) == [recent[0].leader_fill_id], str(skip))
 
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000,
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000,
                  "enabled_at_ms": old - 1000}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     handled = []
@@ -518,7 +518,7 @@ def main() -> None:
         return [r for r in c.read_csv_rows(c.RECONCILIATION_CSV)
                 if r.get("status") == status and (oid is None or r.get("exchange_order_id") == oid)]
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON", "marketable_bps": 20}, "wallets": {
-        LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
     set_mids(100.0, 100.0)
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK

@@ -53,7 +53,7 @@ def main() -> None:
     c.requests.post = offline
     c.USER_WALLET = FOLLOWER
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}}})
+        A: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-a", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}}})
     slow_cycle = {"sec": 0.0}
     real_integrity = c.write_live_integrity_status
 

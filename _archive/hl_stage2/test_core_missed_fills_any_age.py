@@ -71,7 +71,7 @@ def main():
     c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(exposure)
     c.LEADER_FETCHER = c.EXPOSURE_FETCHER
     wallets = {
-        w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12)
+        w: dict(enabled=True, sender_alias=f"alias-{w}", mode="ON", copy_mode="fixed", fixed_notional=12)
         for w in (LEADER_A, LEADER_B)
     }
     c.atomic_write_json(

@@ -81,7 +81,7 @@ def main() -> None:
     def config(wallets=(A, B), copy_mode="fixed", send=False, **gc):
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send,
                                                   "global_controls": {**({"send_mode": "ON"} if send else {}), **gc}, "wallets": {
-            w: {"enabled": True, "mode": "ON", "copy_mode": copy_mode, "fixed_notional": 12} for w in wallets}})
+            w: {"enabled": True, "sender_alias": f"alias-{w}", "mode": "ON", "copy_mode": copy_mode, "fixed_notional": 12} for w in wallets}})
 
     seq = [0]
 

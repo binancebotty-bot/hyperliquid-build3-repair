@@ -45,7 +45,7 @@ c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(EXP)
 c.LEADER_FETCHER = c.EXPOSURE_FETCHER
 c.atomic_write_json(c.LIVE_CONFIG_FILE, {
     "auto_send_enabled": False, "global_controls": {"min_notional": 1},
-    "wallets": {LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}}})
+    "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}}})
 core = c.LiveCopyCore(source_csv=tmp / "none.csv")
 core._hot_stop_event.set()
 for t in core._hot_threads:
