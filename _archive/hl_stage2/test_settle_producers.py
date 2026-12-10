@@ -179,6 +179,64 @@ class SettleProducerTests(unittest.TestCase):
         self.assertEqual(result, {"attempted": 1, "resolved": 1})
         self.assertNotIn("hold", self.ledger._close_reserved().get("held", {}))
 
+    # --- review 287c31a6: no send-path history read, background resolution, network-agnostic -------------
+    def test_send_path_does_not_read_send_history(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        reads = []
+        old_tail, old_full = core.read_csv_tail_rows, core.read_csv_rows
+        core.read_csv_tail_rows = lambda *a: reads.append("tail") or old_tail(*a)
+        core.read_csv_rows = lambda *a: reads.append("full") or old_full(*a)
+        kicked = []
+        self.gateway._kick_close_reservation_recovery = lambda: kicked.append(1)
+        wrapped = core._settles_close_reservation(lambda *_a: (True, "ORDER_SENT", {"exchange_called": True, "oid": "9"}))
+        try:
+            wrapped(self.gateway, type("Intent", (), {"intent_id": "other"})())
+        finally:
+            core.read_csv_tail_rows, core.read_csv_rows = old_tail, old_full
+        self.assertEqual(reads, [])
+        self.assertEqual(kicked, [1])
+
+    def test_background_pass_resolves_held_row_outside_tail(self):
+        self.hold("legacy-held", 0.5)
+        self.write_send("legacy-held", cloid="legacy-cloid", created_ms=1)
+        for i in range(40):
+            self.write_send(f"filler-{i}", cloid=f"f-{i}", created_ms=i + 2)
+        os.environ["HL_LIVE_INTEGRITY_TAIL_BYTES"] = "600"
+        core._XNET = FakeXnet(order_response("filled", "1", "0.6"))
+        self.assertEqual(self.gateway.recover_held_close_reservations(limit=8)["attempted"], 0)
+        result = self.gateway.recover_held_close_reservations_full_history(limit=8)
+        self.assertEqual(result["resolved"], 1)
+        row = self.ledger._close_reserved()["legacy-held"]
+        self.assertNotIn("hold", row)
+        self.assertAlmostEqual(row["size"], 0.4)  # capped at the exchange's filled size, awaiting booking
+
+    def test_held_row_without_any_evidence_is_reported_loudly(self):
+        self.hold("orphan", 0.5)
+        result = self.gateway.recover_held_close_reservations_full_history(limit=8)
+        self.assertEqual(result["no_evidence"], 1)
+        self.assertTrue(self.ledger._close_reserved()["orphan"]["hold"])
+
+    def test_recovery_resolves_on_mainnet_too(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        old_net = core.FOLLOWER_NETWORK
+        core.FOLLOWER_NETWORK = "mainnet"
+        core._XNET = FakeXnet(order_response("filled", "1", "0.6"))
+        try:
+            result = self.gateway.recover_held_close_reservations(limit=1)
+        finally:
+            core.FOLLOWER_NETWORK = old_net
+        self.assertEqual(result, {"attempted": 1, "resolved": 1})
+
+    def test_kick_runs_one_background_pass_off_thread(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        core._XNET = FakeXnet(order_response("filled", "1", "0.6"))
+        self.gateway._kick_close_reservation_recovery()
+        self.gateway.__dict__["_close_recovery_thread"].join(10)
+        self.assertNotIn("hold", self.ledger._close_reserved()["held"])
+
 
 if __name__ == "__main__":
     unittest.main()

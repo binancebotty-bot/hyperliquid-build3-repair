@@ -894,6 +894,10 @@ def fnum(value: Any, default: float = 0.0) -> float:
         return default
 
 
+_CLOSE_RECOVERY_KICK_LOCK = threading.Lock()
+CLOSE_RECOVERY_MIN_INTERVAL_SEC = 30.0
+
+
 def _strict_size(value: Any) -> float:
     """A finite, non-negative size from exchange evidence. Anything else raises, so it can never release a reservation
     (fnum() would silently turn garbage into 0, which reads as 'no fill')."""
@@ -5288,12 +5292,12 @@ def _settles_close_reservation(send: Callable) -> Callable:
             with ledger._lock:
                 prior = ledger._close_reserved().get(intent.intent_id)
                 prior_held = bool(isinstance(prior, dict) and prior.get("hold"))
-        recover = getattr(self, "recover_held_close_reservations", None)
-        if callable(recover):
+        kick = getattr(self, "_kick_close_reservation_recovery", None)
+        if callable(kick):  # non-blocking: held reservations are resolved by a background pass, never on the send path
             try:
-                recover()
+                kick()
             except Exception as exc:
-                log_error("close_reservation_recovery", exc)
+                log_error("close_reservation_recovery_kick", exc)
         try:
             ok, status, result = send(self, intent, timing)
         except Exception:
@@ -6843,8 +6847,8 @@ class SenderGateway:
 
 
     def recover_held_close_reservations(self, limit: int = 8) -> Dict[str, int]:
-        """Recheck a bounded batch of held close reservations using their durable OID or CLOID."""
-        if not self.ledger or str(FOLLOWER_NETWORK).lower() != "testnet":
+        """Recheck a bounded batch of held close reservations whose send evidence is in the bounded tail."""
+        if not self.ledger:
             return {"attempted": 0, "resolved": 0}
         try:
             tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
@@ -6852,6 +6856,45 @@ class SenderGateway:
         except Exception as exc:
             log_error("close_reservation_recovery_read", exc)
             return {"attempted": 0, "resolved": 0}
+        out = self._recover_held_from_rows(sends, limit, full_history=False)
+        return {"attempted": out["attempted"], "resolved": out["resolved"]}
+
+    def recover_held_close_reservations_full_history(self, limit: int = 8) -> Dict[str, int]:
+        """Background only (never the send path): resolve held reservations from the whole send history, and report
+        loudly any hold that has no send evidence at all, since it would otherwise block close capacity forever."""
+        if not self.ledger:
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        with self.ledger._lock:
+            if not any(isinstance(r, dict) and r.get("hold") for r in self.ledger._close_reserved().values()):
+                return {"attempted": 0, "resolved": 0, "no_evidence": 0}  # nothing held: skip the history read
+        try:
+            sends = read_csv_rows(SEND_ATTEMPTS_CSV)
+        except Exception as exc:
+            log_error("close_reservation_recovery_history_read", exc)
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        return self._recover_held_from_rows(sends, limit, full_history=True)
+
+    def _kick_close_reservation_recovery(self) -> None:
+        """Non-blocking: start at most one background recovery pass, throttled. Safe to call from the send path."""
+        with _CLOSE_RECOVERY_KICK_LOCK:
+            running = self.__dict__.get("_close_recovery_thread")
+            if running is not None and running.is_alive():
+                return
+            now = time.monotonic()
+            if now - self.__dict__.get("_close_recovery_last", -1e9) < CLOSE_RECOVERY_MIN_INTERVAL_SEC:
+                return
+            self.__dict__["_close_recovery_last"] = now
+            thread = threading.Thread(target=self._close_recovery_pass, name="close-reservation-recovery", daemon=True)
+            self.__dict__["_close_recovery_thread"] = thread
+            thread.start()
+
+    def _close_recovery_pass(self) -> None:
+        try:
+            self.recover_held_close_reservations_full_history(limit=8)
+        except Exception as exc:
+            log_error("close_reservation_recovery_background", exc)
+
+    def _recover_held_from_rows(self, sends: List[Dict[str, str]], limit: int, full_history: bool) -> Dict[str, int]:
         latest: Dict[str, Dict[str, Any]] = {}
         for row in sends:
             intent_id = str(row.get("intent_id") or "").strip()
@@ -6865,9 +6908,11 @@ class SenderGateway:
         held = [(intent_id, row) for intent_id, row in reservations.items()
                 if isinstance(row, dict) and row.get("hold")]
         if not held:
-            return {"attempted": 0, "resolved": 0}
-        # Held rows whose only send evidence has rotated out of the bounded tail stay held (fail closed). A full-file
-        # scan here would block the send path, so it is never done.
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        no_evidence = sum(1 for intent_id, _ in held if intent_id not in latest)
+        if full_history and no_evidence:
+            log_error("close_reservation_no_send_evidence", RuntimeError(
+                f"RED: {no_evidence} held close reservation(s) have no send evidence in full history; still held"))
         held.sort(key=lambda item: (int(fnum(item[1].get("recovery_attempts"), 0)),
                                    int(fnum(item[1].get("ts_ms"), 0)), item[0]))
         cap = min(32, max(0, int(fnum(limit, 8))))
@@ -6896,7 +6941,7 @@ class SenderGateway:
                     current["recovery_attempts"] = int(fnum(current.get("recovery_attempts"), 0)) + 1
                     current["recovery_last_ms"] = utc_now_ms()
                     atomic_write_json(self.ledger._reserve_path, self.ledger._close_reserved())
-        return {"attempted": attempted, "resolved": resolved}
+        return {"attempted": attempted, "resolved": resolved, "no_evidence": no_evidence}
 
 
     def _queue_exit_recovery_if_needed(
