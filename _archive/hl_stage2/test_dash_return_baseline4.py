@@ -19,12 +19,12 @@ sys.path.insert(0, str(ROOT))
 LANE_TMP = Path(r"C:\Users\wigmore\lanes\_tmp")
 CFG_DIR = LANE_TMP / "cfg"
 CFG_DIR.mkdir(parents=True, exist_ok=True)
-CFG_FILE = CFG_DIR / "baseline4.json"
+CFG_FILE = CFG_DIR / "baseline6.json"
 CFG_FILE.write_text("{}", encoding="utf-8")
 os.environ.update({
     "HL_LIVE_CONFIG_FILE": str(CFG_FILE),
-    "HL_LIVE_ENV_FILE": str(CFG_DIR / "baseline4-missing.env"),
-    "HL_LIVE_AUDIT_DIR": str(LANE_TMP / "baseline4-script-audit"),
+    "HL_LIVE_ENV_FILE": str(CFG_DIR / "baseline6-missing.env"),
+    "HL_LIVE_AUDIT_DIR": str(LANE_TMP / "baseline6-script-audit"),
     "HL_LIVE_WS_ENABLED": "0",
     "HL_LIVE_AUTO_SEND_ENABLED": "0",
     "HL_LIVE_LIQ_PARITY": "0",
