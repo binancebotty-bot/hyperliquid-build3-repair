@@ -7662,15 +7662,18 @@ class SenderGateway:
         return intent.intent_id in known
 
     def _record_placed_order(self, intent: Intent, oid: str, size: float, px: float, reduce_only: bool, order_type: str,
-                             terminal_state: str, action: str, notes: str) -> None:
+                             terminal_state: str, action: str, notes: str, *, intent_id: str, cloid: str) -> None:
         """Every order the engine places is in send_attempts with its order id, so its fills (now or later) are
         matched to the ledger. Run 4: standing recovery closes were only in reconciliation.csv, the copy poll could
-        not match their fills, and the ledger kept positions the exchange had closed."""
+        not match their fills, and the ledger kept positions the exchange had closed.
+        R1 (10 Dec): the row names the PHYSICAL order: its own cloid, the id it is filed under (the reservation for a
+        recovery close, never the IOC's id) and the attempt id the normal send path derives from that pair, so durable
+        replay matches it and a second recording of the same order is the same row."""
         delta = ManualLedger.signed_delta(intent.copy_side, size)
         self.audit.append_send_attempt({
             "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
-            "attempt_id": stable_hash(["attempt", intent.intent_id, oid, order_type]),
-            "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+            "attempt_id": stable_hash(["attempt", intent_id, cloid]), "cloid": cloid,
+            "intent_id": intent_id, "leader_fill_id": intent.fill.leader_fill_id,
             "leader_wallet": intent.fill.leader_wallet, "coin": intent.fill.coin, "side": intent.copy_side,
             "order_type": order_type, "limit_price": px, "copy_size": size, "copy_notional": abs(size * px),
             "reduce_only_sent": str(bool(reduce_only)), "sleeve_id": intent.sleeve_id, "position_id": intent.position_id,
@@ -8112,10 +8115,11 @@ class SenderGateway:
                     notes=f"standing remainder {_sz} at {limit_px} is below the minimum notional; owed balance kept")
                 return False
             close_size = _sz
+            _recovery_cloid = generate_cloid(f"{res_id}:exit-recovery:{close_size}:{limit_px}:Gtc")
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(f"{res_id}:exit-recovery:{close_size}:{limit_px}:Gtc"),
+                                                  limit_px, "Gtc", _ro, cloid=_recovery_cloid,
                                                   lifecycle=classify_send_lifecycle(rec_intent), intent=rec_intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
@@ -8137,7 +8141,8 @@ class SenderGateway:
             if ok and oid:
                 self._record_placed_order(intent, oid, close_size, limit_px, _ro, "REAL_GTC_RECOVERY_CLOSE",
                                           "EXIT_RECOVERY_ACTIVE", "STANDING_LIMIT_CLOSE",
-                                          f"standing close (reduce_only={_ro}) for what the IOC close did not fill; {notes}")
+                                          f"standing close (reduce_only={_ro}) for what the IOC close did not fill; {notes}",
+                                          intent_id=res_id, cloid=_recovery_cloid)
             self.audit.append_reconciliation(
                 "EXIT_RECOVERY", "EXIT_RECOVERY_QUEUED" if ok else "EXIT_RECOVERY_QUEUE_FAILED",
                 leader_wallet=intent.fill.leader_wallet,
