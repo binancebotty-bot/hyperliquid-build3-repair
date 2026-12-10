@@ -219,7 +219,8 @@ DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -
 _DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
 _DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
 _DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
-_BLOCKED_FILL_ALERTED: set = set()  # (coin, decision) faults already alerted; cleared by any non-blocked send
+_BLOCKED_FILL_ALERTED: set = set()
+_UNREADABLE_COPY_ALERT_PENDING: set = set()  # coins copied with an unreadable 24h notional; alert row written on the send  # (coin, decision) faults already alerted; cleared by any non-blocked send
 DAY_NOTIONAL_TTL_MS = 3_600_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
@@ -1190,6 +1191,30 @@ def classify_operator_action(status: str, reject_category: str = "", lifecycle: 
     if terminal_state == "PRICE_SANITY_REJECTED":
         return "NO_SEND_PRICE_SANITY"
     return "REVIEW_REQUIRED"
+
+
+UNRESOLVED_SYMBOL_MARKERS = ("CACHE_MISS", "UNRESOLVED", "UNREADABLE", "UNIVERSE", "UNPRICED", "NO FRESH", "NOT IN", "NOT_IN")
+
+
+def symbol_unavailable_classification(reason: Any) -> str:
+    """A SYMBOL_UNAVAILABLE entry or add is a valid exclusion only for a deliberate block or the configured liquidity
+    floor. A symbol that could not be resolved, priced or read is a red fault, never a valid exclusion (10 Dec)."""
+    text = str(reason or "").upper()
+    if any(marker in text for marker in UNRESOLVED_SYMBOL_MARKERS):
+        return "ACTIVE_RED"
+    return "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
+
+
+def critical_alert_rows(rows: List[Dict[str, Any]], now_ms: int, window_ms: int) -> List[Dict[str, Any]]:
+    """Reconciliation rows marked CRITICAL and written inside the window. Any such row forces the integrity status RED."""
+    out = []
+    for r in rows:
+        if str(r.get("severity") or "").strip().upper() != "CRITICAL":
+            continue
+        ms = int(fnum(r.get("created_at_ms"), 0))
+        if ms and now_ms - ms <= window_ms:
+            out.append(r)
+    return out
 
 
 def classify_integrity_severity(terminal_state: str, severity: str = "") -> str:
@@ -2898,8 +2923,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 classification = "ACTIVE_RED"
                 reason = "send_attempt exists but is not proven copied and reconciled"
         elif decision == "SYMBOL_UNAVAILABLE":
-            classification = "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
-            reason = "this symbol cannot be traded on the follower account, so no order was sent"
+            classification = symbol_unavailable_classification(row.get("reason"))
+            reason = ("this symbol cannot be traded on the follower account, so no order was sent"
+                      if classification == "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
+                      else "leader fill not copied: symbol could not be resolved, priced or read; red while unresolved")
         elif decision in {"EXCLUDED_BY_CONFIG", "SKIPPED_BY_CONFIG", "COPY_DISABLED_BY_CONFIG"}:
             classification = "EXPLICITLY_EXCLUDED_BY_CONFIG"
             reason = "intent decision proves config exclusion"
@@ -3274,7 +3301,14 @@ def build_live_integrity_status() -> Dict[str, Any]:
     with _DAY_NOTIONAL_ALERT_LOCK:
         unreadable_notional_coins = sorted(_DAY_NOTIONAL_UNREADABLE_ALERTED)
     for coin in unreadable_notional_coins:
-        reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; opens/adds safely suppressed")
+        reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; leader copies go through with a CRITICAL alert")
+    if unreadable_notional_coins:
+        risk = "RED"  # an unreadable notional is never green
+    _critical_rows = critical_alert_rows(recon, now, missed_terminal_window_ms)
+    if _critical_rows:
+        risk = "RED"
+        reasons.append(f"CRITICAL alert rows present: {len(_critical_rows)}; "
+                       + ",".join(sorted({str(r.get("status") or r.get("event") or "?") for r in _critical_rows})[:6]))
     if exchange_manual_mismatches:
         reasons.append("exchange/manual position mismatch requires assignment or repair")
     _leader_net: Dict[Tuple[str, str], float] = {}
@@ -3952,6 +3986,8 @@ class ConfigManager:
             # through; the per-order and exposure caps remain the safety net. Loud, never silent.
             msg = f"24H_NOTIONAL_UNREADABLE for {canonical_coin_key(coin)}; copy allowed, CRITICAL (per-order caps apply)"
             print("CRITICAL: " + msg, file=sys.stderr)
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                _UNREADABLE_COPY_ALERT_PENDING.add(canonical_coin_key(coin))
             return True, msg
         if vol < threshold:
             return False, f"ILLIQUID_BELOW_24H_NOTIONAL {vol:.0f} < {threshold:.0f} USD"
@@ -13512,6 +13548,16 @@ class LiveCopyCore:
         coin = canonical_coin_key(fill.coin)
         if send_status != "INTENT_NOT_SEND_ALLOWED":
             with _DAY_NOTIONAL_ALERT_LOCK:
+                if coin in _UNREADABLE_COPY_ALERT_PENDING:
+                    _UNREADABLE_COPY_ALERT_PENDING.discard(coin)
+                    self.audit.append_reconciliation(
+                        "ALERT", "24H_NOTIONAL_UNREADABLE",
+                        leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=coin, action="COPY_ALLOWED_NOTIONAL_UNREADABLE",
+                        reject_category="LIQUIDITY_READ_FAILURE", terminal_state="24H_NOTIONAL_UNREADABLE_COPY_ALLOWED",
+                        severity="CRITICAL", engine_can_send=True,
+                        notes="severity=CRITICAL; 24h notional unreadable: leader's own open or add copied; per-order caps apply",
+                    )
                 for key in [k for k in _BLOCKED_FILL_ALERTED if k[0] == coin]:
                     _BLOCKED_FILL_ALERTED.discard(key)
         elif classify_send_lifecycle(intent) in {"ENTRY", "ADD"}:
