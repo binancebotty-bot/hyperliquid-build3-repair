@@ -44,8 +44,15 @@ class LeaderFillsArrivingTest(unittest.TestCase):
 
     def test_poll_dispatched_roster_rows_count_as_real_fills(self):
         ts_ms = int(self.now * 1000)
-        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
+        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC", "t": ts_ms}])
         self.assertTrue(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
+
+    def test_reoffered_old_fill_does_not_count_even_if_row_is_new(self):
+        # poll_dispatched rows are written when an old fill is re-offered: the row is new, the fill (t) is old.
+        ts_ms = int(self.now * 1000)
+        old_fill_ms = ts_ms - 400 * 60 * 1000
+        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC", "t": old_fill_ms}])
+        self.assertFalse(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
 
     def test_non_roster_fill_rows_do_not_count(self):
         write_rows(self.path, [{"ts": 1, "k": "fill", "id": "x", "w": "0x06ee56c1", "c": "BTC"}])
@@ -53,7 +60,7 @@ class LeaderFillsArrivingTest(unittest.TestCase):
 
     def test_recent_roster_fill_counts(self):
         ts_ms = int(self.now * 1000)
-        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
+        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC", "t": ts_ms}])
         self.assertTrue(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
 
     def test_missing_file_is_not_arriving(self):

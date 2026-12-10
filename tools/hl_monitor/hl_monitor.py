@@ -196,8 +196,10 @@ def leader_fills_arriving(path, roster, now, window_seconds=15 * 60, tail_bytes=
         wallet = str(row.get("w", "")).strip().lower()[:10]
         if wallet not in prefixes:
             continue
+        # Judge the fill itself: t is the leader fill's time. ts is when the engine wrote the row, and a
+        # poll_dispatched row is also written when an old fill is re-offered.
         try:
-            ts = float(row.get("ts", 0))
+            ts = float(row.get("t", 0))
         except (TypeError, ValueError):
             continue
         if ts > 1e12:  # milliseconds
