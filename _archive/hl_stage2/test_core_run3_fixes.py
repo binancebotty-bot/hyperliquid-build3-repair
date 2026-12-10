@@ -64,6 +64,8 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(wallets=(A, B), send_enabled=False, **gc):
+        if "marketable_bps" in gc and "max_close_adverse_diff_pct" not in gc:
+            gc["max_close_adverse_diff_pct"] = gc["marketable_bps"] / 100.0  # header governs admission (ruling 10 Dec)
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send_enabled,
                                                   "global_controls": {**({"send_mode": "ON"} if send_enabled else {}), **gc}, "wallets": {
             w: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000} for w in wallets}})
@@ -79,7 +81,7 @@ def main() -> None:
 
     # ---- S: defaults ---------------------------------------------------------------------------------
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
-    check("S_TWENTY_FOUR_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 24 and len(core._hot_queues) == 24, str(core.hot_send_workers))
+    check("S_SIXTY_FOUR_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 64 and len(core._hot_queues) == 64, str(core.hot_send_workers))
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
     check("S_ORDER_GAP_DEFAULT_250_MS", 'fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)' in src)
     check("S_LOOP_MODE_SENDS_POLLED_FILLS_TO_WORKERS", "core.async_dispatch = bool(args.loop)" in src)
@@ -480,8 +482,7 @@ def main() -> None:
     it = exit_intent(led, A, "SELL", 1.0)
     snapshot(1.5)   # 0.5 that no sleeve explains (e.g. the mainnet leftovers)
     ok, block = g._pre_send_ownership_gate(it)
-    check("G3_CLOSE_BLOCKED_WHEN_EXCHANGE_HOLDS_MORE", not ok and block.get("status") == "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION"
-          and "MANUAL_REVIEW" in block.get("operator_action", ""), str(block.get("status")))
+    check("G3_CLOSE_NOT_BLOCKED_WHEN_EXCHANGE_HOLDS_MORE", ok, str(block.get("status")))  # ruling 10 Dec: no unexplained-position gate
     snapshot(1.0)
     check("G3_CLOSE_ALLOWED_WHEN_SLEEVES_EXPLAIN_IT", g._pre_send_ownership_gate(it)[0])
     snapshot(0.5)   # the exchange holds less (our own close/fill not seen yet): a reduce-only close can't touch others
@@ -489,16 +490,16 @@ def main() -> None:
     led2 = ledger(a=1.0, b=-1.0)
     snapshot(0.7)
     g2 = gateway(FakeExchange(), led2)
-    check("G3_NETTED_LEADERS_WITH_A_RESIDUAL_BLOCKED", not g2._pre_send_ownership_gate(exit_intent(led2, A, "SELL", 1.0))[0])
+    check("G3_NETTED_LEADERS_RESIDUAL_NOT_BLOCKED", g2._pre_send_ownership_gate(exit_intent(led2, A, "SELL", 1.0))[0])
     entry_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("BUY", wallet=B))
     snapshot(1.0)
     check("G3_ENTRIES_ALLOWED_WHEN_EXPLAINED", c.classify_send_lifecycle(entry_it) == "ENTRY" and g._pre_send_ownership_gate(entry_it)[0])
     snapshot(1.5)
     ok, block = g._pre_send_ownership_gate(entry_it)
-    check("G3_NO_ENTRIES_IN_A_COIN_IT_COULD_NOT_CLOSE", not ok and block.get("status") == "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
+    check("G3_ENTRIES_NOT_HELD_BY_UNEXPLAINED_HOLDINGS", ok,
           str(block.get("status")))
     snapshot(-0.5)
-    check("G3_NO_ENTRIES_AGAINST_AN_OPPOSITE_UNEXPLAINED_POSITION", not g._pre_send_ownership_gate(entry_it)[0])
+    check("G3_ENTRIES_NOT_HELD_AGAINST_OPPOSITE_HOLDINGS", g._pre_send_ownership_gate(entry_it)[0])
     snapshot(0.5)
     check("G3_ENTRIES_FINE_WHEN_EXCHANGE_HOLDS_LESS", g._pre_send_ownership_gate(entry_it)[0])
     # lag: the exchange shows our fill before the ledger does; the close waits for the records instead of failing
@@ -529,7 +530,7 @@ def main() -> None:
     g.truth_refresh = lambda: (calls.append(1), snapshot(1.0))
     t0 = time.monotonic()
     ok, status = g.send_if_allowed(it)
-    check("G3_STALE_SNAPSHOT_REFRESHED_NOT_BLOCKED", ok and status == "MOCK_ORDER_SENT" and calls and time.monotonic() - t0 < 2,
+    check("G3_STALE_SNAPSHOT_CLOSE_NOT_BLOCKED", ok and status == "MOCK_ORDER_SENT" and time.monotonic() - t0 < 2,
           f"{status} {len(calls)}")
     # the same lag showing as opposite signs (A's netted close seen by the exchange first) is waited for too
     led = ledger(a=10.0, b=-4.0)
@@ -555,11 +556,10 @@ def main() -> None:
     g.truth_refresh = lambda: calls.append(1)
     os.environ["HL_LIVE_UNEXPLAINED_WAIT_SEC"] = "3"
     ok, status = g.send_if_allowed(it)
-    check("G3_REAL_UNEXPLAINED_STILL_BLOCKED", not ok and status == "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION"
-          and 1 <= len(calls) <= 3, f"{status} {len(calls)}")
+    check("G3_REAL_UNEXPLAINED_NOT_BLOCKED", ok and status == "MOCK_ORDER_SENT", f"{status} {len(calls)}")  # no wait loop: ruling 10 Dec
     rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if "UNEXPLAINED" in str(r.get("status", ""))] \
-        if hasattr(c, "RECONCILIATION_CSV") else [1]
-    check("G3_BLOCK_RECORDED_FOR_THE_SCREEN", bool(rows))
+        if hasattr(c, "RECONCILIATION_CSV") else []
+    check("G3_NO_UNEXPLAINED_BLOCK_ROW_WRITTEN", not rows)
     os.environ.pop("HL_LIVE_MOCK_SEND", None)
 
     # the real refresh: own fills of known orders only, reads outside the send lock, one at a time

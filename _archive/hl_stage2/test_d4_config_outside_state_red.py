@@ -37,7 +37,9 @@ def probe(extra_env=None, audit=None):
         "import json, HL_Live_Copy_Service_Core as c;"
         "print(json.dumps({'config': str(c.LIVE_CONFIG_FILE), 'audit': str(c.AUDIT_DIR)}))"
     )
-    out = subprocess.run([PY, "-c", code], cwd=str(HERE), env=env,
+    # stdin=DEVNULL: the child must not inherit the parent's stdin handle. When the parent has no valid stdin (background
+    # jobs, some harnesses) Windows Popen fails with WinError 6 before the Core runs; that was the d4 "flake".
+    out = subprocess.run([PY, "-c", code], cwd=str(HERE), env=env, stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr
     payload = json.loads(out.stdout.strip().splitlines()[-1])

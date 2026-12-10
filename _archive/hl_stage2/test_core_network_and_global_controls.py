@@ -281,7 +281,7 @@ def global_controls_tests() -> None:
     add_unreadable = decide({}, long_btc, side="BUY", start=6.0)
     close_unreadable = decide({}, long_btc, side="SELL", ledger=own_led, start=6.0)
     c.DAY_VOLUME_FETCHER = _seam
-    check("G4_UNREADABLE_VOLUME_BLOCKS_ADD", add_unreadable[0] == "SYMBOL_UNAVAILABLE", str(add_unreadable))
+    check("G4_UNREADABLE_VOLUME_COPIES_ADD", add_unreadable[0] == "ENTRY_ALLOWED", str(add_unreadable))  # CRITICAL row is written on the send
     check("G4_CLOSE_WITH_UNREADABLE_VOLUME_GOES_THROUGH", close_unreadable[0] != "SYMBOL_UNAVAILABLE", str(close_unreadable))
     check("G5_ALLOWLIST_BLOCKS_OTHERS", decide({"symbol_allowlist": ["ETH"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_NOT_ALLOWED"))
     check("G5_ALLOWLISTED_PASSES", decide({"symbol_allowlist": ["ETH", "BTC"]})[0] == "ENTRY_ALLOWED")
@@ -368,7 +368,7 @@ def global_controls_tests() -> None:
             book["positions"] = previous_positions
         return status, fake.calls, intent
 
-    status, calls, intent = send({"marketable_bps": 10})
+    status, calls, intent = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.2})
     check("G12_CROSS_NETWORK_LIMIT_FROM_FOLLOWER_MID_UNITS_KEPT",
           len(calls) == 1 and abs(calls[0]["px"] - 93.09) < 1e-9 and abs(calls[0]["size"] - intent.copy_size) < 1e-9,
           f"{status} {calls} size={intent.copy_size}")
@@ -427,13 +427,13 @@ def global_controls_tests() -> None:
     armed()
     book["positions"] = [{"coin": "BTC", "szi": "-0.4", "positionValue": "40"}]     # Build 4 leftover short
     i = c.IntentBuilder(c.ConfigManager(), c.ManualLedger(path=tmp / "r2a.json")).build(fill())
-    check("R2_ENTRY_ON_COIN_WITH_FOREIGN_INVENTORY_BLOCKED", i.decision == "SEND_BLOCKED_RISK" and "UNOWNED_INVENTORY" in i.reason, i.reason)
+    check("R2_FOREIGN_INVENTORY_DOES_NOT_VETO_ENTRY", i.decision == "ENTRY_ALLOWED", i.reason)  # ruling: external inventory cannot veto
     book["positions"] = [{"coin": "ETH", "szi": "-0.4", "positionValue": "40"}]
     i = c.IntentBuilder(c.ConfigManager(), c.ManualLedger(path=tmp / "r2b.json")).build(fill())
     check("R2_OTHER_COINS_UNAFFECTED", i.decision == "ENTRY_ALLOWED", i.reason)
     book["down"] = True
     i = c.IntentBuilder(c.ConfigManager(), c.ManualLedger(path=tmp / "r2c.json")).build(fill())
-    check("R2_UNREADABLE_POSITIONS_FAIL_CLOSED", i.decision == "SEND_BLOCKED_RISK" and "UNOWNED_INVENTORY" in i.reason, i.reason)
+    check("R2_UNREADABLE_POSITIONS_FAIL_CLOSED", i.decision == "SEND_BLOCKED_RISK" and "FOLLOWER_POSITIONS_UNAVAILABLE" in i.reason, i.reason)
     led = c.ManualLedger(path=tmp / "r2d.json")
     led.sleeve(LEADER, "BTC")["signed_size"] = 10.0
     i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", start="1.0"))

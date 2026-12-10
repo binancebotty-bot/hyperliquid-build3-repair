@@ -69,6 +69,11 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(**gc):
+        # Ruling (Boss 12-08): the header tolerance max_close_adverse_diff_pct governs admission; marketable_bps only prices
+        # the IOC. These scenarios were written when marketable_bps set the tolerance, so the same number is mirrored
+        # into the header (percent = bps / 100). The admission rule itself is what is tested.
+        if "marketable_bps" in gc and "max_close_adverse_diff_pct" not in gc:
+            gc["max_close_adverse_diff_pct"] = gc["marketable_bps"] / 100.0
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON", **gc}, "wallets": {
             LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 

@@ -82,6 +82,8 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(wallets=(A, B), copy_mode="fixed", send=False, **gc):
+        if "marketable_bps" in gc and "max_close_adverse_diff_pct" not in gc:
+            gc["max_close_adverse_diff_pct"] = gc["marketable_bps"] / 100.0  # header governs admission (ruling 10 Dec)
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send,
                                                   "global_controls": {**({"send_mode": "ON"} if send else {}), **gc}, "wallets": {
             w: {"enabled": True, "sender_alias": f"alias-{w}", "mode": "ON", "copy_mode": copy_mode, "fixed_notional": 12} for w in wallets}})
