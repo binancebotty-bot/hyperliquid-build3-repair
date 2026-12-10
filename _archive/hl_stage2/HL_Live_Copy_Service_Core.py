@@ -1826,7 +1826,7 @@ def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
             return []
         if max_bytes <= 0 or size <= max_bytes:
             data = fh.read(size)
-            return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig", errors="replace"), newline="")))
+            return _parse_csv_rows_with_recovery(data)
         header = fh.readline()
         fh.seek(size - max_bytes)
         data = fh.read(max_bytes)
@@ -1834,8 +1834,7 @@ def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
         fh.close()
     nl = data.find(b"\n")
     data = data[nl + 1:] if nl >= 0 else b""
-    text = (header.decode("utf-8-sig", errors="replace").rstrip("\r\n") + "\n") + data.decode("utf-8", errors="replace")
-    return list(csv.DictReader(io.StringIO(text, newline="")))
+    return _parse_csv_rows_with_recovery(header + b"\n" + data)
 
 
 def read_csv_rows(path: Path) -> List[Dict[str, str]]:
