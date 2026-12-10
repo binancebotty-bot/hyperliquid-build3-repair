@@ -62,6 +62,9 @@ def main() -> None:
         os.environ.pop(k, None)
     import requests
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
     c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix="gl_")) / "engine-global.lock"  # test-only: isolate from the live machine-wide engine lock
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     import HL_Copy_App_SSOT as ui
@@ -93,7 +96,8 @@ def main() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "reduce_only": reduce_only})
             return REJECT
 
@@ -126,7 +130,10 @@ def main() -> None:
         check("K3_REJECT_RECORDED_AS_REJECT", not ok and status == "ORDER_REJECTED" and len(fake.calls) == 1, f"{status} {fake.calls}")
         check("K3_NO_IOC_RETRY_OR_LIMIT_AFTER_KEY_REJECT", len(fake.calls) == 1, str(fake.calls))
         check("K3_SENDING_STOPPED", bool(gw.sender_key_invalid) and "does not exist" in gw.sender_key_invalid)
-        gw._append_real_attempt(entry, status, res)
+        # Harness (12-10): _send_real already wrote the terminal row (timing _terminal_row_written); the caller must
+        # append only when it did not, exactly as send_if_allowed does. Appending again duplicated the send row.
+        if not (res.get("timing") or {}).get("_terminal_row_written"):
+            gw._append_real_attempt(entry, status, res)
         sends = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
         check("K3_SEND_ROW_TERMINAL_NOT_REVIEW_REQUIRED", sends[-1]["terminal_state"] == "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK"
               and sends[-1]["status"] == "ORDER_REJECTED", str({k: sends[-1][k] for k in ("status", "terminal_state")}))
