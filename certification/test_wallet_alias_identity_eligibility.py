@@ -17,11 +17,18 @@ from typing import Any, Dict, List, Optional
 
 def _flip_open_note():
     """The held-entry loop reads LiveCopyCore._FLIP_OPEN_NOTE from its holder: stubs must carry it too."""
+    _isolate()
     import HL_Live_Copy_Service_Core as _core
     return _core.LiveCopyCore._FLIP_OPEN_NOTE
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _isolate():
+    """Test data and network isolation (temp config and fills, no requests) before any core import."""
+    sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+    import _test_isolation  # noqa: F401
 APP_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Copy_App_SSOT.py"
 CORE_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
 WALLET_A = "0x" + "a" * 40
@@ -142,7 +149,7 @@ CORE_HELD = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
 
 
 def _core_method(name: str):
-    sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+    _isolate()
     import HL_Live_Copy_Service_Core as core
     return getattr(core.LiveCopyCore, name)
 
@@ -193,7 +200,7 @@ class HeldEntryTest(unittest.TestCase):
 
 class AliasCannotRedirectTest(unittest.TestCase):
     def test_alias_equal_to_another_wallets_name_does_not_redirect(self):
-        sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+        _isolate()
         import HL_Live_Copy_Service_Core as core
         cfg = core.ConfigManager.__new__(core.ConfigManager)
         cfg.config = {"wallets": {

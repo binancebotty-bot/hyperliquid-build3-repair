@@ -5,6 +5,9 @@ import importlib.util
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+import sys as _iso_sys, os as _iso_os
+_iso_sys.path.insert(0, _iso_os.path.dirname(_iso_os.path.abspath(__file__)))
+import _test_isolation  # noqa: F401  (test data and network isolation)
 _spec = importlib.util.spec_from_file_location("tol_harness_outage", HERE / "test_close_tolerance_20261208.py")
 tol = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tol)

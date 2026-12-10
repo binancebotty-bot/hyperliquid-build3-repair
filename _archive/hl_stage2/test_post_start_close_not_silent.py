@@ -12,6 +12,9 @@ def _run() -> int:
     os.environ.setdefault("HL_LEADER_NETWORK", "mainnet")
     here = pathlib.Path(__file__).resolve().parent
     sys.path.insert(0, str(here))
+    import sys as _iso_sys, os as _iso_os
+    _iso_sys.path.insert(0, _iso_os.path.dirname(_iso_os.path.abspath(__file__)))
+    import _test_isolation  # noqa: F401  (test data and network isolation)
     import HL_Live_Copy_Service_Core as m
     wallet = "0x6e88dc3708afc2b0032eeff625df78dcde1e741a"
     now_ms = m.utc_now_ms()

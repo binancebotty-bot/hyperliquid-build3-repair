@@ -20,6 +20,9 @@ os.environ.update({
     "HL_LIVE_HL_PRIVATE_KEY": "test-stub-key",
 })
 sys.path.insert(0, str(HERE))
+import sys as _iso_sys, os as _iso_os
+_iso_sys.path.insert(0, _iso_os.path.dirname(_iso_os.path.abspath(__file__)))
+import _test_isolation  # noqa: F401  (test data and network isolation)
 import HL_Live_Copy_Service_Core as c  # noqa: E402
 
 LEADER = "0xa1d4fc32f21d9d77a4c20a6ac4b748815912c07c"

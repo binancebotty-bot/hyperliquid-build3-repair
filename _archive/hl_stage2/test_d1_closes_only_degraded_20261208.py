@@ -12,6 +12,9 @@ TMP = Path(tempfile.mkdtemp(prefix="d1deg_"))
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(TMP), "HL_LIVE_ENV_FILE": "/nonexistent", "HL_LIVE_WS_ENABLED": "0",
                    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet", "HL_LIVE_LIQ_PARITY": "0",
                    "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64})
+import sys as _iso_sys, os as _iso_os
+_iso_sys.path.insert(0, _iso_os.path.dirname(_iso_os.path.abspath(__file__)))
+import _test_isolation  # noqa: F401  (test data and network isolation)
 import HL_Live_Copy_Service_Core as c
 
 W, COIN = "0x" + "a" * 40, "BTC"
