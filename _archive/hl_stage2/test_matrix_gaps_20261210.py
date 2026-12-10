@@ -177,6 +177,7 @@ class MatrixGapTests(unittest.TestCase):
         fill = c.LeaderFill("foreign", alpha, "BTC", "SELL", 100.0, 3.0, 100_000, "TEST")
         intent = SimpleNamespace(intent_id="foreign", fill=fill, copy_side="SELL",
                                  copy_size=3.0, notes="lifecycle=EXIT", reduce_only_intended=True,
+                                 wallet_position_before=0.0,
                                  sleeve_id=c.ManualLedger.sleeve_id(alpha, "BTC"))
         allowed, detail = gw._pre_send_ownership_gate(intent)
         self.assertFalse(allowed)
