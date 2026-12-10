@@ -153,40 +153,41 @@ def main() -> int:
     check("F7_failing_writer_reported_as_failure", seen == ["OSError"], seen)
 
     # G. A red banner item reaches the alert sender, once, deduped, and again only after it clears.
-    # The banner computes its own red list; the watchdog alert route (watchdog/run_watchdog.py write_once) is the
-    # existing sender path. Fake sender only: nothing reaches Telegram or any real destination.
+    # The engine banner writer (same function that renders the banner) writes banner_red_state.json; the watchdog
+    # alert route (watchdog/run_watchdog.py write_once) reads that file. Fake sender only: nothing reaches Telegram.
     import csv
     import datetime as dt
     watchdog_dir = HERE.parents[1] / "watchdog"
     sys.path.insert(0, str(watchdog_dir))
     import run_watchdog as wd
 
-    audit = tmp / "alert_audit"
+    audit = m.LIVE_COPY_AUDIT_DIR  # the banner writer and the watchdog share this dir
     (audit / "append_only").mkdir(parents=True, exist_ok=True)
     env_file = tmp / "alert_engine.env"
     env_file.write_text("HL_TESTNET_AGENT_PRIVATE_KEY=fake-test-value\nHL_TESTNET_ACCOUNT_ADDRESS=0x" + "1" * 40 + "\n", encoding="utf-8")
     rec_fields = ["created_at_ms", "ts", "intent_id", "coin", "terminal_state", "action", "status"]
 
+    def iso_ms(ms):
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat()
+
     def write_rows(rows):
-        with (audit / "append_only" / "reconciliation.csv").open("w", encoding="utf-8", newline="") as fh:
+        with m.LIVE_COPY_RECONCILIATION_CSV.open("w", encoding="utf-8", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=rec_fields)
             w.writeheader()
             w.writerows(rows)
 
-    def write_snapshot(at):
-        (audit / "exchange_account_snapshot.json").write_text(json.dumps(
-            {"created_at": at.isoformat(), "spot_usdc_read_ok": True}), encoding="utf-8")
+    # the engine files the banner reads: fresh service state, green integrity, a fresh exchange snapshot
+    m.atomic_write_json(m.LIVE_COPY_SERVICE_STATE_FILE, st)
+    m.atomic_write_json(m.LIVE_COPY_INTEGRITY_STATUS_FILE, integ({}))
+    m.atomic_write_json(audit / "exchange_account_snapshot.json",
+                        {"created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "spot_usdc_read_ok": True})
 
-    def iso_ms(ms):
-        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat()
-
-    # a fresh close-failure row: the watchdog's own close-retry check (10 min age) stays silent on it, so only the
-    # banner's red reason could raise an alert here
+    # a fresh close-failure row: the watchdog's own close-retry check stays silent on it, so only the banner can alert
     fault_row = {"created_at_ms": str(now - 1000), "ts": iso_ms(now - 1000), "intent_id": "close-alert-1", "coin": "BTC",
                  "terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "action": "CLOSE", "status": "CLOSE_FAILED"}
     write_rows([fault_row])
-    banner_red = m._build_health_summary(st, integ({}), now_ms=now, reconciliation_rows=[fault_row])
-    check("G1_banner_red_for_close_failure_row", banner_red["level"] == "red", banner_red["text"])
+    payload = m.write_banner_red_state()
+    check("G1_banner_red_for_close_failure_row", payload.get("level") == "red" and payload.get("red"), str(payload))
 
     sent = []
 
@@ -194,20 +195,34 @@ def main() -> int:
         sent.append(message)
         return True
 
+    def banner_alerts():
+        return [x for x in sent if "banner red" in x]
+
     wd_now = dt.datetime.now(dt.timezone.utc)
-    write_snapshot(wd_now)
     wd.write_once(audit, wd_now, env_file, alert_sender=fake_sender)
-    check("G2_red_banner_item_reaches_alert_sender_once", len(sent) == 1 and "close" in sent[0].lower(),
-          f"sender calls={len(sent)} messages={sent[:1]}")
+    check("G2_red_banner_item_reaches_alert_sender_once", len(banner_alerts()) == 1 and "close" in banner_alerts()[0].lower(),
+          f"banner alerts={banner_alerts()[:1]}")
+    m.write_banner_red_state()
     wd.write_once(audit, wd_now + dt.timedelta(seconds=30), env_file, alert_sender=fake_sender)
-    check("G3_same_fault_not_resent", len(sent) == 1, f"sender calls={len(sent)}")
+    check("G3_same_fault_not_resent", len(banner_alerts()) == 1, f"banner alerts={len(banner_alerts())}")
 
     write_rows([])
-    cleared = m._build_health_summary(st, integ({}), now_ms=now, reconciliation_rows=[])
-    check("G4_banner_clears_when_fault_clears", cleared["level"] == "green", cleared["text"])
-    write_rows([dict(fault_row, created_at_ms=str(now - 500), ts=iso_ms(now - 500), intent_id="close-alert-2")])
+    cleared = m.write_banner_red_state()
+    check("G4_banner_clears_when_fault_clears", cleared.get("level") != "red" and cleared.get("red") == [], str(cleared))
     wd.write_once(audit, wd_now + dt.timedelta(seconds=60), env_file, alert_sender=fake_sender)
-    check("G5_new_fault_after_clear_alerts_again", len(sent) == 2, f"sender calls={len(sent)}")
+    write_rows([dict(fault_row, created_at_ms=str(now - 500), ts=iso_ms(now - 500), intent_id="close-alert-2")])
+    m.write_banner_red_state()
+    wd.write_once(audit, wd_now + dt.timedelta(seconds=90), env_file, alert_sender=fake_sender)
+    check("G5_new_fault_after_clear_alerts_again", len(banner_alerts()) == 2, f"banner alerts={len(banner_alerts())}")
+
+    # H. The writer file: atomic (no temp file left behind), stamped, green when nothing is red.
+    write_rows([])  # clear the last fault first; G5 left one in place
+    m.write_banner_red_state()
+    cleared_file = json.loads(m.BANNER_RED_STATE_FILE.read_text(encoding="utf-8"))
+    check("H1_writer_file_is_stamped", isinstance(cleared_file.get("written_at_ms"), int) and cleared_file["written_at_ms"] > 0,
+          str(cleared_file)[:200])
+    check("H2_no_temp_file_left_behind", not any(p.name.endswith(".tmp") for p in m.LIVE_COPY_AUDIT_DIR.glob("banner_red_state*")))
+    check("H3_green_writes_empty_red_list", cleared_file.get("red") == [], str(cleared_file)[:200])
 
     failures = [r for r in RESULTS if not r[1]]
     print("TOTAL=%d FAILED=%d" % (len(RESULTS), len(failures)))
