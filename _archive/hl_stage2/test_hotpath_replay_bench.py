@@ -202,9 +202,9 @@ def main() -> None:
 
     # account-net provider: exchange snapshot with no positions (fresh follower).
     # The real _pre_send_ownership_gate reads this file; without it the gate blocks all entries.
-    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"assetPositions": []})
     # harness: a validated follower snapshot stamp is fresh; without it every entry is SEND_BLOCKED_RISK (COPY_POLL_STALE)
-    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"assetPositions": [], "snapshot_id": "snap-seed"})
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(), "last_exchange_snapshot_id": "snap-seed"})
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY      # placeholder; never printed
     os.environ["HL_LIVE_HL_ACCOUNT_ADDRESS"] = FOLLOWER

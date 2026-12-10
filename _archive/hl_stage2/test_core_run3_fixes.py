@@ -272,7 +272,8 @@ def main() -> None:
     # ---- S2: stale entries ------------------------------------------------------------------------------------
     config(send_enabled=True, marketable_bps=20)   # Triage C: sends need send_mode ON; missing send_mode is OFF
     # harness: a validated follower snapshot stamp is fresh (entries fail closed on COPY_POLL_STALE without it)
-    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed"})
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(), "last_exchange_snapshot_id": "snap-seed"})
     set_mid(100.1)   # 10 bps worse than the leader: inside tolerance
     led = c.ManualLedger(path=tmp / "s2.json")
     fresh = c.IntentBuilder(c.ConfigManager(), led).build(fill("BUY"))
@@ -297,7 +298,7 @@ def main() -> None:
 
     # ---- N: leaders net like the exchange ---------------------------------------------------------------------
     def snapshot(net):
-        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": net}}})
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": net}}, "snapshot_id": "snap-seed"})
 
     def ledger(**sleeves):
         led = c.ManualLedger(path=tmp / f"n{seq[0]}.json")
