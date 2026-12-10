@@ -7,6 +7,7 @@ Run: python test_monitor_alert_proof.py     # no network, no orders, writes only
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -150,6 +151,63 @@ def main() -> int:
     worker.submit(failing_writer)  # would raise here if the worker let the error out
     worker.join_until(time.monotonic() + 5)
     check("F7_failing_writer_reported_as_failure", seen == ["OSError"], seen)
+
+    # G. A red banner item reaches the alert sender, once, deduped, and again only after it clears.
+    # The banner computes its own red list; the watchdog alert route (watchdog/run_watchdog.py write_once) is the
+    # existing sender path. Fake sender only: nothing reaches Telegram or any real destination.
+    import csv
+    import datetime as dt
+    watchdog_dir = HERE.parents[1] / "watchdog"
+    sys.path.insert(0, str(watchdog_dir))
+    import run_watchdog as wd
+
+    audit = tmp / "alert_audit"
+    (audit / "append_only").mkdir(parents=True, exist_ok=True)
+    env_file = tmp / "alert_engine.env"
+    env_file.write_text("HL_TESTNET_AGENT_PRIVATE_KEY=fake-test-value\nHL_TESTNET_ACCOUNT_ADDRESS=0x" + "1" * 40 + "\n", encoding="utf-8")
+    rec_fields = ["created_at_ms", "ts", "intent_id", "coin", "terminal_state", "action", "status"]
+
+    def write_rows(rows):
+        with (audit / "append_only" / "reconciliation.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=rec_fields)
+            w.writeheader()
+            w.writerows(rows)
+
+    def write_snapshot(at):
+        (audit / "exchange_account_snapshot.json").write_text(json.dumps(
+            {"created_at": at.isoformat(), "spot_usdc_read_ok": True}), encoding="utf-8")
+
+    def iso_ms(ms):
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat()
+
+    # a fresh close-failure row: the watchdog's own close-retry check (10 min age) stays silent on it, so only the
+    # banner's red reason could raise an alert here
+    fault_row = {"created_at_ms": str(now - 1000), "ts": iso_ms(now - 1000), "intent_id": "close-alert-1", "coin": "BTC",
+                 "terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "action": "CLOSE", "status": "CLOSE_FAILED"}
+    write_rows([fault_row])
+    banner_red = m._build_health_summary(st, integ({}), now_ms=now, reconciliation_rows=[fault_row])
+    check("G1_banner_red_for_close_failure_row", banner_red["level"] == "red", banner_red["text"])
+
+    sent = []
+
+    def fake_sender(message):
+        sent.append(message)
+        return True
+
+    wd_now = dt.datetime.now(dt.timezone.utc)
+    write_snapshot(wd_now)
+    wd.write_once(audit, wd_now, env_file, alert_sender=fake_sender)
+    check("G2_red_banner_item_reaches_alert_sender_once", len(sent) == 1 and "close" in sent[0].lower(),
+          f"sender calls={len(sent)} messages={sent[:1]}")
+    wd.write_once(audit, wd_now + dt.timedelta(seconds=30), env_file, alert_sender=fake_sender)
+    check("G3_same_fault_not_resent", len(sent) == 1, f"sender calls={len(sent)}")
+
+    write_rows([])
+    cleared = m._build_health_summary(st, integ({}), now_ms=now, reconciliation_rows=[])
+    check("G4_banner_clears_when_fault_clears", cleared["level"] == "green", cleared["text"])
+    write_rows([dict(fault_row, created_at_ms=str(now - 500), ts=iso_ms(now - 500), intent_id="close-alert-2")])
+    wd.write_once(audit, wd_now + dt.timedelta(seconds=60), env_file, alert_sender=fake_sender)
+    check("G5_new_fault_after_clear_alerts_again", len(sent) == 2, f"sender calls={len(sent)}")
 
     failures = [r for r in RESULTS if not r[1]]
     print("TOTAL=%d FAILED=%d" % (len(RESULTS), len(failures)))
