@@ -375,7 +375,8 @@ def test_aud005_slow_fsync_lock_wait_is_bounded_and_fails_closed(monkeypatch, tm
     started = time.monotonic()
     try:
         with pytest.raises(TimeoutError, match="audit append lock"):
-            core.append_csv(path, ["id"], {"id": "close"})
+            with core.close_prepare_lock_bound():  # the close-prepare path is the bounded one (ruling 12-10)
+                core.append_csv(path, ["id"], {"id": "close"})
         assert time.monotonic() - started < 0.5
     finally:
         release_fsync.set()
@@ -417,7 +418,7 @@ def test_set003_reject_label_without_exchange_no_fill_proof_keeps_reservation(tm
     owner = type("Owner", (), {"ledger": ledger})()
     intent = type("Intent", (), {"intent_id": "rejected"})()
     send = lambda *_args: (False, "ORDER_REJECTED", {
-        "exchange_called": True, "exchange_response": {"status": "ok", "response": {"data": {"statuses": [{"error": "rejected"}]}}},
+        "exchange_called": True, "exchange_response": {},
     })
     core._settles_close_reservation(send)(owner, intent)
 
@@ -426,11 +427,20 @@ def test_set003_reject_label_without_exchange_no_fill_proof_keeps_reservation(tm
 
 
 def test_set003_unknownoid_does_not_claim_all_scope_no_fill(monkeypatch):
-    """SET-003: unknownoid from one status query is not proof that every dex has no fill."""
+    """SET-003: unknownoid from one status query is not proof that every dex has no fill.
+
+    The contract is fail-closed: an unproven status raises, so the caller keeps the reservation held.
+    """
     gateway = core.SenderGateway.__new__(core.SenderGateway)
     monkeypatch.setattr(core._XNET, "post_many", lambda *_a, **_k: [{"ok": True, "data": {"status": "unknownOid"}}])
+    monkeypatch.setattr(core, "_follower_dex_names", lambda: None)
+    with pytest.raises(RuntimeError, match="cannot prove close order absent"):
+        gateway._close_reservation_order_status("123")
 
-    assert gateway._close_reservation_order_status("123") == {"state": "unproven"}
+    # Dex scopes readable, but only one of the required open-orders reads came back: still unproven.
+    monkeypatch.setattr(core, "_follower_dex_names", lambda: {"xyz"})
+    with pytest.raises(RuntimeError, match="incomplete all-scope"):
+        gateway._close_reservation_order_status("123")
 
 
 @pytest.mark.parametrize(
@@ -550,10 +560,12 @@ def test_set003_terminal_exchange_reject_is_the_only_no_fill_release_producer():
     """SET-003: a parsed terminal error response emits durable no-fill evidence only without an accepted OID."""
     response = {"status": "ok", "response": {"data": {"statuses": [{"error": "price too aggressive"}]}}}
 
-    assert core.SenderGateway._settlement_evidence("ORDER_REJECTED", response, "") == {
+    assert core.SenderGateway._settlement_evidence("ORDER_REJECTED", "", response) == {
         "terminal_reject": True, "no_fill_proved": True, "oid_accepted": False,
     }
-    assert core.SenderGateway._settlement_evidence("ORDER_REJECTED", response, "123") == {}
+    assert core.SenderGateway._settlement_evidence("ORDER_REJECTED", "123", response) == {
+        "terminal_reject": False, "no_fill_proved": False, "oid_accepted": True,
+    }
 
 
 def test_set003_real_send_persists_exchange_reject_proof_and_releases_after_restart():
@@ -624,10 +636,13 @@ def test_ord005_changed_price_size_or_tif_persists_distinct_execution_records(mo
     })
     gateway, exchange, intent, saved_account, saved_exchange = make_send()
     try:
+        # One send's successive physical orders share its timing (as the IOC retry and rest paths do).
+        shared_timing: dict = {}
         for size, price, tif in ((1.0, 100.0, "Ioc"), (1.0, 101.0, "Ioc"),
                                  (0.9, 100.0, "Ioc"), (1.0, 100.0, "Gtc")):
             gateway._place_order(exchange, "BTC", True, size, price, tif, False,
-                                 timing={}, cloid=core.generate_cloid(intent.intent_id), intent=intent)
+                                 timing=shared_timing, cloid=core.generate_cloid(f"{intent.intent_id}:{size}:{price}:{tif}"),
+                                 intent=intent)
     finally:
         restore_sdk(saved_account, saved_exchange)
 
@@ -654,6 +669,9 @@ def test_eng007_partial_ioc_then_gtc_recovery_keeps_distinct_durable_identity(mo
     intent.copy_side = "SELL"
     intent.reduce_only_intended = True
     intent.copy_size = 1.0
+    intent.sleeve_id = "leader|BTC"
+    # Harness gap: the real send path reserves the close before the IOC goes out; the recovery remainder needs that reservation.
+    gateway.ledger.reserve_close(intent.sleeve_id, intent.intent_id, 1.0, 1.0)
     gateway.ledger.sleeve = lambda *_args: {"signed_size": 1.0}
     gateway.ledger.coin_net = lambda *_args: 0.0
     gateway.ledger.update_close_attempt = lambda *_args, **_kwargs: None
@@ -673,7 +691,7 @@ def test_eng007_partial_ioc_then_gtc_recovery_keeps_distinct_durable_identity(mo
     timing = {}
     try:
         partial = gateway._place_order(exchange, "BTC", False, 1.0, 100.0, "Ioc", True,
-                                       timing=timing, cloid=core.generate_cloid(intent.intent_id),
+                                       timing=timing, cloid=core.generate_cloid(f"{intent.intent_id}:ioc:1.0:100.0"),
                                        lifecycle="EXIT", intent=intent)
         assert gateway._filled_size(partial) == 0.4
         gateway._queue_exit_recovery_if_needed(
