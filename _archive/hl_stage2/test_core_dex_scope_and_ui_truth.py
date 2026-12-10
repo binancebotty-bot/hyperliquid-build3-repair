@@ -221,7 +221,10 @@ def main() -> None:
         core._scope_sweep_ok["ms"] -= 901_000
         check("S6_STALE_SWEEP_FAILS_CLOSED", core._scope_sweep_block().startswith("SCOPE_SWEEP_PENDING"), core._scope_sweep_block())
         # S7 isolates the sweep gate: the master copy-truth gate (COPY_POLL_STALE, gate 2) must be fresh so it cannot mask it
-        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": int(time.time() * 1000)})
+        # the copy-poll stamp must name the snapshot on disk (health lane); S7 fixture seeds a matching pair
+        _s7_sid = f"s7-{int(time.time() * 1000)}"
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": _s7_sid})
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": int(time.time() * 1000), "last_exchange_snapshot_id": _s7_sid})
         core.run_cycle(use_source_csv=False)
         check("S7_CYCLE_PUBLISHES_SCOPE_BLOCK", core._entry_sends_blocked_reason.startswith("SCOPE_SWEEP_PENDING"),
               core._entry_sends_blocked_reason)
