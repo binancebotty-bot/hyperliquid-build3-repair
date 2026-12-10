@@ -12715,6 +12715,7 @@ class LiveCopyCore:
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
             if _wallet_admission_holds_intent(admission, intent):
                 self._hold_wallet_admission(fill, admission)
+                self._hold_built_entry(fill, intent, admission)
                 if not result[0]:
                     result = (False, "WALLET_ADMISSION_HELD", intent)
                 continue
@@ -12768,6 +12769,41 @@ class LiveCopyCore:
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
+
+    def _hold_built_entry(self, fill: LeaderFill, intent: "Intent", reason: str) -> None:
+        """A flip's entry held by the alias gate after its owned close went out. The fill is already confirmed, so a
+        re-offer of the fill would be dropped as a duplicate: the exact built intent (durable on record) is kept and sent
+        once the wallet is admitted again. In memory: a restart re-reads the intent row (open item)."""
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[intent.intent_id] = (fill, intent, reason)
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
+
+    def _retry_held_entries(self) -> None:
+        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved."""
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            items = list(held.items())
+        for intent_id, (fill, intent, reason) in items:
+            if self.cfg.wallet_admission(fill.leader_wallet):
+                continue
+            with self._deferred_lock:
+                held.pop(intent_id, None)
+            try:
+                sent, status = self.sender.send_if_allowed(intent, "")
+            except Exception as exc:
+                log_error("held_entry_send", exc)
+                with self._deferred_lock:
+                    held[intent_id] = (fill, intent, reason)
+                continue
+            if not sent:
+                try:
+                    self._append_send_terminal(fill, intent, status)
+                except Exception as exc:
+                    log_error("append_send_terminal", exc)
 
     def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
         key = self._guard_key(fill)
@@ -12862,6 +12898,7 @@ class LiveCopyCore:
         while not self._hot_stop_event.is_set():
             time.sleep(0.5)
             self._alert_held_past_limit()
+            self._retry_held_entries()
             now = time.monotonic()
             with self._deferred_lock:
                 due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
@@ -12878,7 +12915,7 @@ class LiveCopyCore:
                 with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
                     self._deferred.pop(k, None)
             with self._deferred_lock:
-                if not self._deferred:
+                if not self._deferred and not self.__dict__.get("_held_entries"):
                     self._deferred_thread = None
                     return
 

@@ -4,6 +4,9 @@ Each check reads the archived app/core source so it runs without a server, a net
 """
 
 import ast
+import sys
+import threading
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -124,3 +127,72 @@ class OwnedCloseRetentionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CORE_HELD = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
+
+
+def _core_method(name: str):
+    tree = _tree(CORE_HELD)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LiveCopyCore")
+    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    ns: Dict[str, Any] = {"log_error": lambda *_a, **_k: None}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(CORE_HELD), "exec"), ns)
+    return ns[name]
+
+
+class HeldEntryTest(unittest.TestCase):
+    def test_intent_level_admission_hold_keeps_the_built_entry(self):
+        tree = _tree(CORE_HELD)
+        proc = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == "_process_leader_fill_inner")
+        holds = [n for n in ast.walk(proc) if isinstance(n, ast.If)
+                 and "_wallet_admission_holds_intent" in ast.unparse(n.test)]
+        self.assertTrue(holds)
+        branch_calls = [_calls_in(ast.Module(body=h.body, type_ignores=[])) for h in holds]
+        self.assertTrue(all("_hold_built_entry" in c for c in branch_calls),
+                        "a held flip entry must be kept for re-send, not left to a fill re-offer that dedupe drops")
+
+    def test_held_entry_waits_while_the_alias_is_unresolved(self):
+        retry = _core_method("_retry_held_entries")
+        sent = []
+        held_intent = SimpleNamespace(intent_id="i-1")
+        engine = SimpleNamespace(
+            cfg=SimpleNamespace(wallet_admission=lambda _w: "SENDER_ALIAS_UNRESOLVED"),
+            _deferred_lock=threading.Lock(),
+            _held_entries={"i-1": (SimpleNamespace(leader_wallet=WALLET_B), held_intent, "SENDER_ALIAS_UNRESOLVED")},
+            sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+            _append_send_terminal=lambda *_a: None,
+        )
+        retry(engine)
+        self.assertEqual(sent, [])
+        self.assertIn("i-1", engine._held_entries)
+
+    def test_held_entry_is_sent_once_when_the_alias_resolves(self):
+        retry = _core_method("_retry_held_entries")
+        sent = []
+        engine = SimpleNamespace(
+            cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
+            _deferred_lock=threading.Lock(),
+            _held_entries={"i-1": (SimpleNamespace(leader_wallet=WALLET_B), SimpleNamespace(intent_id="i-1"), "x")},
+            sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+            _append_send_terminal=lambda *_a: None,
+        )
+        retry(engine)
+        retry(engine)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(engine._held_entries, {})
+
+
+class AliasCannotRedirectTest(unittest.TestCase):
+    def test_alias_equal_to_another_wallets_name_does_not_redirect(self):
+        sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+        import HL_Live_Copy_Service_Core as core
+        cfg = core.ConfigManager.__new__(core.ConfigManager)
+        cfg.config = {"wallets": {
+            WALLET_A: {"mode": "LIVE", "enabled": True, "name": "desk-x"},
+            WALLET_B: {"mode": "LIVE", "enabled": True, "sender_alias": "desk-a"},
+        }}
+        self.assertIsNone(cfg.resolve_sender_alias("desk-x"))
+        self.assertEqual(cfg.wallet_admission(WALLET_B), "")
+        self.assertEqual(cfg.wallet_admission(WALLET_A), "SENDER_ALIAS_UNRESOLVED")

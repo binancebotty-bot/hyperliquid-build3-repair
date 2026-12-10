@@ -2,6 +2,7 @@
 
 import ast
 import json
+from typing import Any, Dict, List, Optional
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,7 @@ def test_UI_WALLET_010_wallet_status_and_position_target_representation():
 
 def test_UI_WALLET_011_wallet_settings_persist_across_restart(tmp_path):
     namespace = {
+        "Any": Any, "Dict": Dict, "List": List, "Optional": Optional,
         "LIVE_COPY_CONFIG_FILE": tmp_path / "isolated_live_config.json",
         "LIVE_COPY_AUDIT_DIR": tmp_path / "audit",
         "json": json,
