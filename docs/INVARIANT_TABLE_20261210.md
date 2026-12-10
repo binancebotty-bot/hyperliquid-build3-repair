@@ -94,4 +94,4 @@ Status key: PASS, FAIL (named test fails on this head; production not changed he
 5. Several FAIL rows above are real production or invariant failures on this head. They were not fixed here because the brief was harness-only.
 
 Passing counts on this head (all 242 archived test files, each in its own process): 207 pass, 35 fail.
-The fails are listed in the run output at `/tmp/h/merged.txt`; they are not copied here.
+The failing files are the FAIL rows above plus the other failing files listed in the run log; they are not copied here.
