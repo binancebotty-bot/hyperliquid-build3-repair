@@ -9,6 +9,7 @@ class ProportionalReductionRegression(unittest.TestCase):
         cfg = c.ConfigManager()
         cfg.wallet_cfg = lambda _w: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12.0}
         cfg.wallet_enabled = lambda _w: True
+        cfg.wallet_admission = lambda _w: ""
         cfg.wallet_mode = lambda _w: "ON"
         cfg.copy_mode = lambda _w: "fixed"
         cfg.fixed_notional = lambda _w: 12.0
@@ -207,9 +208,10 @@ class ProportionalReductionRegression(unittest.TestCase):
         core._send_lock = __import__("threading").Lock()
         core._idem_lock = __import__("threading").Lock()
         core._idem_accepted = set()
+        core._admission_hold_logged = set()
         core._idem_duplicate_audited = set()
         core._leader_fill_seen_locked = lambda *_args: False
-        core.cfg = type("Cfg", (), {"send_mode_now": lambda _self: "OFF"})()
+        core.cfg = type("Cfg", (), {"send_mode_now": lambda _self: "OFF", "wallet_admission": lambda _self, _w: ""})()
         core.ledger = type("Ledger", (), {"classify_leader_side_for_wallet": lambda *_args: ("OPEN", "")})()
         core._prewarm_with_parity = lambda *_args: None
         core._read_fills_of_withdrawn_limits = lambda *_args: None
