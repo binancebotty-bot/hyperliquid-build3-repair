@@ -1716,6 +1716,46 @@ class _BoundedRaw(io.RawIOBase):
 CSV_BAD_ROWS = 0
 
 
+def _csv_bytes_have_recovery_marker(data: bytes) -> bool:
+    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+    if marker not in data:
+        return False
+    # A literal marker inside a complete quoted value is data, not a recovery boundary.
+    try:
+        reader = csv.reader(io.StringIO(data.decode("utf-8-sig", errors="replace"), newline=""), strict=True)
+        for _ in reader:
+            pass
+    except csv.Error:
+        return True
+    return False
+
+
+def _parse_csv_rows_with_recovery(data: bytes) -> List[Dict[str, str]]:
+    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+    segments = data.split(marker) if _csv_bytes_have_recovery_marker(data) else [data]
+    header: Optional[List[str]] = None
+    out: List[Dict[str, str]] = []
+    for index, segment in enumerate(segments):
+        reader = csv.reader(io.StringIO(segment.decode("utf-8-sig" if index == 0 else "utf-8", errors="replace"),
+                                         newline=""), strict=True)
+        parsed: List[List[str]] = []
+        malformed_tail = False
+        try:
+            parsed.extend(reader)
+        except csv.Error:
+            malformed_tail = True
+        if header is None:
+            if not parsed:
+                continue
+            header = parsed.pop(0)
+        elif parsed and parsed[0] == header:
+            parsed.pop(0)
+        if not malformed_tail and (index < len(segments) - 1 or (segment and not segment.endswith((b"\n", b"\r")))):
+            parsed = parsed[:-1]
+        out.extend(dict(zip(header, values)) for values in parsed if len(values) == len(header))
+    return out
+
+
 def iter_csv_rows(path: Path) -> Iterator[Dict[str, str]]:
     """Rows of an audit CSV one at a time (no whole-file bytes, text or row list in memory). The size is taken
     under the file lock, so a row being appended is either wholly in the scan or wholly out of it."""
@@ -1725,6 +1765,22 @@ def iter_csv_rows(path: Path) -> Iterator[Dict[str, str]]:
         size = path.stat().st_size
     if size <= 0:
         return
+    # Recovery markers are rare. Scan in bounded chunks, then share the bulk reader's recovery
+    # parsing only for those files; the normal iterator remains streaming.
+    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+    overlap = b""
+    with path.open("rb") as fh:
+        remaining = size
+        while remaining > 0:
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            if marker in overlap + chunk:
+                fh.seek(0)
+                yield from _parse_csv_rows_with_recovery(fh.read(size))
+                return
+            overlap = (overlap + chunk)[-(len(marker) - 1):]
+            remaining -= len(chunk)
     with path.open("rb") as fh:
         text = io.TextIOWrapper(io.BufferedReader(_BoundedRaw(fh, size)), encoding="utf-8-sig", newline="")
         try:
@@ -1796,29 +1852,7 @@ def read_csv_rows(path: Path) -> List[Dict[str, str]]:
     finally:
         fh.close()
     with prof(f"parse:{path.name}"):
-        marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
-        segments = data.split(marker)
-        header: Optional[List[str]] = None
-        out: List[Dict[str, str]] = []
-        for index, segment in enumerate(segments):
-            reader = csv.reader(io.StringIO(segment.decode("utf-8-sig" if index == 0 else "utf-8", errors="replace"),
-                                             newline=""), strict=True)
-            parsed: List[List[str]] = []
-            malformed_tail = False
-            try:
-                parsed.extend(reader)
-            except csv.Error:
-                malformed_tail = True
-            if header is None:
-                if not parsed:
-                    continue
-                header = parsed.pop(0)
-            elif parsed and parsed[0] == header:
-                parsed.pop(0)
-            if not malformed_tail and (index < len(segments) - 1 or (segment and not segment.endswith((b"\n", b"\r")))):
-                parsed = parsed[:-1]
-            out.extend(dict(zip(header, values)) for values in parsed if len(values) == len(header))
-        return out
+        return _parse_csv_rows_with_recovery(data)
 
 
 _SEND_ROWS_CACHE: Dict[str, Any] = {"path": None, "ino": None, "size": 0, "mtime": None, "tail": b"", "rows": None, "fields": None,
