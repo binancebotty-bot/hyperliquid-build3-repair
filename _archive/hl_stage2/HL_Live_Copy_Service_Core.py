@@ -4682,9 +4682,12 @@ class ManualLedger:
         order may be live that we cannot see, so only a booked fill releases it."""
         with self._lock:
             res = self._close_reserved()
-            row = res.get(intent_id)
-            if row is None:
+            if res.get(intent_id) is None:
                 return
+            # Dash review (10 Dec): mutate a copy. Memory changes only after the durable writes succeed, so a failed write
+            # leaves the reservation protected and records no settlement in memory.
+            new_res = copy.deepcopy(res)
+            row = new_res[intent_id]
             row["booked"] += booked
             if hold:
                 row["hold"] = True
@@ -4692,12 +4695,16 @@ class ManualLedger:
                 row.pop("hold", None)
             if final_size is not None and not row.get("hold"):
                 row["size"] = min(row["size"], final_size)
+            new_settled = None
             if row["size"] - row["booked"] <= POSITION_EPSILON:
-                res.pop(intent_id, None)
-                settled = self._close_settled_records()
-                settled[intent_id] = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
-                atomic_write_json(self._settled_path, settled)
-            atomic_write_json(self._reserve_path, res)
+                new_res.pop(intent_id, None)
+                new_settled = dict(self._close_settled_records())
+                new_settled[intent_id] = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
+                atomic_write_json(self._settled_path, new_settled)  # settlement record first: a reservation without one is never proof
+            atomic_write_json(self._reserve_path, new_res)  # the commit point
+            self._reserved = new_res
+            if new_settled is not None:
+                self._settled = new_settled
 
     def record_close_attempt(self, intent_id: str, attempt_id: str, cloid: str, size: float) -> None:
         with self._lock:
@@ -4797,8 +4804,8 @@ class ManualLedger:
             })
             del breaches[:-200]
         self._recompute_net(self.data)
-        self.settle_close(intent.intent_id, booked=size)
-        self.save(touched_sleeves=[(wallet, coin)])
+        self.save(touched_sleeves=[(wallet, coin)])  # the sleeve is durable first ...
+        self.settle_close(intent.intent_id, booked=size)  # ... then the close is booked and its settlement recorded
         return {
             "copy_fill_id": fill_id,
             "wallet_position_before": before,
