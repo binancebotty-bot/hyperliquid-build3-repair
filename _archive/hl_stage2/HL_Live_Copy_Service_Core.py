@@ -5129,6 +5129,19 @@ def project_isolated_liquidation_px(mark: float, is_long: bool, leverage: float,
 
 
 OWED_CLOSES_FILE = AUDIT_DIR / "owed_closes.json"
+# held flip entries (see LiveCopyCore._hold_built_entry): on disk until sent, so a restart cannot drop them
+HELD_ENTRIES_FILE = AUDIT_DIR / "held_entries.json"
+
+
+def _held_entry_record(fill: "LeaderFill", intent: "Intent", reason: str) -> Dict[str, Any]:
+    return {"fill": asdict(fill), "intent": asdict(intent), "reason": str(reason)}
+
+
+def _held_entry_from_record(rec: Dict[str, Any]) -> Tuple["LeaderFill", "Intent", str]:
+    fill = LeaderFill(**rec["fill"])
+    intent_fields = dict(rec["intent"])
+    intent_fields["fill"] = fill
+    return fill, Intent(**intent_fields), str(rec.get("reason", ""))
 OWED_STUCK_MS = 15 * 60 * 1000  # an owed close older than this, not yet cleared, raises one OWED_CLOSE_STUCK alert
 
 
@@ -12772,38 +12785,74 @@ class LiveCopyCore:
 
     def _hold_built_entry(self, fill: LeaderFill, intent: "Intent", reason: str) -> None:
         """A flip's entry held by the alias gate after its owned close went out. The fill is already confirmed, so a
-        re-offer of the fill would be dropped as a duplicate: the exact built intent (durable on record) is kept and sent
-        once the wallet is admitted again. In memory: a restart re-reads the intent row (open item)."""
+        re-offer of the fill would be dropped as a duplicate: the exact built intent is kept, written to disk, and sent
+        once the wallet is admitted again. A restart reads the file back (_load_held_entries)."""
         held = self.__dict__.setdefault("_held_entries", {})
         with self._deferred_lock:
             held[intent.intent_id] = (fill, intent, reason)
+        self._persist_held_entries()
+        self._start_held_entry_thread()
+
+    def _start_held_entry_thread(self) -> None:
+        with self._deferred_lock:
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
                 self._deferred_thread = threading.Thread(
                     target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
                 self._deferred_thread.start()
 
-    def _retry_held_entries(self) -> None:
-        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved."""
+    def _persist_held_entries(self, path: Optional[Path] = None) -> None:
+        """Write every held entry to disk. A failed write is loud and the in-memory entry stays held."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+        except Exception as exc:
+            log_error("held_entries_persist", exc)
+
+    def _load_held_entries(self) -> int:
+        """Startup: re-read the held flip entries so none is dropped by a restart. A file that cannot be read stops
+        the start rather than letting held entries vanish silently."""
+        path = getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        if not Path(path).exists():
+            return 0
+        try:
+            records = json.loads(Path(path).read_text(encoding="utf-8"))
+            restored = [_held_entry_from_record(rec) for rec in records]
+        except Exception as exc:
+            raise RuntimeError(f"HELD_ENTRIES_UNREADABLE: {path}: {type(exc).__name__}: {exc}") from exc
         held = self.__dict__.setdefault("_held_entries", {})
         with self._deferred_lock:
-            items = list(held.items())
-        for intent_id, (fill, intent, reason) in items:
+            for fill, intent, reason in restored:
+                held[intent.intent_id] = (fill, intent, reason)
+        if held:
+            self._start_held_entry_thread()
+        return len(restored)
+
+    def _retry_held_entries(self) -> None:
+        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. It leaves
+        memory and disk only after its send has returned, so a crash mid-send leaves it on disk."""
+        with self._deferred_lock:
+            items = list(self.__dict__.get("_held_entries", {}).items())
+        changed = False
+        for intent_id, (fill, intent, _reason) in items:
             if self.cfg.wallet_admission(fill.leader_wallet):
                 continue
-            with self._deferred_lock:
-                held.pop(intent_id, None)
             try:
                 sent, status = self.sender.send_if_allowed(intent, "")
             except Exception as exc:
                 log_error("held_entry_send", exc)
-                with self._deferred_lock:
-                    held[intent_id] = (fill, intent, reason)
-                continue
+                continue  # still held in memory and on disk: offered again next round
             if not sent:
                 try:
                     self._append_send_terminal(fill, intent, status)
                 except Exception as exc:
                     log_error("append_send_terminal", exc)
+            with self._deferred_lock:
+                self.__dict__.get("_held_entries", {}).pop(intent_id, None)
+            changed = True
+        if changed:
+            self._persist_held_entries()
 
     def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
         key = self._guard_key(fill)
@@ -13366,6 +13415,7 @@ class LiveCopyCore:
     def start_copy_poll_thread(self, interval_sec: float) -> None:
         """Loop mode: the copy poll gets its own thread, so the leader polls, the cycle's integrity rebuild and its
         state write never hold up ownership of the engine's own fills (run 5: up to ~90 s under load)."""
+        self._load_held_entries()  # held flip entries from before a restart are re-held, not dropped
         if getattr(self, "_copy_thread", None) is not None:
             return
         interval = max(0.25, float(interval_sec))

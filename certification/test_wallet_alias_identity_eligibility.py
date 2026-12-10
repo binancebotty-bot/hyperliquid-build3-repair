@@ -4,7 +4,9 @@ Each check reads the archived app/core source so it runs without a server, a net
 """
 
 import ast
+import json
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -177,6 +179,7 @@ class HeldEntryTest(unittest.TestCase):
             _held_entries={"i-1": (SimpleNamespace(leader_wallet=WALLET_B), SimpleNamespace(intent_id="i-1"), "x")},
             sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
             _append_send_terminal=lambda *_a: None,
+            _persist_held_entries=lambda *_a: None,
         )
         retry(engine)
         retry(engine)
@@ -196,3 +199,56 @@ class AliasCannotRedirectTest(unittest.TestCase):
         self.assertIsNone(cfg.resolve_sender_alias("desk-x"))
         self.assertEqual(cfg.wallet_admission(WALLET_B), "")
         self.assertEqual(cfg.wallet_admission(WALLET_A), "SENDER_ALIAS_UNRESOLVED")
+
+
+class HeldEntryRestartTest(unittest.TestCase):
+    """A held flip entry survives a restart: it is written to a file and read back, and a restored entry is sent once."""
+
+    def _objects(self):
+        sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+        import HL_Live_Copy_Service_Core as core
+        fill = core.LeaderFill("fill-9", WALLET_B, "BTC", "BUY", 100.0, 1.0, 10, "TEST")
+        intent = core.Intent(
+            intent_id="i-9", fill=fill, copy_side="BUY", copy_size=0.1, copy_notional=10.0,
+            wallet_mode="LIVE", copy_mode="fixed", decision="ENTRY_ALLOWED", reason="", sleeve_id="s",
+            position_id="p", position_direction_before="FLAT", wallet_position_before=0.0,
+            coin_net_before=0.0, reduce_only_intended=False, reduce_only_sent_planned=False)
+        return core, fill, intent
+
+    def test_held_entry_is_read_back_after_restart(self):
+        core, fill, intent = self._objects()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "held_entries.json"
+            first = SimpleNamespace(_held_entries={"i-9": (fill, intent, "SENDER_ALIAS_UNRESOLVED")},
+                                    _deferred_lock=threading.Lock())
+            core.LiveCopyCore._persist_held_entries(first, path)
+            started = []
+            second = SimpleNamespace(_held_entries={}, _deferred_lock=threading.Lock(), _held_path=path,
+                                     _start_held_entry_thread=lambda: started.append(1))
+            core.LiveCopyCore._load_held_entries(second)
+            self.assertIn("i-9", second._held_entries)
+            restored_fill, restored_intent, _ = second._held_entries["i-9"]
+            self.assertEqual(restored_fill, fill)
+            self.assertEqual(restored_intent, intent)
+            self.assertEqual(started, [1], "the restored entry needs the scheduler thread running")
+
+    def test_restored_entry_is_sent_once_and_the_file_clears(self):
+        core, fill, intent = self._objects()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "held_entries.json"
+            first = SimpleNamespace(_held_entries={"i-9": (fill, intent, "x")}, _deferred_lock=threading.Lock())
+            core.LiveCopyCore._persist_held_entries(first, path)
+            sent = []
+            second = SimpleNamespace(
+                _held_entries={}, _deferred_lock=threading.Lock(), _held_path=path,
+                _start_held_entry_thread=lambda: None,
+                cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
+                sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+                _append_send_terminal=lambda *_a: None,
+            )
+            second._persist_held_entries = lambda: core.LiveCopyCore._persist_held_entries(second)
+            core.LiveCopyCore._load_held_entries(second)
+            core.LiveCopyCore._retry_held_entries(second)
+            core.LiveCopyCore._retry_held_entries(second)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
