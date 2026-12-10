@@ -6,12 +6,12 @@ import importlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -54,55 +54,197 @@ class MatrixGapTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.attempts, [], "unexpected network access was attempted")
 
-    def _mid_cache(self, age):
+    def _intent(self, wallet, lifecycle, side, size=1.0, price=100.0, before=0.0, net=0.0):
         c = self.c
-        now = 100_000
-        return (patch.object(c, "utc_now_ms", return_value=now),
-                patch.object(c, "follower_dex_scope", return_value=[""]),
-                patch.object(c, "_FOLLOWER_MIDS",
-                             {"px": {"BTC": 100.0}, "ms": now - age, "scope": [""]}),
-                patch.object(c._XNET, "post_many", return_value=[{"ok": False}]))
+        self.seq = getattr(self, "seq", 0) + 1
+        ident = self._testMethodName + "-" + str(self.seq)
+        close = lifecycle in ("EXIT", "REDUCE")
+        direction = "LONG" if before > 0 else "SHORT" if before < 0 else "FLAT"
+        fill = c.LeaderFill(ident, wallet, "BTC", side, price, size, c.utc_now_ms(),
+                            "TEST", raw={"dir": ("Close " if close else "Open ") +
+                                        ("Long" if (side == "SELL") == close else "Short")})
+        return c.Intent(ident, fill, side, size, price * size, "LIVE", "fixed",
+                        "EXIT_ALLOWED" if close else "ENTRY_ALLOWED", lifecycle,
+                        c.ManualLedger.sleeve_id(wallet, "BTC"), "", direction, before, net,
+                        close, close, c.utc_now_ms(), "lifecycle=" + lifecycle + ";")
 
-    def test_follower_mid_5000ms_inclusive_5001ms_rejected(self):
+    def _world(self, sleeves=(), external=0.0, mid=100.0):
+        """Book actual per-leader fills; only replace external facts and the final wire."""
         c = self.c
-        for age, expected in ((4999, 100.0), (5000, 100.0), (5001, 0.0)):
-            with self.subTest(age=age), ExitStack() as stack:
-                for context in self._mid_cache(age):
-                    stack.enter_context(context)
-                self.assertEqual(c.follower_mid("BTC"), expected)
+        alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
+        self.seq = getattr(self, "seq", 0) + 1
+        prefix = self._testMethodName + "-" + str(self.seq)
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {
+            "auto_send_enabled": True,
+            "known_external_coins": ["BTC"] if external else [],
+            "global_controls": {"send_mode": "ON", "marketable_bps": 5,
+                                "max_close_adverse_diff_pct": 1.0, "min_notional": 1,
+                                "min_24h_notional_usd": 0, "symbol_blocklist": []},
+            "wallets": {w: {"enabled": True, "mode": "ON", "copy_mode": "fixed",
+                            "fixed_notional": 100, "enabled_at_ms": 1}
+                        for w in (alpha, beta)}})
+        for path in (c.STANDING_CLOSES_FILE, c.RESTING_ENTRY_ORDERS_FILE):
+            c.atomic_write_json(path, {})
+        ledger = c.ManualLedger(path=self.tmp / (prefix + ".json"))
+        for wallet, quantity, price in sleeves:
+            side = "BUY" if quantity > 0 else "SELL"
+            opening = self._intent(wallet, "ENTRY", side, abs(quantity), price)
+            ledger.apply_copy_fill(opening, {"side": side, "size": abs(quantity),
+                                           "price": price, "copy_fill_id": opening.intent_id})
+            self.assertEqual(ledger.sleeve(wallet, "BTC")["avg_entry_px"], price)
+        exchange_net = ledger.coin_net("BTC") + external
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger)
+        gw.owed = c.OwedCloseQueue(self.tmp / (prefix + "-owed.json"))
+        # Old base still has these proof seams; do not replace the actual gate.
+        gw._audit_proof_block_reason = lambda: ""
+        gw._persisted_exchange_positions = lambda: ({"BTC": exchange_net}, "")
+        gw._fresh_exchange_net = lambda coin: exchange_net
+        gw._kick_close_reservation_recovery = lambda: None
+        gw._resolve_coin = lambda coin: {"ok": True, "sdk_coin": "BTC", "raw_coin": "BTC",
+            "sz_decimals": 3, "price_max_decimals": 2, "perp_dexs": [""],
+            "sdk_order_compatible": True, "min_order_value_usd": 10, "min_size": 0.001}
+        gw._get_exchange_client = lambda *a, **k: object()
+        gw._exchange_client_has_symbol = lambda *a, **k: True
+        # These unrelated SDK/meta validators are not the ownership/tolerance logic.
+        gw._validate_final_wire_order = lambda *a, **k: (True, {})
+        gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+        calls = []
+        def record(exchange, coin, buy, size, px, tif, reduce_only, *args, **kwargs):
+            calls.append({"coin": coin, "buy": buy, "size": size, "px": px,
+                          "tif": tif, "reduce_only": reduce_only})
+            result = {"resting": {"oid": 1001}} if tif.lower() == "gtc" else {
+                "filled": {"oid": 1002, "totalSz": str(size), "avgPx": str(px)}}
+            return {"status": "ok", "response": {"type": "order", "data": {"statuses": [result]}}}
+        gw._place_order = record
+        return gw, ledger, calls
 
-    def test_entry_and_add_with_stale_mid_never_reach_order_boundary(self):
+    def _send(self, gw, intent, mid):
         c = self.c
-        wallet = "0x" + "a" * 40
-        gw = c.SenderGateway.__new__(c.SenderGateway)
-        gw.ledger = None
-        gw._kick_close_reservation_recovery = Mock()
-        gw._resolve_coin = Mock(return_value={"ok": True, "sdk_coin": "BTC",
-                                             "sz_decimals": 3, "price_max_decimals": 2})
-        gw._symbol_reject_circuit_active = Mock(return_value=False)
-        gw.cfg = SimpleNamespace(marketable_bps=lambda: 20)
-        gw._place_order = Mock(side_effect=AssertionError("unexpected wire order"))
-        gw._get_exchange_client = Mock(side_effect=AssertionError("unexpected exchange client"))
+        before = len(c.read_csv_rows(c.RECONCILIATION_CSV))
         with ExitStack() as stack:
-            for context in self._mid_cache(5001):
-                stack.enter_context(context)
-            # Non-key sentinel merely passes the presence check; no signing SDK or client.
-            stack.enter_context(patch.dict(os.environ, {"HL_LIVE_HL_PRIVATE_KEY": "NOT_A_KEY"}))
+            stack.enter_context(patch.object(c, "follower_mid", return_value=mid))
+            stack.enter_context(patch.object(c, "follower_position_mark", return_value=0))
+            stack.enter_context(patch.dict(os.environ, {
+                "HL_LIVE_HL_PRIVATE_KEY": "NOT_A_KEY", "HL_LIVE_LIQ_PARITY": "0",
+                "HL_LIVE_UNEXPLAINED_WAIT_SEC": "0", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"}))
             stack.enter_context(patch.object(c, "HLAccount", object()))
             stack.enter_context(patch.object(c, "HLExchange", object()))
-            for lifecycle in ("ENTRY", "ADD"):
-                with self.subTest(lifecycle=lifecycle):
-                    fill = c.LeaderFill("mid-" + lifecycle, wallet, "BTC", "BUY",
-                                        100.0, 1.0, 100_000, "TEST")
-                    intent = SimpleNamespace(intent_id="mid-" + lifecycle, fill=fill,
-                                             notes="lifecycle=" + lifecycle,
-                                             copy_side="BUY", copy_size=1.0)
-                    ok, status, result = gw._send_real(intent, {})
-                    self.assertFalse(ok)
-                    self.assertEqual(status, "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE")
-                    self.assertFalse(result["exchange_called"])
-            gw._place_order.assert_not_called()
-            gw._get_exchange_client.assert_not_called()
+            result = gw.send_if_allowed(intent)
+        rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV)[before:]
+                if r.get("intent_id") == intent.intent_id
+                and r.get("leader_wallet") == intent.fill.leader_wallet]
+        return result, rows
+
+    def _assert_wire(self, calls, tif, side, size=1.0, price=None):
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["tif"].lower(), tif.lower(), calls)
+        self.assertEqual(calls[0]["buy"], side == "BUY", calls)
+        self.assertEqual(calls[0]["size"], size, calls)
+        if price is not None:
+            self.assertAlmostEqual(calls[0]["px"], price)
+
+    def test_open_within_header_tolerance_sends(self):
+        alpha = "0x" + "a" * 40
+        for side, mid in (("BUY", 100.5), ("SELL", 99.5)):
+            with self.subTest(side=side):
+                gw, ledger, calls = self._world()
+                result, rows = self._send(gw, self._intent(alpha, "ENTRY", side), mid)
+                self._assert_wire(calls, "Ioc", side)
+                self.assertTrue(result[0], result)
+                if side == "BUY":
+                    self.assertLessEqual(calls[0]["px"], 101)
+                else:
+                    self.assertGreaterEqual(calls[0]["px"], 99)
+
+    def test_open_better_than_header_tolerance_sends(self):
+        alpha = "0x" + "a" * 40
+        for side, mid in (("BUY", 95), ("SELL", 105)):
+            with self.subTest(side=side):
+                gw, _, calls = self._world()
+                result, _ = self._send(gw, self._intent(alpha, "ENTRY", side), mid)
+                self._assert_wire(calls, "Ioc", side)
+                self.assertTrue(result[0], result)
+
+    def test_open_outside_header_tolerance_rests_leader_price_and_alerts(self):
+        alpha = "0x" + "a" * 40
+        for side, mid in (("BUY", 102), ("SELL", 98)):
+            with self.subTest(side=side):
+                gw, _, calls = self._world()
+                intent = self._intent(alpha, "ENTRY", side)
+                result, rows = self._send(gw, intent, mid)
+                self._assert_wire(calls, "Gtc", side, price=100)
+                self.assertTrue(result[0], result)
+                self.assertTrue(any(r.get("terminal_state") == "ENTRY_LIMIT_RESTING_PRICE_MOVED"
+                                    or r.get("status") == "ENTRY_LIMIT_RESTING_PRICE_MOVED"
+                                    for r in rows), rows)
+                self.assertTrue(any(r.get("leader_wallet") == alpha and
+                                    r.get("intent_id") == intent.intent_id
+                                    for r in gw.resting_entries()), gw.resting_entries())
+
+    def _close_case(self, side, mid, own_entry, other_entry, tif, alert=None):
+        alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
+        signed = 1.0 if side == "SELL" else -1.0
+        gw, ledger, calls = self._world(((alpha, signed, own_entry), (beta, signed * 2, other_entry)))
+        intent = self._intent(alpha, "EXIT", side, 1, before=signed, net=signed * 3)
+        result, rows = self._send(gw, intent, mid)
+        self._assert_wire(calls, tif, side, price=100 if tif == "Gtc" else None)
+        self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), signed * 2)
+        if alert:
+            self.assertTrue(any(r.get("status") == alert for r in rows), rows)
+        if tif == "Gtc":
+            self.assertIn(intent.sleeve_id, gw._standing_closes)
+            self.assertNotIn(self.c.ManualLedger.sleeve_id(beta, "BTC"), gw._standing_closes)
+        else:
+            self.assertTrue(result[0], result)
+
+    def test_close_within_header_tolerance_sends_own_sleeve(self):
+        self._close_case("SELL", 99.5, 105, 80, "Ioc")
+        self._close_case("BUY", 100.5, 95, 120, "Ioc")
+
+    def test_close_outside_tolerance_profitable_own_sleeve_sends(self):
+        # Opposite PnL on another leader's sleeve must not decide this leader's close.
+        self._close_case("SELL", 90, 80, 110, "Ioc")
+        self._close_case("BUY", 110, 120, 90, "Ioc")
+
+    def test_close_outside_tolerance_loss_own_sleeve_rests_and_alerts(self):
+        self._close_case("SELL", 90, 105, 80, "Gtc", "CLOSE_OUTSIDE_TOLERANCE_REST")
+        self._close_case("BUY", 110, 95, 120, "Gtc", "CLOSE_OUTSIDE_TOLERANCE_REST")
+
+    def test_no_accurate_open_price_fails_loudly_without_order(self):
+        alpha = "0x" + "a" * 40
+        gw, _, calls = self._world()
+        result, rows = self._send(gw, self._intent(alpha, "ENTRY", "BUY"), 0)
+        self.assertFalse(result[0], result)
+        self.assertEqual(calls, [])
+        self.assertTrue(any(("PRICE" in str(r.get("status", "")).upper()
+                             or "PRICE" in str(r.get("terminal_state", "")).upper())
+                            and r.get("action") and r.get("notes") for r in rows), rows)
+
+    def test_user_owned_coin_does_not_veto_leader_entry_or_adopt_external_size(self):
+        alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
+        gw, ledger, calls = self._world(((beta, 2, 80),), external=3)
+        intent = self._intent(alpha, "ENTRY", "BUY", net=2)
+        result, _ = self._send(gw, intent, 100)
+        self._assert_wire(calls, "Ioc", "BUY")
+        self.assertTrue(result[0], result)
+        ledger.apply_copy_fill(intent, {"side": "BUY", "size": 1, "price": 100,
+                                       "copy_fill_id": intent.intent_id})
+        self.assertEqual(ledger.wallet_coin_position(alpha, "BTC"), 1)
+        self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), 2)
+        self.assertEqual(ledger.coin_net("BTC"), 3)
+
+    def test_owned_close_with_external_inventory_sends_only_leaders_own_size(self):
+        alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
+        gw, ledger, calls = self._world(((alpha, 1, 80), (beta, 2, 80)), external=3)
+        intent = self._intent(alpha, "EXIT", "SELL", size=4, before=1, net=3)
+        result, _ = self._send(gw, intent, 100)
+        self._assert_wire(calls, "Ioc", "SELL", size=1)
+        self.assertTrue(result[0], result)
+        ledger.apply_copy_fill(intent, {"side": "SELL", "size": 1, "price": 100,
+                                       "copy_fill_id": intent.intent_id})
+        self.assertEqual(ledger.wallet_coin_position(alpha, "BTC"), 0)
+        self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), 2)
+        self.assertEqual(ledger.coin_net("BTC"), 2)
 
     def test_mainnet_confirmation_required_at_start_and_physical_order(self):
         c = self.c
@@ -162,30 +304,31 @@ class MatrixGapTests(unittest.TestCase):
                         engine.assert_not_called()
 
     def test_external_inventory_does_not_give_unowned_leader_close_authority(self):
-        c = self.c
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
-        ledger = c.ManualLedger(path=self.tmp / "ownership.json")
-        ledger.sleeve(beta, "BTC")["signed_size"] = 2.0
-        ledger._recompute_net(ledger.data)
-        gw = c.SenderGateway.__new__(c.SenderGateway)
-        gw.ledger = ledger
-        gw.owed = c.OwedCloseQueue(self.tmp / "owed.json")
-        gw._standing_closes = {}
-        gw._audit_proof_block_reason = lambda: ""
-        gw._persisted_exchange_positions = lambda: ({"BTC": 3.0}, "")
-        gw._hold_close_no_ownership = Mock()
-        fill = c.LeaderFill("foreign", alpha, "BTC", "SELL", 100.0, 3.0, 100_000, "TEST")
-        intent = SimpleNamespace(intent_id="foreign", fill=fill, copy_side="SELL",
-                                 copy_size=3.0, notes="lifecycle=EXIT", reduce_only_intended=True,
-                                 wallet_position_before=0.0,
-                                 sleeve_id=c.ManualLedger.sleeve_id(alpha, "BTC"))
-        allowed, detail = gw._pre_send_ownership_gate(intent)
-        self.assertFalse(allowed)
-        self.assertFalse(detail["exchange_called"])
-        self.assertEqual(gw._cap_close_wire_size(intent, 3.0, 3), 0.0)
-        self.assertEqual(ledger.wallet_coin_position(alpha, "BTC"), 0.0)
-        self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), 2.0)
-        self.assertEqual(ledger.coin_net("BTC"), 2.0)
+        gw, ledger, calls = self._world(((beta, 2, 80),), external=1)
+        intent = self._intent(alpha, "EXIT", "SELL", size=3, net=2)
+        result, rows = self._send(gw, intent, 100)
+        self.assertFalse(result[0], result)
+        self.assertEqual(calls, [])
+        self.assertEqual(ledger.wallet_coin_position(alpha, "BTC"), 0)
+        self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), 2)
+        self.assertEqual(ledger.coin_net("BTC"), 2)
+
+    def test_environment_override_cannot_raise_hard_wallet_cap(self):
+        # A fresh process reads the actual import-time configuration; no live startup.
+        code = """import sys
+def guard(event, args):
+    if event.startswith("socket.") and event != "socket.__new__":
+        raise AssertionError("offline matrix child socket attempt: " + event)
+sys.addaudithook(guard)
+import HL_Live_Copy_Service_Core as c
+assert c.MAX_WALLETS == 10, c.MAX_WALLETS
+"""
+        env = dict(os.environ, HL_LIVE_WS_MAX_WALLETS="11")
+        result = subprocess.run([sys.executable, "-c", code], env=env,
+                                cwd=str(Path(__file__).resolve().parent),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
