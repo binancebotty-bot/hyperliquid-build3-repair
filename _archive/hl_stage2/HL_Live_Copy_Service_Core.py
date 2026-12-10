@@ -1613,19 +1613,33 @@ def audit_write_failure_count() -> int:
     return n
 
 
+_APPEND_STATE: Dict[str, Tuple[Tuple[int, int], int, bool]] = {}  # path -> (dev, ino), size, ends_inside_quote
+
+
+def _ends_inside_quote(path: Path) -> bool:
+    """Quote parity after the last framed boundary (or file start). One read per file per process, done on the first
+    append; later appends use the state kept by append_csv."""
+    raw = path.read_bytes()
+    tail = raw.rsplit(_RECOVERY_FRAME, 1)[-1]
+    return tail.count(b'"') % 2 == 1
+
+
 def _csv_tail_needs_boundary(path: Path) -> bool:
+    """True when the next record must be isolated: the last line is unterminated, or the file ends inside a quoted
+    field (a torn quoted multiline record that ends in LF would otherwise swallow the next row)."""
+    st = path.stat()
+    if st.st_size <= 0:
+        return False
+    key = str(path)
+    cached = _APPEND_STATE.get(key)
+    if cached and cached[0] == (st.st_dev, st.st_ino) and cached[1] == st.st_size:
+        inside = cached[2]
+    else:
+        inside = _ends_inside_quote(path)
     with path.open("rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        size = fh.tell()
-        if not size:
-            return False
         fh.seek(-1, os.SEEK_END)
         last_byte = fh.read(1)
-    if not last_byte:
-        return False
-    # Every record the writer completes ends in a terminator, so an unterminated last byte is a torn record.
-    # The boundary marker isolates it. Reading the whole file here (the old check) stalled every append.
-    return last_byte not in (b"\n", b"\r")
+    return inside or last_byte not in (b"\n", b"\r")
 
 
 def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
@@ -1654,7 +1668,11 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
                     raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} characters")
                 f.flush()
                 os.fsync(f.fileno())
+                fst = os.fstat(f.fileno())
+            # A complete record ends outside quotes, and a boundary (when written) closes any torn one.
+            _APPEND_STATE[str(path)] = ((fst.st_dev, fst.st_ino), fst.st_size, False)
         except OSError as exc:
+            _APPEND_STATE.pop(str(path), None)  # the file's end state is unknown now: re-derive it next time
             note_audit_write_failure(path, exc)  # durable + loud; the caller still sees the failure
             raise
         _note_append(path, fieldnames)  # our own append changed the size: keep the header cache in step
@@ -1709,23 +1727,45 @@ class _BoundedRaw(io.RawIOBase):
 CSV_BAD_ROWS = 0
 
 
+_RECOVERY_MARKER = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+_RECOVERY_FRAME = b"\n" + _RECOVERY_MARKER + b"\n"  # exactly what the writer appends as a boundary
+
+
 def _csv_bytes_have_recovery_marker(data: bytes) -> bool:
-    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
-    if marker not in data:
-        return False
-    # A literal marker inside a complete quoted value is data, not a recovery boundary.
-    try:
-        reader = csv.reader(io.StringIO(data.decode("utf-8-sig", errors="replace"), newline=""), strict=True)
-        for _ in reader:
-            pass
-    except csv.Error:
-        return True
-    return False
+    # Only the framed form is a boundary. The writer always writes it on its own line, so a bare occurrence
+    # inside a value is data. (The old parse-based test let a torn row before a boundary hide the boundary.)
+    return _RECOVERY_FRAME in data
+
+
+def _split_recovery_segments(data: bytes) -> List[bytes]:
+    """Splits at framed recovery boundaries. A framed marker is a boundary unless it sits inside a quoted multiline
+    value that closes later in the data (then it is data). Quote parity decides: since the last boundary an even
+    count means the record is closed, so the marker is a boundary. An odd count means the record is open; the marker
+    is data only if the quote count from the last boundary to the end is even (the value closes). Each boundary
+    segment keeps the LF that ends or starts it, so line structure matches the writer's boundary."""
+    parts = data.split(_RECOVERY_FRAME)
+    if len(parts) == 1:
+        return [data]
+    counts = [part.count(b'"') for part in parts]
+    after = [0] * (len(parts) + 1)  # after[i] = quotes in parts[i:]
+    for i in range(len(parts) - 1, -1, -1):
+        after[i] = after[i + 1] + counts[i]
+    segments: List[bytes] = []
+    cur, cur_quotes = parts[0], counts[0]  # cur_quotes: quotes since the last accepted boundary
+    for i in range(len(parts) - 1):
+        nxt = parts[i + 1]
+        literal = cur_quotes % 2 == 1 and (cur_quotes + after[i + 1]) % 2 == 0
+        if literal:
+            cur, cur_quotes = cur + _RECOVERY_FRAME + nxt, cur_quotes + counts[i + 1]
+        else:
+            segments.append(cur + b"\n")
+            cur, cur_quotes = b"\n" + nxt, counts[i + 1]
+    segments.append(cur)
+    return segments
 
 
 def _parse_csv_rows_with_recovery(data: bytes) -> List[Dict[str, str]]:
-    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
-    segments = data.split(marker) if _csv_bytes_have_recovery_marker(data) else [data]
+    segments = _split_recovery_segments(data)
     header: Optional[List[str]] = None
     out: List[Dict[str, str]] = []
     for index, segment in enumerate(segments):
@@ -1979,9 +2019,9 @@ def _send_cache_refresh() -> Dict[str, Any]:
             with path.open("rb") as fh:
                 fh.seek(cache["size"])
                 chunk = fh.read(size - cache["size"])
-            marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
-            # Same rule as the bulk reader: the marker is a boundary only when the bytes are not clean CSV.
-            segments = chunk.split(marker) if _csv_bytes_have_recovery_marker(chunk) else [chunk]
+            marker = _RECOVERY_MARKER
+            # Same rule as the bulk reader.
+            segments = _split_recovery_segments(chunk)
             if len(segments) == 1:
                 end = _csv_record_end(chunk)  # a record still being written is read next time
                 segments = [chunk[:end]]

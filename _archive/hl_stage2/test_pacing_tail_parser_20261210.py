@@ -136,12 +136,15 @@ class CacheParityTests(unittest.TestCase):
 
 
 class AppendBoundaryTests(unittest.TestCase):
-    def test_append_after_unterminated_tail_does_not_read_whole_file(self):
+    def test_second_append_does_not_reread_the_csv(self):
+        """The first append in a process learns whether the file ends inside a quote (one read); later appends use the
+        state append_csv keeps and never re-read the file."""
         tmp = tempfile.TemporaryDirectory(prefix="pacing_append_")
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "send_attempts.csv"
         big = ("big,BTC,\"" + "y" * 200 + "\",ORDER_FILLED\r\n") * 5000
         path.write_bytes(("attempt_id,coin,notes,status\r\n" + big + "torn,ETH").encode("utf-8"))
+        c.append_csv(path, FIELDS, {"attempt_id": "n0", "coin": "SOL", "notes": "", "status": "ORDER_FILLED"})
         real_read_bytes = Path.read_bytes
 
         def guarded(self_path, *a, **k):
