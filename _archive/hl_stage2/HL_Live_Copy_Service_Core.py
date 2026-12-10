@@ -10329,29 +10329,30 @@ class SenderGateway:
         return abs(ex_net) > tol and abs(ex_net + delta) <= tol and abs(led_net - ex_net) <= tol
 
     def _pending_close_eligible(self, intent: "Intent", size: float, hold_only: bool = False) -> Optional[float]:
-        """Hold eligibility checks the leader sleeve; send/merge eligibility also requires ledger and exchange agreement.
-        A flat account or sleeve clears the held balance. None otherwise (caller keeps its block)."""
+        """Sleeve-only eligibility (Boss 2026-12-07 sleeve-cap rule). The account's aggregate net neither caps nor vetoes
+        this leader's close: an opposing sleeve can make the account read flat or flip while our owned close is valid.
+        Cap = min(this leader's sleeve, fill-proven ownership). Unknown ownership (fills unreadable) keeps the pending
+        balance and returns None. Only a confirmed zero (fills read, nothing owned) with a flat sleeve clears it."""
         if classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
             return None
-        exchange, reason = self._persisted_exchange_positions()
-        if reason:
+        _exchange, reason = self._persisted_exchange_positions()
+        if reason or not self.ledger:
             return None
         key = canonical_coin_key(intent.fill.coin)
-        ex_net = fnum(exchange.get(key), 0.0)
-        sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0) if self.ledger else ex_net
-        if abs(ex_net) <= POSITION_EPSILON or abs(sleeve) <= POSITION_EPSILON:
-            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # flat account or flat sleeve: the held part is moot
+        sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0)
+        owned = SenderGateway._fill_proven_owned_strict(self, intent)
+        if owned is None:
+            return None  # unknown ownership: keep the pending balance and the caller's block
+        if abs(sleeve) <= POSITION_EPSILON and owned <= POSITION_EPSILON:
+            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing
+            return None
+        if abs(sleeve) <= POSITION_EPSILON or owned <= POSITION_EPSILON:
             return None
         if hold_only:
             new_sleeve = sleeve + ManualLedger.signed_delta(intent.copy_side, abs(size))
             if abs(new_sleeve) > abs(sleeve) + POSITION_EPSILON or sleeve * new_sleeve < 0:
                 return None
-            return min(abs(ex_net), abs(sleeve))
-        new_net = ex_net + ManualLedger.signed_delta(intent.copy_side, abs(size))
-        led_net = self.ledger.coin_net(key) if self.ledger else ex_net
-        if abs(led_net - ex_net) > POSITION_EPSILON or abs(new_net) > abs(ex_net) + POSITION_EPSILON or ex_net * new_net < 0:
-            return None
-        return min(abs(ex_net), abs(sleeve))  # the cap: never more than the account holds or our own sleeve holds
+        return min(abs(sleeve), owned)  # the cap: never more than our own sleeve or what our fills prove we own
 
     def _pending_close_defer(self, intent: "Intent", sdk_coin: str, requested: float, limit_px: float, timing: Dict[str, Any],
                              reason: str) -> Optional[Tuple[bool, Dict[str, Any]]]:

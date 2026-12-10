@@ -20,6 +20,10 @@ os.environ.update({
     "HL_LIVE_ENV_FILE": str(tmp / "none.env"), "HL_LIVE_WS_ENABLED": "0",
 })
 import HL_Live_Copy_Service_Core as c
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fills_fixture import install_sleeve_owned  # test double: sleeve treated as fill-proven (see fills_fixture.py)
+install_sleeve_owned(c)
 
 A = "0x" + "a" * 40
 B = "0x" + "b" * 40
