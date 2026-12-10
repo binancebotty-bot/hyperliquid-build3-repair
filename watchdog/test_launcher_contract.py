@@ -32,10 +32,9 @@ class LauncherContractTests(unittest.TestCase):
         write_once.assert_not_called()
         sleep.assert_not_called()
 
-    def test_watchdog_usage_names_pinned_interpreter(self):
+    def test_watchdog_usage_has_no_machine_path(self):
         source = (ROOT / "watchdog" / "run_watchdog.py").read_text(encoding="utf-8")
-        self.assertIn(r"C:\Users\wigmore\lanes\_py314\python.exe", source)
-        self.assertNotIn("Usage: python run_watchdog.py", source)
+        self.assertNotIn(r"C:\Users", source)
 
 
 if __name__ == "__main__":

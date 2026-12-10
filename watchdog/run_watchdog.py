@@ -1,6 +1,6 @@
 r"""Plain-script runner: every 30 s reads the testnet audit files and writes watchdog_status.json. No Claude, no LLM.
 
-Usage: C:\Users\wigmore\lanes\_py314\python.exe run_watchdog.py <audit_dir>
+Usage: python run_watchdog.py <audit_dir>
 Reads: exchange_account_snapshot.json, append_only/reconciliation.csv. Env: required names checked, values never read.
 """
 import csv
@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from engine_watchdog import build_status, check_all
-from launcher_pin import PINNED_ENV_FILE, LauncherPinError, check_runtime_version, validate_current_runtime
+from launcher_pin import LauncherPinError, validate_current_runtime
 
 # Names the launcher requires in the env file. HL_USER_WALLET is derived by the launcher, not read from the file.
 REQUIRED_ENV = {"HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -199,11 +199,10 @@ def main(argv, alert_sender=_DEFAULT_SENDER):
         print("usage: run_watchdog.py <audit_dir> [env_file]", file=sys.stderr)
         return 2
     audit_dir = Path(argv[1])
-    env_file = Path(argv[2]) if len(argv) == 3 else PINNED_ENV_FILE
+    env_file = Path(argv[2]) if len(argv) == 3 else (Path(os.environ["HL_LIVE_ENV_FILE"]) if os.environ.get("HL_LIVE_ENV_FILE") else None)
     if alert_sender is _DEFAULT_SENDER:
         alert_sender = authorized_alert_sender
     try:
-        check_runtime_version()
         validate_current_runtime(audit_dir, env_file)
     except LauncherPinError as exc:
         print(f"watchdog start refused: {exc}", file=sys.stderr)

@@ -68,7 +68,6 @@ def _run_main(monkeypatch, audit, env_file, sender=_USE_DEFAULT_SENDER, *, cycle
     monkeypatch.setattr(run_watchdog, "dt", frozen_time)
     # Harness (12-10): the runtime pin (Python 3.14) is covered by test_watchdog_runtime_pin. This test is about delivery,
     # so the runtime checks are stubbed (this sandbox runs 3.13 and would refuse the start with exit 2).
-    monkeypatch.setattr(run_watchdog, "check_runtime_version", lambda *a, **k: None)
     monkeypatch.setattr(run_watchdog, "validate_current_runtime", lambda *a, **k: None)
 
     def stop_after_cycles(_seconds):
@@ -149,7 +148,6 @@ def test_main_retries_sender_that_returns_none(tmp_path, monkeypatch):
 
 def test_main_refuses_a_second_runner_instance(tmp_path, monkeypatch):
     audit, env_file = _audit(tmp_path)
-    monkeypatch.setattr(run_watchdog, "check_runtime_version", lambda *a, **k: None)  # harness (12-10): see _run_main
     monkeypatch.setattr(run_watchdog, "validate_current_runtime", lambda *a, **k: None)
     attempted = False
 
