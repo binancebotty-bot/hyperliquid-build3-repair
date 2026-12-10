@@ -1237,6 +1237,7 @@ _BLOCK_REASON_WORDS = {
     "UNRECONCILED_FILLED_SENDS": "some filled orders are not yet matched to the ledger",
     "TOO_MANY_ACTIVE_WALLETS": "more active wallets than the engine can follow",
     "SCOPE_SWEEP_PENDING": "waiting for the full account check",
+    "DAILY_LOSS_UNREADABLE": "the follower's 24 h loss could not be read, so entries are held",
     "DAILY_LOSS": "the daily loss limit was reached",
 }
 

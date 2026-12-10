@@ -15120,8 +15120,8 @@ class LiveCopyCore:
             if _builder_block:
                 _block = _builder_block
             # Boss rule 16 Oct (decision card, testnet): cycle status gates are alerts, except stale MASTER copy truth
-            # remains an ENTRY/ADD guard. The daily loss limit and unknown builder scope also remain hard stops.
-            if (_block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE", "COPY_POLL_STALE"}
+            # remains an ENTRY/ADD guard. The daily loss limit (breached or unreadable) and unknown builder scope also remain hard stops.
+            if (_block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "DAILY_LOSS_UNREADABLE", "BUILDER_DEX_LIST_UNAVAILABLE", "COPY_POLL_STALE"}
                     and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True)):
                 self._gate_would_block(_block)
                 _block = ""
