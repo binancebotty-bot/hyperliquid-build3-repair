@@ -965,6 +965,32 @@ def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms
     return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
 
 
+def read_leader_poll_cursors(state: Any) -> Dict[str, int]:
+    """Per-wallet leader poll cursors from the runtime state. They are saved, so they survive a restart."""
+    raw = state.get("last_leader_poll_cursor_ms") if isinstance(state, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): int(fnum(v, 0)) for k, v in raw.items()}
+
+
+def persist_leader_poll_cursors(state_path: Path, cursor_updates: Dict[str, int], active_wallets: Iterable[str],
+                                poll_status: str, now_ms: int) -> None:
+    """Save the leader poll cursors (active wallets only) and the poll status, under the runtime state lock."""
+    with RUNTIME_STATE_LOCK:
+        _cs = load_json(state_path, {})
+        if not isinstance(_cs, dict):
+            _cs = {}
+        _active = {str(w).lower() for w in active_wallets}
+        _ec = _cs.get("last_leader_poll_cursor_ms")
+        _ec = {str(w).lower(): v for w, v in _ec.items() if str(w).lower() in _active} if isinstance(_ec, dict) else {}
+        if cursor_updates:
+            _ec.update(cursor_updates)
+        _cs["last_leader_poll_cursor_ms"] = _ec
+        _cs["last_leader_poll_status"] = poll_status
+        _cs["last_leader_poll_status_ms"] = now_ms
+        atomic_write_json(state_path, _cs)
+
+
 STALE_WS_SNAPSHOT_DEFERRED = "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR"
 
 
@@ -10009,6 +10035,10 @@ class LiveCopyCore:
                 ),
             )
             return False, stale_reason, None
+        # Boss rule: a fill from before its wallet was enabled is silent: no copy, no alert.
+        _enabled_ms = int(fnum(self.cfg.wallet_cfg(fill.leader_wallet).get("enabled_at_ms"), 0))
+        if _enabled_ms > 0 and 0 < fill.timestamp_ms < _enabled_ms:
+            return False, "PRE_ENABLE_SILENT", None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV
@@ -10867,11 +10897,7 @@ class LiveCopyCore:
         last_copy_poll_ms = copy_cursor_ms()
         summary.last_copy_poll_age_ms = max(0, utc_now_ms() - last_copy_poll_ms) if last_copy_poll_ms else 0
         # Per-wallet leader poll cursor: avoids re-fetching the full 24h window every cycle.
-        _leader_poll_cursors: Dict[str, int] = {}
-        if isinstance(state_for_age, dict):
-            _raw_cursor = state_for_age.get("last_leader_poll_cursor_ms")
-            if isinstance(_raw_cursor, dict):
-                _leader_poll_cursors = {str(k): int(fnum(v, 0)) for k, v in _raw_cursor.items()}
+        _leader_poll_cursors: Dict[str, int] = read_leader_poll_cursors(state_for_age)
         _block = ""  # evaluated in full, then published once: the hot path never sees a half-run gate set
         started = time.monotonic()
         try:
@@ -11014,25 +11040,7 @@ class LiveCopyCore:
                 # Persist status every leader-poll cycle, and cursor updates when
                 # present, so copy-only cycles keep displaying last poll truth.
                 try:
-                  with RUNTIME_STATE_LOCK:
-                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    if not isinstance(_cs, dict):
-                        _cs = {}
-                    _ec = _cs.get("last_leader_poll_cursor_ms")
-                    if not isinstance(_ec, dict):
-                        _ec = {}
-                    _active_cursor_wallets = {str(w).lower() for w in self.poll_wallets()}
-                    _ec = {
-                        str(w).lower(): v
-                        for w, v in _ec.items()
-                        if str(w).lower() in _active_cursor_wallets
-                    }
-                    if _cursor_updates:
-                        _ec.update(_cursor_updates)
-                    _cs["last_leader_poll_cursor_ms"] = _ec
-                    _cs["last_leader_poll_status"] = poll_status
-                    _cs["last_leader_poll_status_ms"] = now
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
+                    persist_leader_poll_cursors(CORE_RUNTIME_STATE_FILE, _cursor_updates, self.poll_wallets(), poll_status, now)
                 except Exception as _ce:
                     log_error("leader_poll_cursor", _ce)
                 summary.poll_loop_status = poll_status
