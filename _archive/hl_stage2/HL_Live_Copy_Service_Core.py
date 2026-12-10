@@ -6215,9 +6215,9 @@ class SenderGateway:
             standing = self._claim_verified_standing_closes(wallet, key, fill, ts)
         withdrawn = (self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position",
                                          fill.leader_fill_id) if rows else [])
-        if standing:
-            self._withdraw_standing_closes(standing, fill)
-        return withdrawn
+        standing_gone = self._withdraw_standing_closes(standing, fill) if standing else []
+        # the confirmed-gone standing closes go back to the caller too: their partial fills are owned by the ledger
+        return withdrawn + standing_gone
 
     def _claim_verified_standing_closes(self, wallet: str, key: str, fill: LeaderFill, ts: int) -> List[Dict[str, Any]]:
         """Under _resting_lock. Claims the sleeve's standing closes that this leader fill resolves. Verified means: the

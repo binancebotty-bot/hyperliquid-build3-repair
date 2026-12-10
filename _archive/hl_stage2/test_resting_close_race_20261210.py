@@ -213,6 +213,24 @@ def main() -> None:
         c._XNET.post_many = original_post_many
     check("R5b_PRUNE_RESPECTS_LIVE_CLAIM", "sid-6" in g6._standing_closes, f"left={sorted(g6._standing_closes)}")
 
+    # ---- R6: a verified leader close that partly fills its standing close hands those fills to the ledger ----
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
+    cancels6 = []
+    g6b = gateway(cancels6)
+    g6b.ledger = ledger("r6")
+    g6b._standing_closes["sid-r6"] = standing_row(oid="806")
+    g6b._standing_filled_size = lambda oid, size: 0.4
+    recon6 = []
+    g6b.audit.append_reconciliation = lambda *a, **k: recon6.append(k)
+    returned6 = g6b.cancel_resting_entries_against(fill("SELL"))
+    returned_oids6 = [str(r.get("oid")) for r in returned6]
+    check("R6_LEADER_CLOSE_STANDING_PARTIAL_REACHES_LEDGER_CALLBACK", cancels6 == ["806"] and "806" in returned_oids6,
+          f"cancels={cancels6} returned={returned_oids6}")
+    check("R6_LEADER_CLOSE_STANDING_PARTIAL_REMAINDER_RECORDED",
+          any(k.get("terminal_state") in {"STANDING_CLOSE_PARTIAL_DURING_RETRY", "STANDING_CLOSE_PARTIAL_OWED"} for k in recon6)
+          or any("partial fill" in str(k.get("notes", "")) for k in recon6),
+          f"recon={[k.get('terminal_state') for k in recon6]}")
+
     failed = [n for n, ok in RESULTS if not ok]
     print("RESULT::SUMMARY_%d_OF_%d_PASS" % (len(RESULTS) - len(failed), len(RESULTS)))
     sys.exit(1 if failed else 0)
