@@ -13,6 +13,33 @@ import run_watchdog
 
 NOW = dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc)
 _USE_DEFAULT_SENDER = object()
+CHILD_CONFIG_DIR = Path(r"C:\Users\wigmore\lanes\_tmp\cfg\alert5")
+
+
+def _clean_child_env(config_path):
+    """Use an explicit allowlist so child processes cannot inherit alert credentials."""
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+        if os.environ.get(key)
+    }
+    env.update({
+        key: ""
+        for key in os.environ
+        if key.upper().startswith(("TELEGRAM_", "GITHUB_")) or "TOKEN" in key.upper()
+    })
+    env.update({
+        "PYTHONPATH": str(Path(run_watchdog.__file__).parent),
+        "HL_LIVE_CONFIG_FILE": str(config_path),
+    })
+    return env
+
+
+def _child_config(name):
+    CHILD_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    path = CHILD_CONFIG_DIR / f"{name}.json"
+    path.write_text(json.dumps({"test_only": True, "push_env": {}}), encoding="utf-8")
+    return path
 
 
 def _audit(tmp_path, *, stale=True, rows=()):
@@ -169,32 +196,39 @@ def test_windows_process_lock_holds_through_reconciliation_rotation(tmp_path):
         {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"},
     ))
     ready = tmp_path / "holder.ready"
+    holder_calls = tmp_path / "holder.sender-calls"
+    network_calls = tmp_path / "network-calls"
     module_dir = Path(run_watchdog.__file__).parent
+    holder_config = _child_config("rotation-holder")
+    contender_config = _child_config("rotation-contender")
     holder_code = (
         "import datetime as dt, os, sys, time; from pathlib import Path; "
         f"sys.path.insert(0, {str(module_dir)!r}); "
-        "from run_watchdog import _acquire_instance_lock, write_once; "
+        "import run_watchdog; from run_watchdog import _acquire_instance_lock, write_once; "
+        f"network_log=Path({str(network_calls)!r}); "
+        "run_watchdog.urllib.request.urlopen=lambda *a, **k: (network_log.write_text('called'), "
+        "(_ for _ in ()).throw(AssertionError('real network call attempted')))[1]; "
         f"audit=Path({str(audit)!r}); env_file=Path({str(env_file)!r}); "
+        f"calls=Path({str(holder_calls)!r}); "
         "lock=_acquire_instance_lock(audit); "
         "assert lock is not None, 'holder could not acquire lock'; "
         "now=dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc); "
-        "sent=[]; sender=lambda message: sent.append(message) or True; "
+        "sender=lambda message: (calls.open('a', encoding='utf-8').write(message+'\\n'), True)[1]; "
         "write_once(audit, now, env_file, sender); "
         "recon=audit/'append_only'/'reconciliation.csv'; "
         "os.replace(recon, recon.with_name('reconciliation.20261209.1.csv')); "
         "recon.write_text('intent_id,terminal_state,action,ts\\n', encoding='utf-8'); "
         "write_once(audit, now, env_file, sender); "
         "faults=__import__('json').loads((audit/'watchdog_notifications.json').read_text())['confirmed_faults']; "
-        "assert len(sent)==1, f'rotation redelivered a confirmed alert: {len(sent)}'; "
+        "assert len(calls.read_text(encoding='utf-8').splitlines())==1, 'rotation redelivered a confirmed alert'; "
         "assert any(f.startswith('send row intent-a ') for f in faults), faults; "
         f"Path({str(ready)!r}).write_text('READY', encoding='utf-8'); time.sleep(30)"
     )
-    env = os.environ.copy()
-    env["HL_LIVE_CONFIG_FILE"] = r"C:\Users\wigmore\lanes\_tmp\cfg\alert3.json"
-    env["PYTHONPATH"] = str(module_dir)
+    holder_env = _clean_child_env(holder_config)
+    contender_env = _clean_child_env(contender_config)
     no_window = subprocess.CREATE_NO_WINDOW
     holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code], env=env, stdin=subprocess.DEVNULL,
+        [sys.executable, "-c", holder_code], env=holder_env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         creationflags=no_window,
     )
@@ -209,14 +243,22 @@ def test_windows_process_lock_holds_through_reconciliation_rotation(tmp_path):
             "import sys; from pathlib import Path; "
             f"sys.path.insert(0, {str(module_dir)!r}); "
             "import run_watchdog; "
-            f"sys.exit(run_watchdog.main(['run_watchdog.py', {str(audit)!r}, {str(env_file)!r}]))"
+            f"network_log=Path({str(network_calls)!r}); "
+            "run_watchdog.urllib.request.urlopen=lambda *a, **k: (network_log.write_text('called'), "
+            "(_ for _ in ()).throw(AssertionError('real network call attempted')))[1]; "
+            f"calls=Path({str(tmp_path / 'contender.sender-calls')!r}); "
+            "sender=lambda message: (calls.open('a', encoding='utf-8').write(message+'\\n'), True)[1]; "
+            f"sys.exit(run_watchdog.main(['run_watchdog.py', {str(audit)!r}, {str(env_file)!r}], alert_sender=sender))"
         )
         contender = subprocess.run(
-            [sys.executable, "-c", contender_code], env=env, stdin=subprocess.DEVNULL,
+            [sys.executable, "-c", contender_code], env=contender_env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=10, creationflags=no_window,
         )
         assert contender.returncode == 3
         assert "already running" in contender.stderr
+        assert holder_calls.exists(), "safe fake sender was not used"
+        assert not (tmp_path / "contender.sender-calls").exists(), "lock-rejected process sent an alert"
+        assert not network_calls.exists(), "real network call was attempted"
         faults = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))["confirmed_faults"]
         assert any(fault.startswith("send row intent-a ") for fault in faults)
     finally:
