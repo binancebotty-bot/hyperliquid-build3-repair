@@ -30,6 +30,8 @@ class MalformedFillIsLoud(unittest.TestCase):
         c._MALFORMED_LEADER_FILLS.clear()
         if os.path.exists(c.MALFORMED_LEADER_FILLS_FILE):
             os.remove(c.MALFORMED_LEADER_FILLS_FILE)
+        if os.path.exists(c.MALFORMED_LEADER_FILLS_ACK_FILE):
+            os.remove(c.MALFORMED_LEADER_FILLS_ACK_FILE)
 
     def test_blank_coin_raises_critical_and_is_recorded(self):
         fill = c.LeaderFillIngestor.parse_fill(W, good_raw(coin=""), "POLL")
@@ -55,6 +57,42 @@ class MalformedFillIsLoud(unittest.TestCase):
                 self.assertTrue(os.path.exists(c.MALFORMED_LEADER_FILLS_FILE), f"{name}: no durable record written")
                 os.remove(c.MALFORMED_LEADER_FILLS_FILE)
                 c._MALFORMED_LEADER_FILLS.clear()
+
+    def test_operator_ack_clears_red_on_a_live_engine_and_after_restart(self):
+        # Coordinator (12-10): a malformed-fill RED needs an operator path. Ack works while the engine runs (memory still holds the key),
+        # clears the malformed reason at once, stays cleared after a restart, writes its own resolved row, and never blocks sends.
+        # Checks are on the malformed reason only: this test world is RED for unrelated audit-proof reasons.
+        def malformed_reasons():
+            return [r for r in c.build_live_integrity_status().get("reasons", []) if "MALFORMED_LEADER_FILL" in r]
+        raw = good_raw(coin="")  # one stored fill: a poll re-read returns the same content (same time), so the same key
+        c.LeaderFillIngestor.parse_fill(W, raw, "POLL")
+        self.assertTrue(malformed_reasons(), "no malformed reason before the ack")
+        key = sorted(c._malformed_leader_fill_keys())[0]
+        self.assertTrue(c.ack_malformed_leader_fill(key, operator="test"), "ack refused a recorded key")
+        self.assertEqual(malformed_reasons(), [], "acknowledged fill still raised on a live engine")
+        c._MALFORMED_LEADER_FILLS.clear()      # restart
+        self.assertEqual(malformed_reasons(), [], "acknowledged fill came back after restart")
+        c.LeaderFillIngestor.parse_fill(W, raw, "POLL")   # the poll window re-reads the same fill
+        self.assertEqual(malformed_reasons(), [], "an acknowledged fill was re-raised by the poll window")
+        self.assertFalse(c.ack_malformed_leader_fill("not-a-recorded-key", operator="test"), "ack accepted an unknown key")
+
+    def test_ack_script_acknowledges_in_a_fresh_process_and_integrity_clears(self):
+        import subprocess
+        raw = good_raw(coin="")
+        c.LeaderFillIngestor.parse_fill(W, raw, "POLL")
+        key = sorted(c._malformed_leader_fill_keys())[0]
+        script = os.path.join(os.path.dirname(os.path.abspath(c.__file__)), "tools", "ack_malformed_fill.py")
+        env = dict(os.environ)
+        listed = subprocess.run([sys.executable, script, "--list"], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(key, listed.stdout)
+        done = subprocess.run([sys.executable, script, key, "--operator", "test"], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        refused = subprocess.run([sys.executable, script, "not-a-key"], env=env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(refused.returncode, 0, "the script accepted an unknown key")
+        c._MALFORMED_LEADER_FILLS.clear()   # a fresh process holds nothing in memory
+        self.assertFalse([r for r in c.build_live_integrity_status().get("reasons", []) if "MALFORMED_LEADER_FILL" in r],
+                         "integrity still raises the acknowledged fill")
 
     def test_invalid_wallet_fill_is_recorded_not_dropped(self):
         # F1 (coordinator review 12-10): an invalid wallet used to return None before any record, so the fill vanished silently.

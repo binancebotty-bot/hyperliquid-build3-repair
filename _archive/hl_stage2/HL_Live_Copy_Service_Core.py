@@ -180,6 +180,7 @@ EXCHANGE_ACCOUNT_SNAPSHOT_FILE = AUDIT_DIR / "exchange_account_snapshot.json"
 RESTING_ENTRY_ORDERS_FILE = AUDIT_DIR / "resting_entry_orders.json"  # missed-entry limits resting at the leader's price
 STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # recovery closes resting, by sleeve
 MALFORMED_LEADER_FILLS_FILE = AUDIT_DIR / "malformed_leader_fills.json"  # durable: a malformed leader fill stays RED across restarts
+MALFORMED_LEADER_FILLS_ACK_FILE = AUDIT_DIR / "malformed_leader_fills_acked.json"  # operator acknowledgements (tools/ack_malformed_fill.py)
 PENDING_CLOSE_FILE = AUDIT_DIR / "pending_close_balance.json"  # follower closes held below the minimum or lot size
 EXCHANGE_ACCOUNT_SNAPSHOT_APP_FILE = AUDIT_DIR / "exchange_account_snapshot_app.json"
 LIVE_INTEGRITY_STATUS_FILE = AUDIT_DIR / "live_integrity_status.json"
@@ -241,6 +242,42 @@ def _malformed_leader_fill_keys() -> set:
     except Exception as exc:
         log_error("malformed_leader_fills_read", exc)
     return keys
+
+
+def _malformed_leader_fill_acked() -> set:
+    try:
+        return {str(k) for k in (load_json(MALFORMED_LEADER_FILLS_ACK_FILE, []) or []) if k}
+    except Exception as exc:
+        log_error("malformed_leader_fills_ack_read", exc)
+        return set()
+
+
+def _malformed_leader_fill_active() -> set:
+    """Recorded malformed fills an operator has not acknowledged. Only these keep integrity RED."""
+    return _malformed_leader_fill_keys() - _malformed_leader_fill_acked()
+
+
+def ack_malformed_leader_fill(key: str, operator: str = "") -> bool:
+    """Operator acknowledgement of one recorded malformed fill. Works on a live engine: integrity drops the key at once (the
+    ack file is read on every integrity build), and it stays dropped after a restart. Writes its own resolved CRITICAL row.
+    It does not change sending: no send gate reads the integrity risk. Returns False for an unknown key."""
+    key = str(key or "").strip()
+    if not key or key not in _malformed_leader_fill_keys():
+        return False
+    try:
+        acked = sorted(_malformed_leader_fill_acked() | {key})
+        atomic_write_json(MALFORMED_LEADER_FILLS_ACK_FILE, acked)
+    except Exception as exc:
+        log_error("malformed_leader_fill_ack_persist", exc)
+        return False
+    try:
+        AuditLogWriter().append_reconciliation(
+            "MALFORMED_LEADER_FILL", "MALFORMED_LEADER_FILL_RESOLVED_BY_OPERATOR", leader_wallet="", coin="",
+            severity="CRITICAL", terminal_state="MALFORMED_FILL_RESOLVED", action="OPERATOR_ACKNOWLEDGED",
+            engine_can_send="False", notes=f"acknowledged by {operator or 'operator'}; key={key}")
+    except Exception as exc:
+        log_error("malformed_leader_fill_ack_audit", exc)
+    return True
 
 
 def _record_malformed_leader_fill(wallet: Any, raw: Any, source: Any, reason: str) -> None:
@@ -3352,7 +3389,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; leader copies go through with a CRITICAL alert")
     if unreadable_notional_coins:
         risk = "RED"  # an unreadable notional is never green
-    _malformed_keys = _malformed_leader_fill_keys()
+    _malformed_keys = _malformed_leader_fill_active()
     if _malformed_keys:
         risk = "RED"
         reasons.append(f"MALFORMED_LEADER_FILL: {len(_malformed_keys)} leader fill(s) could not be parsed; "
