@@ -1,6 +1,7 @@
 import contextlib
 import importlib
 import os
+from pathlib import Path
 import types
 import unittest
 from unittest import mock
@@ -120,10 +121,18 @@ class LauncherPinTests(unittest.TestCase):
         with self.assertRaisesRegex(launcher_pin.LauncherPinError, "live config file is missing"):
             self.validate(self.valid_runtime(), present=False)
 
-    def test_scheduler_evidence_unset_task_is_unproven_and_refuses(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
+    def test_scheduler_defaults_to_live_guard_task_when_env_unset(self):
+        completed = types.SimpleNamespace(returncode=0, stdout='"HL_Copy_Engine_UI_Guard","N/A","Ready"\n', stderr="")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(launcher_pin.subprocess, "run", return_value=completed) as run:
             evidence = launcher_pin.scheduler_evidence()
-        self.assertEqual(evidence["status"], "UNPROVEN")
+        self.assertEqual(evidence["task"], "HL_Copy_Engine_UI_Guard")
+        self.assertEqual(run.call_args.args[0][3], "HL_Copy_Engine_UI_Guard")
+
+    def test_pins_the_live_pc_tree_and_live_config_location(self):
+        self.assertEqual(launcher_pin.PINNED_REPO, Path(r"C:\Users\wigmore\hyperliquid-testnet-83863ed1"))
+        self.assertEqual(launcher_pin.PINNED_AUDIT_DIR, launcher_pin.PINNED_CORE_DIR / "hl_live_copy_audit_testnet")
+        self.assertEqual(launcher_pin.PINNED_LIVE_CONFIG, launcher_pin.PINNED_CORE_DIR / "live_config.json")
         unproven = {"task": None, "status": "UNPROVEN", "reason": "HL_SCHEDULER_TASK not set"}
         with mock.patch.object(launcher_pin, "scheduler_evidence", return_value=unproven):
             with self.assertRaisesRegex(launcher_pin.LauncherPinError, "scheduler evidence unproven"):

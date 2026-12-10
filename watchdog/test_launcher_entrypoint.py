@@ -32,6 +32,14 @@ class LauncherEntrypointTests(unittest.TestCase):
         self.assertIn("HL_Copy_App_SSOT:app", script)
         self.assertIn("HL_Live_Copy_Service_Core.py", script)
 
+    def test_live_launcher_invocations_match_pc_facts(self):
+        script = (Path(__file__).resolve().parents[1] / "start_engine_ui.ps1").read_text(encoding="utf-8")
+        self.assertIn("'HL_Live_Copy_Service_Core.py', '--loop', '--ws', '--poll-live', '--poll-copy'", script)
+        self.assertIn("'-m', 'uvicorn', 'HL_Copy_App_SSOT:app', '--host', '127.0.0.1', '--port', '8000'", script)
+        self.assertIn("$env:HL_LIVE_CONVERGE_THREAD = '0'", script)
+        self.assertIn("hyperliquid-testnet-83863ed1", script)
+        self.assertNotIn("launcher-pin-r2", script)
+
 
 if __name__ == "__main__":
     unittest.main()

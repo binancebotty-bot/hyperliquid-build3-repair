@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-PINNED_REPO = Path(r"C:\Users\wigmore\lanes\launcher-pin-r2")
+PINNED_REPO = Path(r"C:\Users\wigmore\hyperliquid-testnet-83863ed1")
 PINNED_PYTHON = Path(r"C:\Users\wigmore\lanes\_py314\python.exe")
 PINNED_PYTHONW = PINNED_PYTHON.with_name("pythonw.exe")
 PINNED_VERSION = (3, 14, 0)
@@ -20,9 +20,10 @@ PINNED_APP = PINNED_CORE_DIR / "HL_Copy_App_SSOT.py"
 PINNED_DATA_DIR = PINNED_CORE_DIR / "hl_copy_output"
 PINNED_AUDIT_DIR = PINNED_CORE_DIR / "hl_live_copy_audit_testnet"
 PINNED_ENV_FILE = PINNED_CORE_DIR.parent / "hl_stage2.env"
-# Assumed location: the audit dir, where the earlier testnet deployment kept live_config.json.
-PINNED_LIVE_CONFIG = PINNED_AUDIT_DIR / "live_config.json"
+# Engine reads this file when HL_LIVE_CONFIG_FILE is unset, so the pin sets it explicitly.
+PINNED_LIVE_CONFIG = PINNED_CORE_DIR / "live_config.json"
 SCHEDULER_TASK_ENV = "HL_SCHEDULER_TASK"
+DEFAULT_SCHEDULER_TASK = "HL_Copy_Engine_UI_Guard"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 REQUIRED_SDK_MODULES = ("eth_account", "hyperliquid.exchange")
 
@@ -71,9 +72,7 @@ def sdk_identity(module_names=REQUIRED_SDK_MODULES):
 def scheduler_evidence(task_name=None):
     """Query the real Windows scheduler task. UNPROVEN unless a task is found."""
     if task_name is None:
-        task_name = os.environ.get(SCHEDULER_TASK_ENV, "")
-    if not task_name:
-        return {"task": None, "status": "UNPROVEN", "reason": f"{SCHEDULER_TASK_ENV} not set"}
+        task_name = os.environ.get(SCHEDULER_TASK_ENV) or DEFAULT_SCHEDULER_TASK
     try:
         completed = subprocess.run(
             ["schtasks", "/query", "/tn", task_name, "/fo", "CSV", "/nh"],
