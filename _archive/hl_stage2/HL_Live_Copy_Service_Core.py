@@ -3588,6 +3588,7 @@ def _safe_marker_name(value: str) -> str:
 
 _INFLIGHT_CLAIMS: set = set()  # copy fill ids this process is applying right now
 _INFLIGHT_CLAIM_TOKENS: Dict[str, str] = {}
+_INFLIGHT_CLAIM_OWNERS: Dict[str, int] = {}
 _INFLIGHT_CLAIMS_LOCK = threading.Lock()
 
 
@@ -3674,6 +3675,7 @@ def commit_copy_fill_process_marker(copy_fill_id: str, owner_token: Optional[str
         with _INFLIGHT_CLAIMS_LOCK:
             _INFLIGHT_CLAIMS.discard(copy_fill_id)
             _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
+            _INFLIGHT_CLAIM_OWNERS.pop(copy_fill_id, None)
         return True
     except Exception as exc:
         log_error("commit_copy_fill_process_marker", exc)
@@ -3757,6 +3759,7 @@ def _claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[C
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIMS.add(copy_fill_id)
                 _INFLIGHT_CLAIM_TOKENS[copy_fill_id] = owner_token
+                _INFLIGHT_CLAIM_OWNERS[copy_fill_id] = threading.get_ident()
             return True
         raise CopyFillClaimRetry(copy_fill_id)
     except CopyFillClaimRetry:
@@ -11097,6 +11100,7 @@ class CopyFillMatcher:
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
         retry_claim = False
+        owns_claim = False
         try:
             with prof("send_lock:copy_fill_apply"):
                 result = self._match_and_apply(copy_fill, intents_by_id)
@@ -11105,12 +11109,15 @@ class CopyFillMatcher:
             result = False
         finally:  # whatever happened, this process is no longer working on the claim
             with _INFLIGHT_CLAIMS_LOCK:
-                _INFLIGHT_CLAIMS.discard(copy_id)
+                owns_claim = _INFLIGHT_CLAIM_OWNERS.get(copy_id) == threading.get_ident()
+                if owns_claim:
+                    _INFLIGHT_CLAIMS.discard(copy_id)
         if result:
             commit_copy_fill_process_marker(copy_id)
-        else:
+        elif owns_claim:
             with _INFLIGHT_CLAIMS_LOCK:
                 _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
         if retry_claim:
             cb = self.__dict__.get("on_retry")
             if cb is not None:
@@ -13671,6 +13678,9 @@ class LiveCopyCore:
                     self._fill_trace("poll_queue_full", fill)
                     # queue full: never send on this thread (it would break one-worker-per-coin); the fill is
                     # not marked handled, so the next poll offers it again
+                    if _cursor_updates is not None:
+                        _wallet = str(fill.leader_wallet)
+                        _cursor_updates[_wallet] = min(_cursor_updates.get(_wallet, fill.timestamp_ms), fill.timestamp_ms)
                     log_error("poll_dispatch_deferred", RuntimeError(f"send queue full, fill {fill.leader_fill_id} deferred"))
                     continue
                 sync_fills.append(fill)
@@ -13678,6 +13688,10 @@ class LiveCopyCore:
                 self._process_leader_fill(fill, summary, self._entry_sends_blocked_reason)
             if _cursor_updates is not None:
                 # Persist the cursor only after this cycle's fills are queued or handled.
+                # Recheck after dispatch: this cycle's WS and poll fills were not in _pending_ts when
+                # the proposed cursor was first calculated above.
+                for _w, _cursor in list(_cursor_updates.items()):
+                    _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
                 try:
                   with RUNTIME_STATE_LOCK:
                     _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
