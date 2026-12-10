@@ -106,6 +106,7 @@ class SendProvenance(unittest.TestCase):
         self.assertEqual(set(entries), {
             ("LiveCopyCore", "_process_leader_fill_inner"),
             ("LiveCopyCore", "_retry_close_recovery_rows"),
+            ("LiveCopyCore", "_retry_held_entries"),
         })
         retry = self.methods[("LiveCopyCore", "_retry_close_recovery_rows")]
         names = {n.id for n in ast.walk(retry) if isinstance(n, ast.Name)} | {

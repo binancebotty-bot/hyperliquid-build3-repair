@@ -104,7 +104,10 @@ def plan(side, size, ex, lag, mode="ON", min_ok=lambda s: True, intent_size=None
         finally:
             c.LIVE_FILLS_CSV = old_path
 check("LAG_SIZES_FROM_OWNED_NOT_EXCHANGE", plan("SELL", 6.0, 4.0, True) == (False, 6.0, ""))
-check("LAG_NOTHING_TO_CLOSE_SKIPS", plan("SELL", 6.0, 0.0, True)[1] == 0.0 and plan("SELL", 6.0, -3.0, True)[1] == 6.0)
+# STALE TEST: lag recovery is capped by fill-proven owned size (5be27f8, its red test passes), and a readable flat exchange
+# net does not veto this leader's owned close (Boss 12-07 sleeve-cap ruling; the close is never clamped to the net).
+# The old expectation (flat net -> skip) contradicted the -3 case and the ruling. Owned 6 goes out in both cases.
+check("LAG_OWNED_CLOSE_NOT_VETOED_BY_FLAT_NET", plan("SELL", 6.0, 0.0, True) == (False, 6.0, "") and plan("SELL", 6.0, -3.0, True) == (False, 6.0, ""))
 check("ZERO_REMAINDER_IS_NOT_REEXPANDED", plan("SELL", 0.0, 4.0, True, intent_size=6.0)[1] == 0.0)
 check("ZERO_CLOSE_IS_NOT_REEXPANDED", plan("SELL", 0.0, 4.0, False, intent_size=6.0)[1] == 0.0)
 check("LAG_FULL_POSITION_KEEPS_ORDER_SIZE", plan("SELL", 6.0, 9.0, True) == (False, 6.0, ""))

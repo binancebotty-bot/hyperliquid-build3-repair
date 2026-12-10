@@ -24,6 +24,7 @@ LEADER = "0x" + "a" * 40
 OTHER = "0x" + "b" * 40
 CALLS = []
 ALERTS = []
+_LEDGER_SEQ = __import__("itertools").count()
 c.HLAccount = type("StubAccount", (), {"from_key": staticmethod(lambda k: object())})
 c.HLExchange = lambda *a, **k: object()
 c.HL_SDK_IMPORT_ERROR = None
@@ -36,7 +37,9 @@ def record_order(exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, *
     return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "rulings-test"}}]}}}
 
 def gateway(led_size, ex_net, other_size=0.0):
-    led = c.ManualLedger(path=tmp / ("l%d.json" % len(CALLS) + str(len(R))))
+    # reservation file is derived from it (l0.close_reservations.json). A reservation left by an earlier case then caps the
+    # next case at 0. Each gateway gets its own ledger file.
+    led = c.ManualLedger(path=tmp / ("ledger_%d.json" % next(_LEDGER_SEQ)))
     led.sleeve(LEADER, "BTC")["signed_size"] = led_size
     if other_size:
         led.sleeve(OTHER, "BTC")["signed_size"] = other_size

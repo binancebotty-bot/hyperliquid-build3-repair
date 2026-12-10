@@ -9487,6 +9487,10 @@ class SenderGateway:
                         notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
                               f"follower mid and position mark unavailable; last_error={parsed_error}; last_limit={limit_px}")
                     close_recovery_audited = True
+                    # The last IOC was rejected with nothing filled or resting: release the close hold first, so the standing
+                    # close sized from the same owned size can reserve it (the rest step is what keeps the close alive).
+                    if closing_now and self.ledger and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}:
+                        self.ledger.settle_close(intent.intent_id, final_size=0.0)
                     recovery_live = self._queue_exit_recovery_if_needed(
                         exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
                     break
@@ -9510,6 +9514,12 @@ class SenderGateway:
                 self._pending_close_settle_sent(intent, timing, retry_response)
                 ok, status, oid, parsed_error = self._parse_hl_response(retry_response)
                 reject_category = classify_reject_category(parsed_error, retry_response) if status == "ORDER_REJECTED" else ""
+            # A definitive IOC rejection (no immediate match, or a tick/price reject) means nothing filled and nothing rests.
+            # Release the close hold taken before the send, so a later standing or rest close can reserve the owned size
+            # again. Any other outcome (exchange error, unknown) keeps the hold: the close may still be live.
+            if (closing_now and self.ledger and not ok and status == "ORDER_REJECTED"
+                    and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}):
+                self.ledger.settle_close(intent.intent_id, final_size=0.0)
             if (
                 not ok
                 and status == "ORDER_REJECTED"
