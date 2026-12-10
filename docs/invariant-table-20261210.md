@@ -3,7 +3,7 @@
 Head: fix/review-return-20261210 @ 7dedffaf (base for this docs branch). Core SHA-256 a1f0b910… (unchanged in this step).
 Scope: closes, ownership, replay and send. Ownership is per-leader (leader wallet plus canonical coin), never coin-level.
 
-**Source note:** `ops/BOSS_RULES_CHECKLIST.md` is NOT in this repository (no such file; `git ls-files` finds none). The rules below come from the master contract `certification/MASTER_PRODUCT_INVARIANTS_AND_CERTIFICATION.md` §5, §6 and §10, and from the rulings quoted in the coordinator relays. Where a rule could only be taken from a relay, it is marked "relay".
+**Source:** `/mnt/project-files/ops/BOSS_RULES_CHECKLIST.md` (119 lines, built 30 Oct 2026; read in full this pass). Newer Boss rulings in `certification/MASTER_PRODUCT_INVARIANTS_AND_CERTIFICATION.md` §10 and relay rulings win over older checklist lines (checklist line 9 is superseded on sizing by the 12-07 sleeve-cap ruling). Rows marked "relay" come from coordinator relays.
 
 **Status key:** PASS = test file run in this session with the result shown (per-file, headless, temp config). GAP = no passing test that proves the rule. NOT RUN = a test exists but was not run for this table.
 
@@ -78,3 +78,30 @@ Scope: closes, ownership, replay and send. Ownership is per-leader (leader walle
 ## Run evidence
 
 Each file run per-file, headless, `HL_LIVE_CONFIG_FILE` set to a temp config, Telegram and GitHub env blanked. Pytest files via `python3 -m pytest -q`; script-style files via `python3 -I <file>`; exit code 0 counts as pass.
+
+## Checklist re-map (lines 5 and 21 included)
+
+| Checklist line | Rule | Covered by | Status |
+|---|---|---|---|
+| L5 | Leader close always gets a follower close; never blocked by caps, margin, liquidity filter, cooldown, tolerance or CLO | C5 (tolerance not built), C14 (CLO) | GAP: tolerance block on closes not proven absent; no test asserts a close bypasses tolerance |
+| L5 | Close beats an entry | none in this set | GAP (C2 flip/entry ordering test not mapped) |
+| L7 | Pure close needs no extra margin; reduce-only part first, remainder as entry | none in this set | GAP |
+| L8 | Refused close rests at leader price, stays red until flat; orphan guard queues close | C6, C12 | PARTIAL: settle tests cover rest/retry, orphan guard not tested here |
+| L9 | Close not reduce-only except exchange-required; sends fill-proven owned size, not clamped to exchange net | C1, C2, C3 | PASS for owned cap; reduce-only-on-wire GAP (C3) |
+| L9 | No ownership record: send nothing and alert | C4 (keeps balance and writes loud row, no send) | PASS (3) |
+| L10 | User-owned coins: traded if leader trades; never adopt or close Boss's sleeve | O6 | PARTIAL |
+| L11 | Wallet cap 10; 11th websocket wallet rejected loudly; beyond ten polling | OD-14 | GAP: not tested here |
+| L12 | Liquidity filter never blocks closes or reductions | none in this set | GAP |
+| L13 | Scope: every perp the leader trades except spot | none in this set | GAP |
+| L14 | Entry price: fresh follower mid no older than 5 s, else no order; slippage 0.2% | S6 | GAP |
+| L15 | Missed entry: same/better or within tolerance take, else limit at leader price and diff; no clock expiry | R4, R5 (`test_core_missed_entry_rule` 89) | PASS for diff/limit; no-clock-expiry not asserted |
+| L16 | Netting like exchange, per-leader attribution, never skip opposite entries | `test_core_per_leader_ledger` (3) | PARTIAL |
+| L17 | Mainnet liquidation parity or better | S2 (`test_core_liq_parity` 10) | PASS (testnet) |
+| L18 | Close flip: send as leader sized; if no other sleeve, close whole asset | C8 (flip residuals 7) | PARTIAL: whole-asset close not asserted |
+| L19 | Dust: no engine dust when asset flat on exchange | C10 (owed flat sweep 9) | PARTIAL |
+| L20 | Speed: detection to exchange reply 2 s or less | §10 latency; p90 ~1.9-2.3 s, not re-run | NOT PROVEN |
+| L21 | Replay: every leader fill ends as copied, replayed, limit plus diff, or named skip; idempotent; UNRESOLVED must be 0 | R1, R2, R3, R8 | PARTIAL: UNRESOLVED=0 is not asserted by any test in this set (GAP) |
+| L23 | 429 rate limits never pause entries or flip wallet modes | `test_t1..` 429 fix (C18) not in this set | GAP |
+| L24 | Mainnet only on Boss's word | none (policy) | policy, not testable here |
+
+**Lines 5 and 21 in summary:** L5 (closes never blocked by tolerance) is the largest gap and is the tolerance lane. L21 (UNRESOLVED = 0) has no test that asserts the count; that is a new gap.
