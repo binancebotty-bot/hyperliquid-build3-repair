@@ -45,6 +45,7 @@ import threading
 import time
 import traceback
 import tempfile
+from types import SimpleNamespace
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING, InvalidOperation
 import collections
@@ -6761,10 +6762,16 @@ class SenderGateway:
             return
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
-        close_size = min(abs(wallet_pos), abs(wire_size), abs(intent.copy_size))
+        owned_position = wallet_pos
+        if abs(owned_position) <= POSITION_EPSILON:
+            fill_owned = abs(self._fill_proven_owned(intent))
+            if fill_owned <= POSITION_EPSILON:
+                return
+            owned_position = -ManualLedger.signed_delta(intent.copy_side, fill_owned)
+        close_size = min(abs(owned_position), abs(wire_size), abs(intent.copy_size))
         if remainder is not None:  # the close part-filled: only what is left (the ledger has not seen the fill yet)
             close_size = min(close_size, abs(remainder))
-        if close_size <= POSITION_EPSILON or wallet_pos * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
+        if close_size <= POSITION_EPSILON or owned_position * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
             return
         notes = (
             f"intent_id={intent.intent_id}; sleeve_id={intent.sleeve_id}; position_id={intent.position_id}; "
@@ -6787,7 +6794,8 @@ class SenderGateway:
             except Exception as exc:
                 log_error("standing_close_min_notional", exc)
             _ro, _sz, _skip = self._close_wire_plan(
-                intent, close_size, sz_dec, _min_n, {}, ledger_may_lag=remainder is not None)
+                intent, close_size, sz_dec, _min_n, {},
+                ledger_may_lag=remainder is not None or abs(wallet_pos) <= POSITION_EPSILON)
             if _skip:  # nothing to leave standing (the target is reached or there is nothing left to close): say so
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "STANDING_CLOSE_NOT_PLACED", leader_wallet=intent.fill.leader_wallet,
@@ -7138,9 +7146,10 @@ class SenderGateway:
             planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
-            if abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+            fill_owned = abs(SenderGateway._fill_proven_owned(self, intent))
+            size = min(abs(size), fill_owned)
+            if fill_owned <= POSITION_EPSILON and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
                 self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)
-            size = min(abs(size), abs(SenderGateway._fill_proven_owned(self, intent)))
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         if sz_dec is None:
@@ -7309,6 +7318,11 @@ class SenderGateway:
                     wallet, coin = key.split("|", 1)
                     sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
                     if abs(sleeve_signed) <= POSITION_EPSILON:
+                        if LIVE_FILLS_CSV.is_file():
+                            ownership_intent = SimpleNamespace(
+                                fill=SimpleNamespace(leader_wallet=wallet, coin=coin), copy_side=entry.get("side", ""))
+                            if SenderGateway._fill_proven_owned(self, ownership_intent) > POSITION_EPSILON:
+                                continue
                         exchange_net = self._fresh_exchange_net(coin)
                         ledger_net = self.ledger.coin_net(coin)
                         if exchange_net is None or abs(exchange_net - ledger_net) > POSITION_EPSILON:
