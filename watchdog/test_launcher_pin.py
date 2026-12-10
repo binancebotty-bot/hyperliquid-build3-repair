@@ -1,5 +1,6 @@
 import contextlib
 import importlib
+import os
 import types
 import unittest
 from unittest import mock
@@ -15,6 +16,14 @@ class LauncherPinTests(unittest.TestCase):
 
     def stubs(self, present=True, data_present=True, core_sha=None, sdk=True):
         stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {"HL_SCHEDULER_TASK": "hl_engine"}))
+        stack.enter_context(
+            mock.patch.object(
+                launcher_pin.subprocess,
+                "run",
+                return_value=types.SimpleNamespace(returncode=0, stdout='"hl_engine","N/A","Ready"\n', stderr=""),
+            )
+        )
         stack.enter_context(mock.patch.object(launcher_pin, "_file_exists", return_value=present))
         stack.enter_context(mock.patch.object(launcher_pin, "_dir_exists", return_value=data_present))
         stack.enter_context(
@@ -37,6 +46,7 @@ class LauncherPinTests(unittest.TestCase):
             "data_dir": launcher_pin.PINNED_DATA_DIR,
             "audit_dir": launcher_pin.PINNED_AUDIT_DIR,
             "env_file": launcher_pin.PINNED_ENV_FILE,
+            "live_config": launcher_pin.PINNED_LIVE_CONFIG,
         }
 
     def test_accepts_exact_runtime_pin(self):
@@ -67,7 +77,7 @@ class LauncherPinTests(unittest.TestCase):
             self.validate(runtime)
 
     def test_rejects_wrong_core_or_data_paths(self):
-        for key in ("core_path", "data_dir", "audit_dir", "env_file"):
+        for key in ("core_path", "data_dir", "audit_dir", "env_file", "live_config"):
             with self.subTest(key=key):
                 runtime = self.valid_runtime()
                 runtime[key] = r"C:\unexpected\path"
@@ -100,8 +110,36 @@ class LauncherPinTests(unittest.TestCase):
         self.assertEqual(set(identity), set(launcher_pin.REQUIRED_SDK_MODULES))
         self.assertEqual(identity["hyperliquid.exchange"], STUB_SDK.__file__)
 
-    def test_scheduler_evidence_is_an_explicit_stub(self):
-        self.assertEqual(launcher_pin.scheduler_evidence("x")["status"], "STUB_NOT_QUERIED")
+    def test_refuses_when_live_config_is_not_the_pinned_path(self):
+        runtime = self.valid_runtime()
+        runtime["live_config"] = r"C:\unexpected\live_config.json"
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "live config path mismatch"):
+            self.validate(runtime)
+
+    def test_refuses_when_live_config_file_is_missing(self):
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "live config file is missing"):
+            self.validate(self.valid_runtime(), present=False)
+
+    def test_scheduler_evidence_unset_task_is_unproven_and_refuses(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            evidence = launcher_pin.scheduler_evidence()
+        self.assertEqual(evidence["status"], "UNPROVEN")
+        unproven = {"task": None, "status": "UNPROVEN", "reason": "HL_SCHEDULER_TASK not set"}
+        with mock.patch.object(launcher_pin, "scheduler_evidence", return_value=unproven):
+            with self.assertRaisesRegex(launcher_pin.LauncherPinError, "scheduler evidence unproven"):
+                self.validate(self.valid_runtime())
+
+    def test_scheduler_evidence_queries_schtasks_and_records_state(self):
+        completed = types.SimpleNamespace(returncode=0, stdout='"hl_engine","N/A","Running"\n', stderr="")
+        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed) as run:
+            evidence = launcher_pin.scheduler_evidence("hl_engine")
+        self.assertEqual(evidence, {"task": "hl_engine", "status": "FOUND", "state": "Running"})
+        self.assertEqual(run.call_args.args[0][:3], ["schtasks", "/query", "/tn"])
+
+    def test_scheduler_evidence_unfound_task_is_unproven(self):
+        completed = types.SimpleNamespace(returncode=1, stdout="", stderr="ERROR: not found")
+        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+            self.assertEqual(launcher_pin.scheduler_evidence("missing")["status"], "UNPROVEN")
 
 
 if __name__ == "__main__":

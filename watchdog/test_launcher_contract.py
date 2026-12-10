@@ -12,7 +12,7 @@ class LauncherContractTests(unittest.TestCase):
     def test_manual_launcher_checks_pin_before_ui_invocation(self):
         script = (ROOT / "start_engine_ui.ps1").read_text(encoding="utf-8")
         check = script.index("& $Python $PinCheck --check $CorePath $DataDir")
-        launch = script.index("& $Python $AppPath")
+        launch = script.index("Start-Process")
         self.assertLess(check, launch)
         self.assertIn("$Python = 'C:\\Users\\wigmore\\lanes\\_py314\\python.exe'", script)
 

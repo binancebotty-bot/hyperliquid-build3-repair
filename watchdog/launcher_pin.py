@@ -1,7 +1,10 @@
 """Fail-closed interpreter and path pin shared by manual and watchdog starts."""
 import hashlib
+import csv
 import importlib
+import io
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +20,10 @@ PINNED_APP = PINNED_CORE_DIR / "HL_Copy_App_SSOT.py"
 PINNED_DATA_DIR = PINNED_CORE_DIR / "hl_copy_output"
 PINNED_AUDIT_DIR = PINNED_CORE_DIR / "hl_live_copy_audit_testnet"
 PINNED_ENV_FILE = PINNED_CORE_DIR.parent / "hl_stage2.env"
+# Assumed location: the audit dir, where the earlier testnet deployment kept live_config.json.
+PINNED_LIVE_CONFIG = PINNED_AUDIT_DIR / "live_config.json"
+SCHEDULER_TASK_ENV = "HL_SCHEDULER_TASK"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 REQUIRED_SDK_MODULES = ("eth_account", "hyperliquid.exchange")
 
 
@@ -62,11 +69,27 @@ def sdk_identity(module_names=REQUIRED_SDK_MODULES):
 
 
 def scheduler_evidence(task_name=None):
-    """STUB: records that no scheduler query was made. Not wired to any real scheduler yet."""
-    return {"task": task_name, "status": "STUB_NOT_QUERIED"}
+    """Query the real Windows scheduler task. UNPROVEN unless a task is found."""
+    if task_name is None:
+        task_name = os.environ.get(SCHEDULER_TASK_ENV, "")
+    if not task_name:
+        return {"task": None, "status": "UNPROVEN", "reason": f"{SCHEDULER_TASK_ENV} not set"}
+    try:
+        completed = subprocess.run(
+            ["schtasks", "/query", "/tn", task_name, "/fo", "CSV", "/nh"],
+            capture_output=True, text=True, timeout=20, creationflags=_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"task": task_name, "status": "UNPROVEN", "reason": f"schtasks failed: {exc}"}
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if completed.returncode != 0 or not lines:
+        return {"task": task_name, "status": "UNPROVEN", "reason": "scheduler task not found"}
+    fields = next(csv.reader(io.StringIO(lines[0])))
+    state = fields[2] if len(fields) > 2 else "unknown"
+    return {"task": task_name, "status": "FOUND", "state": state}
 
 
-def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_file):
+def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_file, live_config):
     mismatches = []
     if not any(_same_path(python_path, path) for path in (PINNED_PYTHON, PINNED_PYTHONW)):
         mismatches.append("Python executable path mismatch")
@@ -77,11 +100,17 @@ def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_f
         ("data directory", data_dir, PINNED_DATA_DIR),
         ("audit directory", audit_dir, PINNED_AUDIT_DIR),
         ("env file path", env_file, PINNED_ENV_FILE),
+        ("live config", live_config, PINNED_LIVE_CONFIG),
     ):
         if not _same_path(actual, expected):
             mismatches.append(f"{label} path mismatch")
     if not _dir_exists(data_dir):
         mismatches.append("effective data directory is missing")
+    if not _file_exists(live_config):
+        mismatches.append("live config file is missing")
+    scheduler = scheduler_evidence()
+    if scheduler["status"] != "FOUND":
+        mismatches.append(f"scheduler evidence unproven: {scheduler.get('reason', 'unknown')}")
     if not _file_exists(PINNED_CORE) or not _file_exists(PINNED_APP):
         mismatches.append("pinned engine or UI file is missing")
     elif _sha256_file(PINNED_CORE) != PINNED_CORE_SHA256:
@@ -101,13 +130,14 @@ def validate_current_runtime(audit_dir, env_file):
         data_dir=PINNED_DATA_DIR,
         audit_dir=audit_dir,
         env_file=env_file,
+        live_config=PINNED_LIVE_CONFIG,
     )
 
 
 def main(argv):
     print(sys.version, flush=True)
-    if len(argv) != 5 or argv[0] != "--check":
-        print("usage: launcher_pin.py --check <core> <data_dir> <audit_dir> <env_file>", file=sys.stderr)
+    if len(argv) != 6 or argv[0] != "--check":
+        print("usage: launcher_pin.py --check <core> <data_dir> <audit_dir> <env_file> <live_config>", file=sys.stderr)
         return 2
     try:
         identity = validate_runtime(
@@ -117,6 +147,7 @@ def main(argv):
             data_dir=argv[2],
             audit_dir=argv[3],
             env_file=argv[4],
+            live_config=argv[5],
         )
     except LauncherPinError as exc:
         print(f"launcher start refused: {exc}", file=sys.stderr)
