@@ -2479,6 +2479,51 @@ def service_position_evidence_by_coin(
     return evidence
 
 
+def leader_net_from_raw_fills(rows: List[Dict[str, Any]]) -> Dict[Tuple[str, str], float]:
+    """Each leader's own fill-proven net position per coin (signed, BUY positive) from raw leader fills. Per leader,
+    never per coin: two leaders' fills on one coin must not cancel each other out."""
+    net: Dict[Tuple[str, str], float] = {}
+    for row in rows:
+        wallet = normalise_wallet(row.get("wallet") or row.get("leader_wallet") or "")
+        coin = canonical_coin_key(row.get("coin") or "")
+        if not wallet or not coin:
+            continue
+        size = abs(fnum(row.get("size") or row.get("fill_size"), 0.0))
+        net[(wallet, coin)] = net.get((wallet, coin), 0.0) + ManualLedger.signed_delta(str(row.get("side") or ""), size)
+    return net
+
+
+def sleeve_leader_mismatches(by_wallet: Any, leader_net: Dict[Tuple[str, str], float]) -> List[Dict[str, Any]]:
+    """Every non-flat per-leader sleeve must match that leader's own real position: same sign, and no larger than the
+    leader holds. A sleeve with no fill-proven leader position is a mismatch (fail loud, never assume)."""
+    rows: List[Dict[str, Any]] = []
+    if not isinstance(by_wallet, dict):
+        return rows
+    for wallet, coins in by_wallet.items():
+        if not isinstance(coins, dict):
+            continue
+        for raw_coin, sleeve in coins.items():
+            if not isinstance(sleeve, dict):
+                continue
+            signed = fnum(sleeve.get("signed_size"), 0.0)
+            if abs(signed) <= POSITION_EPSILON:
+                continue
+            w = normalise_wallet(wallet)
+            coin = canonical_coin_key(raw_coin)
+            leader = leader_net.get((w, coin), 0.0)
+            if abs(leader) <= POSITION_EPSILON:
+                reason = "LEADER_FLAT_OR_UNPROVEN"
+            elif signed * leader < 0:
+                reason = "SIGN_MISMATCH"
+            elif abs(signed) > abs(leader) + max(POSITION_EPSILON, 1e-6 * abs(leader)):
+                reason = "SLEEVE_EXCEEDS_LEADER"
+            else:
+                continue
+            rows.append({"leader_wallet": w, "coin": coin, "sleeve_signed_size": signed,
+                         "leader_fill_proven_net": leader, "reason": reason})
+    return rows
+
+
 def build_live_integrity_status() -> Dict[str, Any]:
     now = utc_now_ms()
     pending_grace_ms = int(os.getenv("HL_LIVE_COPY_FILL_PENDING_GRACE_MS", "600000"))
@@ -3239,6 +3284,13 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; opens/adds safely suppressed")
     if exchange_manual_mismatches:
         reasons.append("exchange/manual position mismatch requires assignment or repair")
+    _leader_net: Dict[Tuple[str, str], float] = {}
+    if RAW_LEADER_FILLS_CSV.is_file():
+        _leader_net = leader_net_from_raw_fills(read_csv_rows(RAW_LEADER_FILLS_CSV))
+    sleeve_leader_rows = sleeve_leader_mismatches(by_wallet, _leader_net)
+    if sleeve_leader_rows:
+        risk = "RED"
+        reasons.append(f"sleeve/leader mismatch for {len(sleeve_leader_rows)} leader sleeve(s); per-leader ownership unproven")
     if risk == "RED":
         for key, value in issues.items():
             if value and key not in {"missed_entry", "missed_add", "entry_add_recovery_active", "latency_warnings", "filled_awaiting_copy_poll", "historical_known_terminal", "historical_service_created_unledgered_stale_resolved", "ownership_gate_blocks"}:
@@ -3263,6 +3315,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         "position_assignment": {
             "status": "MISMATCH" if exchange_manual_mismatches else ("ARCHIVED_RESIDUALS_ACCOUNTED" if archived_manual_residuals else "MATCHED"),
             "exchange_manual_mismatches": exchange_manual_mismatches[-25:],
+            "sleeve_leader_mismatches": sleeve_leader_rows[-25:],
             "archived_manual_residuals": archived_manual_residuals[-25:],
         },
         "hard_copy_invariant": {
