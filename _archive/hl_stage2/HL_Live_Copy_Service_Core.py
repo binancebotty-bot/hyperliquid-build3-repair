@@ -6917,9 +6917,17 @@ class SenderGateway:
             filled = 0.0
             if gone:
                 try:
-                    filled = self._standing_filled_size(oid, fnum(row.get("size"), 0.0))
+                    filled = self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
                 except Exception as exc:
                     log_error("standing_close_filled_size", exc)
+                    # Fills unknown after the cancel: keep the close registered (its reservation stays) and retry later.
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == oid:
+                            live["withdraw_pending"] = live.get("withdraw_pending") or "fills unknown after cancel"
+                            live.pop("withdrawing", None)
+                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    continue
             netted_now = 0.0
             with self._resting_lock:
                 live = self._standing_closes.get(sleeve_id)
@@ -7602,6 +7610,15 @@ class SenderGateway:
                     "timing": timing})
         return wire_size, None
 
+    def _standing_filled_size_strict(self, oid: str, size: float) -> float:
+        """Standing close fill size from the exchange, or RuntimeError when it cannot be read. Never a guess."""
+        res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "orderStatus", "user": USER_WALLET, "oid": int(oid)}],
+                              HL_INFO_URL, HTTP_TIMEOUT_SEC)[0]
+        order = ((res.get("data") or {}).get("order") or {}).get("order") if isinstance(res, dict) and res.get("ok") else None
+        if not isinstance(order, dict) or order.get("origSz") is None or order.get("sz") is None:
+            raise RuntimeError("standing close fill size unreadable")
+        return max(0.0, _strict_size(order.get("origSz")) - _strict_size(order.get("sz")))
+
     def _standing_filled_size(self, oid: str, size: float) -> float:
         """How much of a standing close filled, from the exchange's order status (original minus remaining size).
         Unreadable: all of it may have filled (the safe assumption for sizing the next close)."""
@@ -7755,21 +7772,23 @@ class SenderGateway:
             log_error("close_reservation_recovery_background", exc)
 
     def _recover_held_from_rows(self, sends: List[Dict[str, str]], limit: int, full_history: bool) -> Dict[str, int]:
-        latest: Dict[str, Dict[str, Any]] = {}
+        # Every distinct (oid, cloid) attempt per intent, not only the latest row: an earlier attempt may still be live.
+        refs: Dict[str, List[Tuple[str, str]]] = {}
         for row in sends:
             intent_id = str(row.get("intent_id") or "").strip()
-            if not intent_id or not (str(row.get("exchange_order_id") or "").strip()
-                                     or str(row.get("cloid") or "").strip()):
+            oid = str(row.get("exchange_order_id") or "").strip()
+            cloid = str(row.get("cloid") or "").strip()
+            if not intent_id or not (oid or cloid):
                 continue
-            prior = latest.get(intent_id)
-            if prior is None or fnum(row.get("created_at_ms"), 0) >= fnum(prior.get("created_at_ms"), 0):
-                latest[intent_id] = row
+            pairs = refs.setdefault(intent_id, [])
+            if (oid, cloid) not in pairs:
+                pairs.append((oid, cloid))
         reservations = self.ledger._close_reserved()
         held = [(intent_id, row) for intent_id, row in reservations.items()
                 if isinstance(row, dict) and row.get("hold")]
         if not held:
             return {"attempted": 0, "resolved": 0, "no_evidence": 0}
-        no_evidence = sum(1 for intent_id, _ in held if intent_id not in latest)
+        no_evidence = sum(1 for intent_id, _ in held if intent_id not in refs)
         if full_history and no_evidence:
             log_error("close_reservation_no_send_evidence", RuntimeError(
                 f"RED: {no_evidence} held close reservation(s) have no send evidence in full history; still held"))
@@ -7780,18 +7799,25 @@ class SenderGateway:
         for intent_id, row in held:
             if attempted >= cap:
                 break
-            send_row = latest.get(intent_id) or {}
-            oid = str(send_row.get("exchange_order_id") or "").strip()
-            cloid = str(send_row.get("cloid") or "").strip()
-            if not oid and not cloid:
+            pairs = refs.get(intent_id)
+            if not pairs:
                 continue
             attempted += 1
             try:
-                status = self._close_reservation_order_status(oid, cloid)
-                filled = _strict_size(status.get("filled_size"))  # invalid evidence raises: the reservation stays held
-                if (status.get("state") == "filled" and filled > POSITION_EPSILON
-                        or status.get("state") == "absent" and status.get("no_fill_proved")):
-                    self.ledger.settle_close(intent_id, final_size=filled)
+                filled_total = 0.0
+                terminal = True
+                for oid, cloid in pairs:  # every attempt must be terminal by exchange evidence
+                    status = self._close_reservation_order_status(oid, cloid)
+                    state = str(status.get("state") or "")
+                    if state == "filled" and _strict_size(status.get("filled_size")) > POSITION_EPSILON:
+                        filled_total += _strict_size(status.get("filled_size"))
+                    elif state == "absent" and status.get("no_fill_proved"):
+                        filled_total += _strict_size(status.get("filled_size"))
+                    else:
+                        terminal = False
+                        break
+                if terminal:
+                    self.ledger.settle_close(intent_id, final_size=filled_total)
                     resolved += 1
             except Exception as exc:
                 log_error("close_reservation_recovery_status", exc)
@@ -13768,7 +13794,9 @@ class LiveCopyCore:
             if admission_lifecycle not in {"EXIT", "REDUCE"}:
                 # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
                 # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
-                self._withdraw_and_own_resting_for_leader_fill(fill)
+                # Integration review: a stale or already-handled fill is rejected before anything is cancelled.
+                if not stale_snapshot_replay_reason(fill) and fill.leader_fill_id not in self.dedupe.processed:
+                    self._withdraw_and_own_resting_for_leader_fill(fill)
                 try:
                     admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
                         fill.leader_wallet, fill.coin, fill.side)
