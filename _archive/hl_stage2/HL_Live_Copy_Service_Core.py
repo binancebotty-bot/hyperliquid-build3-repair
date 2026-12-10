@@ -3758,6 +3758,8 @@ class ConfigManager:
         if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
             return "WALLET_DISABLED"
         alias = str(cfg.get("sender_alias") or "")
+        if not alias and not int(fnum(cfg.get("enabled_at_ms"), 0)):
+            return ""  # legacy enabled wallet (no enable record, no alias): admitted; only newly added wallets need an alias
         if not alias or self.resolve_sender_alias(alias) != wallet:
             return "SENDER_ALIAS_UNRESOLVED"
         return ""
