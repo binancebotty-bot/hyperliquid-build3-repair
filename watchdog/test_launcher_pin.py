@@ -129,6 +129,20 @@ class LauncherPinTests(unittest.TestCase):
         self.assertEqual(evidence["task"], "HL_Copy_Engine_UI_Guard")
         self.assertEqual(run.call_args.args[0][3], "HL_Copy_Engine_UI_Guard")
 
+    def test_env_file_is_the_watchdog_env_path_pinned_not_read(self):
+        self.assertEqual(launcher_pin.PINNED_ENV_FILE, Path(r"C:\Users\wigmore\hl-prod-base\.env.testnet"))
+
+    def test_hash_mode_hashes_any_given_core_path(self):
+        import hashlib, tempfile, io, contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Path(tmp) / "core.py"
+            core.write_bytes(b"print('core')\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = launcher_pin.main(["--hash", str(core)])
+        self.assertEqual(code, 0)
+        self.assertIn(hashlib.sha256(b"print('core')\n").hexdigest(), out.getvalue())
+
     def test_pins_the_live_pc_tree_and_live_config_location(self):
         self.assertEqual(launcher_pin.PINNED_REPO, Path(r"C:\Users\wigmore\hyperliquid-testnet-83863ed1"))
         self.assertEqual(launcher_pin.PINNED_AUDIT_DIR, launcher_pin.PINNED_CORE_DIR / "hl_live_copy_audit_testnet")

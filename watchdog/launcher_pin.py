@@ -19,7 +19,7 @@ PINNED_CORE_SHA256 = "643e377d760ea6a4b0572bf874a43584f8977754b6470aff4495801b09
 PINNED_APP = PINNED_CORE_DIR / "HL_Copy_App_SSOT.py"
 PINNED_DATA_DIR = PINNED_CORE_DIR / "hl_copy_output"
 PINNED_AUDIT_DIR = PINNED_CORE_DIR / "hl_live_copy_audit_testnet"
-PINNED_ENV_FILE = PINNED_CORE_DIR.parent / "hl_stage2.env"
+PINNED_ENV_FILE = Path(r"C:\Users\wigmore\hl-prod-base\.env.testnet")  # path only; never read here
 # Engine reads this file when HL_LIVE_CONFIG_FILE is unset, so the pin sets it explicitly.
 PINNED_LIVE_CONFIG = PINNED_CORE_DIR / "live_config.json"
 SCHEDULER_TASK_ENV = "HL_SCHEDULER_TASK"
@@ -135,6 +135,10 @@ def validate_current_runtime(audit_dir, env_file):
 
 def main(argv):
     print(sys.version, flush=True)
+    if len(argv) == 2 and argv[0] == "--hash":
+        # Hashes whatever Core path is given; the deploy step records the PC copy this way.
+        print(_sha256_file(argv[1]))
+        return 0
     if len(argv) != 6 or argv[0] != "--check":
         print("usage: launcher_pin.py --check <core> <data_dir> <audit_dir> <env_file> <live_config>", file=sys.stderr)
         return 2
