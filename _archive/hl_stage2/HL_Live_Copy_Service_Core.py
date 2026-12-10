@@ -13879,7 +13879,9 @@ class LiveCopyCore:
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
             if len(intents) > 1 and self._is_unreadable_truth_open(intent):
-                self._hold_flip_open_leg(intent)  # durable BEFORE the close is sent and before the parent fill is confirmed
+                if not self._hold_flip_open_leg(intent):  # durable BEFORE the close is sent and before the fill is confirmed
+                    self.dedupe.release_leader(fill.leader_fill_id)  # the fill stays unconfirmed: replay offers it again
+                    return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
                 intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
             elif self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
@@ -13985,13 +13987,45 @@ class LiveCopyCore:
                 and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
-    def _hold_flip_open_leg(self, intent: "Intent") -> None:
+    def _hold_flip_open_leg(self, intent: "Intent") -> bool:
         """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
         Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
         open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
-        unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh."""
+        unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.
+        Returns True only when the held record is confirmed on disk. On a failed write the in-memory entry is removed and
+        a CRITICAL row is raised, so the caller sends nothing (fail closed)."""
         forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};" + str(intent.notes or ""))
-        self._hold_built_entry(intent.fill, forced, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[forced.intent_id] = (forced.fill, forced, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")
+        if self._persist_held_entries_strict():
+            self._start_held_entry_thread()
+            return True
+        with self._deferred_lock:
+            held.pop(forced.intent_id, None)
+        try:
+            self.audit.append_reconciliation(
+                "HELD_FLIP_OPEN", "HELD_FLIP_OPEN_NOT_DURABLE", leader_wallet=forced.fill.leader_wallet,
+                leader_fill_id=forced.fill.leader_fill_id, intent_id=forced.intent_id, coin=forced.fill.coin,
+                action="FAIL_CLOSED_NO_CLOSE_SENT", severity="CRITICAL", terminal_state="HELD_FLIP_OPEN_NOT_DURABLE",
+                engine_can_send="False",
+                notes="severity=CRITICAL; flip opening leg could not be written to held_entries on disk; "
+                      "the close was NOT sent and the fill stays unconfirmed for replay")
+        except Exception as exc:
+            log_error("held_flip_open_not_durable_row", exc)
+        return False
+
+    def _persist_held_entries_strict(self, path: Optional[Path] = None) -> bool:
+        """Like _persist_held_entries, but reports failure: True only when the held records are on disk."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+            return True
+        except Exception as exc:
+            log_error("held_entries_persist_strict", exc)
+            return False
 
     def _flip_open_ready(self, intent: "Intent") -> bool:
         """Re-offer only when the fill is fresh (not a stale WS snapshot) and exchange truth reads cleanly."""
