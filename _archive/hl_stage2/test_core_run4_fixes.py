@@ -130,7 +130,9 @@ def main() -> None:
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
 
     def snapshot(net, coin="BTC"):
-        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {coin: {"signed_size": net}}})
+        # the snapshot carries the identity a live cycle stamps (copy_poll_state names it): the entry gate refuses a
+        # stamp whose snapshot id is not the one on disk, so a helper that drops the id stales every entry
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed", "positions_by_coin": {coin: {"signed_size": net}}})
 
     def ledger(name, **sleeves):
         led = c.ManualLedger(path=tmp / f"{name}.json")
@@ -493,6 +495,11 @@ def main() -> None:
 
     # ---- O: one resting entry limit per leader, coin and side ---------------------------------------------------
     config(send=True, marketable_bps=20)
+    # a live cycle stamps a fresh snapshot identity: the entry gate fails closed without a fresh, matching stamp
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": c.utc_now_ms(),
+                                                 "last_exchange_snapshot_refresh_ms": c.utc_now_ms(),
+                                                 "last_exchange_snapshot_id": "snap-seed"})
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed", "positions_by_coin": {}})
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK
     try:
