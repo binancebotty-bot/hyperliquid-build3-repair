@@ -125,6 +125,27 @@ class LagOwnedCapTests(unittest.TestCase):
         result = self._run_lag_plan(None, cleared)
         self.assertEqual(cleared, [])
         self.assertEqual(result[1], 1.0)
+    def test_missing_fills_file_is_unknown_and_keeps_owed(self):
+        """Reviewer blocker: a deleted or absent live_fills.csv looks like a fresh install, so it must NOT prove zero."""
+        saved = core.LIVE_FILLS_CSV
+        core.LIVE_FILLS_CSV = Path(tempfile.mkdtemp(prefix="absent_fills_")) / "live_fills.csv"
+        try:
+            intent = make_exit_intent(1.0)
+            self.assertIsNone(core.SenderGateway._fill_proven_owned_strict(self._stub(), intent))
+            cleared = []
+            g = self._flat_sleeve_gateway(cleared)
+            g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
+            for lag in (True, False):
+                result = core.SenderGateway._close_wire_plan(g, intent, 1.0, 4, None, ledger_may_lag=lag)
+                self.assertEqual(cleared, [], f"owed cleared on missing fills file (ledger_may_lag={lag})")
+                self.assertIsNotNone(result)
+        finally:
+            core.LIVE_FILLS_CSV = saved
+
+    def _stub(self):
+        return SimpleNamespace(
+            _sleeve_now=lambda _intent: 0.0,
+        )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

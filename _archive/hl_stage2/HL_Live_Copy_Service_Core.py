@@ -7112,10 +7112,11 @@ class SenderGateway:
             return None
 
     def _fill_proven_owned_strict(self, intent: Intent) -> Optional[float]:
-        """Fill-proven owned size for one leader and coin from durable copy-account fills. No fills file = no fills were
-        ever recorded = confirmed zero. None = UNKNOWN (the fills file exists but cannot be read): never a proof of zero."""
+        """Fill-proven owned size for one leader and coin from durable copy-account fills. None = UNKNOWN: the fills file
+        is missing or unreadable (a deleted file looks like a fresh install, so it is never a proof of zero). 0.0 is only
+        returned when the fills file was read and proves nothing is owned."""
         if not LIVE_FILLS_CSV.is_file():
-            return 0.0
+            return None
         try:
             wallet = str(intent.fill.leader_wallet or "").strip().lower()
             coin = canonical_coin_key(intent.fill.coin)
