@@ -24,9 +24,13 @@ def test_red_fault_is_sent_once_until_it_clears(tmp_path, monkeypatch):
     )
     (audit / "append_only" / "reconciliation.csv").write_text("terminal_state\n", encoding="utf-8")
     env_file = tmp_path / "testnet.env"
-    env_file.write_text("", encoding="utf-8")
+    # Harness (12-10): the watchdog requires these names (dummy values, never real): an empty env file adds its own fault.
+    env_file.write_text("HL_TESTNET_ACCOUNT_ADDRESS=0x" + "0" * 39 + "1\nHL_TESTNET_AGENT_PRIVATE_KEY=dummy-test-value\n", encoding="utf-8")
     sent = []
-    sender = sent.append
+    # write_once counts an alert as delivered only when the sender returns True (a real send confirms it).
+    def sender(message):
+        sent.append(message)
+        return True
     now = dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc)
 
     run_watchdog.write_once(audit, now, env_file, alert_sender=sender)
