@@ -7586,6 +7586,11 @@ class SenderGateway:
             pass
 
     def _append_local_block_reconciliation(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
+        if status == "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED":
+            # One row (one alert) per audit outage, not per refused retry: the held close is re-offered on its own pace.
+            if self.__dict__.get("_audit_outage_open"):
+                return
+            self._audit_outage_open = True
         terminal = str(result.get("terminal_state") or status)
         lifecycle = classify_send_lifecycle(intent)
         reject_category = str(result.get("reject_category") or "OWNERSHIP_CONTRACT_BLOCK")
@@ -9702,6 +9707,7 @@ class SenderGateway:
             self._begin_pending_send(intent, "Gtc" if rest_now else "Ioc", "REAL_GTC" if rest_now else "REAL_IOC",
                                      limit_px, wire_size, cloid, timing)
             timing["_prepared_physical_cloid"] = cloid
+            self._audit_outage_open = False  # a pending-send row was written: any audit outage has cleared
         except Exception as exc:  # fail closed: no crash record means no order (the caller releases any exit reservation)
             log_error("begin_pending_send", exc)
             return False, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", {
