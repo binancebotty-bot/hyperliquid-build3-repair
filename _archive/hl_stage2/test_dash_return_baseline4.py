@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-LANE_TMP = Path(r"C:\Users\wigmore\lanes\_tmp")
+LANE_TMP = Path(tempfile.mkdtemp(prefix="dash_baseline4_"))
 CFG_DIR = LANE_TMP / "cfg"
 CFG_DIR.mkdir(parents=True, exist_ok=True)
 CFG_FILE = CFG_DIR / "baseline6.json"
