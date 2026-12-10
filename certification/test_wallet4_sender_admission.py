@@ -86,6 +86,9 @@ def test_unadmitted_fill_is_held_before_dedupe():
     held = []
     engine = SimpleNamespace(
         cfg=SimpleNamespace(wallet_admission=lambda _wallet: "SENDER_ALIAS_UNRESOLVED"),
+        ledger=SimpleNamespace(classify_leader_side_for_wallet=lambda *_args: ("ENTRY", False)),
+        _admission_hold_logged=set(),
+        _guard_key=lambda _fill: "fill-guard",
         _hold_wallet_admission=lambda _fill, reason: held.append(reason),
         dedupe=SimpleNamespace(pre_enable=lambda *_args: pytest.fail("unadmitted fill reached dedupe")),
     )

@@ -909,6 +909,14 @@ def _leader_flat_proven(fill) -> bool:
     return math.isfinite(value) and abs(value) <= POSITION_EPSILON
 
 
+def _wallet_admission_holds_intent(admission: str, intent: "Intent") -> bool:
+    """An alias failure blocks entries, but cannot hold a reduce against this leader's owned sleeve."""
+    return bool(admission) and not (
+        intent.reduce_only_intended
+        and abs(intent.wallet_position_before) > POSITION_EPSILON
+    )
+
+
 def _order_cap_refusal(lifecycle: str, raw_cap: Any, wire_notional: float) -> str:
     """Refusal reason for an ENTRY/ADD over the order cap, or "" when the send may go on.
     0 (or unset) means the cap is off, as the app default says. A present value that cannot be read as a
@@ -12570,10 +12578,16 @@ class LiveCopyCore:
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
         admission = self.cfg.wallet_admission(fill.leader_wallet)
-        if admission:
-            self._hold_wallet_admission(fill, admission)
-            return False, "WALLET_ADMISSION_HELD", None
         self._admission_hold_logged.discard(self._guard_key(fill))
+        if admission:
+            try:
+                admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                    fill.leader_wallet, fill.coin, fill.side)
+            except Exception:
+                admission_lifecycle = ""
+            if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                self._hold_wallet_admission(fill, admission)
+                return False, "WALLET_ADMISSION_HELD", None
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
@@ -12651,6 +12665,9 @@ class LiveCopyCore:
             except Exception:
                 _lc = ""
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
+            if admission and not _is_exit_or_reduce:
+                self._hold_wallet_admission(fill, admission)
+                return False, "WALLET_ADMISSION_HELD", None
             if _is_exit_or_reduce:
                 # Always re-attempt exits across session restarts. Track in processed so the
                 # fill isn't endlessly retried — one attempt per session is enough.
@@ -12696,6 +12713,11 @@ class LiveCopyCore:
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
+            if _wallet_admission_holds_intent(admission, intent):
+                self._hold_wallet_admission(fill, admission)
+                if not result[0]:
+                    result = (False, "WALLET_ADMISSION_HELD", intent)
+                continue
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
                     self.audit.append_reconciliation(
