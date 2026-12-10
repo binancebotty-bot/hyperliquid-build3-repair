@@ -916,6 +916,8 @@ def fnum(value: Any, default: float = 0.0) -> float:
 
 
 _CLOSE_RECOVERY_KICK_LOCK = threading.Lock()
+STANDING_FILLS_ALERT_AFTER = 3   # unreadable fills after a confirmed cancel: CRITICAL alert from this attempt on
+STANDING_FILLS_RETRY_CAP = 12    # then retries stop (bounded); the row stays registered and the alert stays visible
 CLOSE_RECOVERY_MIN_INTERVAL_SEC = 30.0
 
 
@@ -6989,13 +6991,28 @@ class SenderGateway:
                     filled = self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
                 except Exception as exc:
                     log_error("standing_close_filled_size", exc)
-                    # Fills unknown after the cancel: keep the close registered (its reservation stays) and retry later.
+                    # Fills unknown after a confirmed cancel: never released, never a guess. The row stays registered for a
+                    # bounded retry, is marked cancel_confirmed (so it no longer blocks other closes), and alerts visibly.
+                    attempts = 0
                     with self._resting_lock:
                         live = self._standing_closes.get(sleeve_id)
                         if live is not None and str(live.get("oid")) == oid:
                             live["withdraw_pending"] = live.get("withdraw_pending") or "fills unknown after cancel"
+                            live["cancel_confirmed"] = True
+                            live["fills_unknown_attempts"] = int(fnum(live.get("fills_unknown_attempts"), 0)) + 1
+                            attempts = live["fills_unknown_attempts"]
                             live.pop("withdrawing", None)
                         atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    if attempts >= STANDING_FILLS_ALERT_AFTER:
+                        log_error("standing_close_fills_unknown", RuntimeError(
+                            f"RED: standing close {oid} on {sleeve_id} cancelled but its fills are unreadable "
+                            f"(attempt {attempts}); held, not released"))
+                        self.audit.append_reconciliation(
+                            "EXIT_RECOVERY", "STANDING_CLOSE_FILLS_UNKNOWN", leader_wallet=str(row.get("wallet") or ""),
+                            intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""),
+                            exchange_order_id=oid, severity="CRITICAL", terminal_state="STANDING_FILLS_UNKNOWN",
+                            action="HELD_NOT_RELEASED",
+                            notes=f"sleeve {sleeve_id}: cancelled; fill size unreadable on attempt {attempts}; retry bounded at {STANDING_FILLS_RETRY_CAP}")
                     continue
             netted_now = 0.0
             with self._resting_lock:
@@ -7074,6 +7091,17 @@ class SenderGateway:
         with self._resting_lock:
             live = self._standing_closes.get(key)
             if live is None or not live.get("withdraw_pending") or live.get("withdrawing"):
+                return []
+            if int(fnum(live.get("fills_unknown_attempts"), 0)) >= STANDING_FILLS_RETRY_CAP:
+                if not live.get("retry_capped_alerted"):  # once, so the stop is visible and not silent
+                    live["retry_capped_alerted"] = True
+                    atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "STANDING_CLOSE_FILLS_RETRY_CAPPED", leader_wallet=str(live.get("wallet") or ""),
+                        intent_id=str(live.get("intent_id") or ""), coin=str(live.get("coin") or ""),
+                        exchange_order_id=str(live.get("oid") or ""), severity="CRITICAL",
+                        terminal_state="STANDING_FILLS_UNKNOWN", action="RETRY_STOPPED_HELD",
+                        notes=f"fill size still unreadable after {STANDING_FILLS_RETRY_CAP} attempts; held for operator review")
                 return []
             live["withdrawing"] = True
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
@@ -8451,7 +8479,8 @@ class SenderGateway:
         current = abs(float(self._sleeve_now(intent) if owned is None else owned))
         standing = getattr(self, "_standing_closes", {}).get(getattr(intent, "sleeve_id", "")) or {}  # atomic dict read
         resting = (abs(fnum(standing.get("size"), 0.0))
-                   if str(standing.get("side") or "").upper() == intent.copy_side.upper() else 0.0)
+                   if str(standing.get("side") or "").upper() == intent.copy_side.upper()
+                   and not standing.get("cancel_confirmed") else 0.0)  # a confirmed-cancelled close is not resting
         capped = min(abs(size), max(0.0, current - resting))
         reserve = getattr(getattr(self, "ledger", None), "reserve_close", None)
         intent_id = getattr(intent, "intent_id", "")
