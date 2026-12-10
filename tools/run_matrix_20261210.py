@@ -102,8 +102,11 @@ NAMED = [
 ]
 
 GUARD = """import json, os, sys
+with open(os.environ["MATRIX_NETWORK_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"pid": os.getpid(), "event": "guard_installed"}) + "\\n")
 def guard(event, args):
-    if event.startswith("socket.") and event != "socket.__new__":
+    if event in {"socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
+                 "socket.gethostbyaddr", "socket.getnameinfo", "socket.sendto", "socket.sendmsg"}:
         with open(os.environ["MATRIX_NETWORK_LOG"], "a", encoding="utf-8") as f:
             f.write(json.dumps({"pid": os.getpid(), "event": event}) + "\\n")
         raise RuntimeError("matrix offline: forbidden socket event " + event)
@@ -143,7 +146,12 @@ def main():
         if not path.is_file():
             results.append({"file": name, "status": "MISSING"})
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        except (SyntaxError, UnicodeError) as exc:
+            log.write_text(str(exc), encoding="utf-8")
+            results.append({"file": name, "status": "INVALID_SOURCE", "log": str(log)})
+            continue
         has_main = any(isinstance(n, ast.If) and "__main__" in ast.unparse(n.test)
                        for n in tree.body)
         if name == GAPS:
@@ -151,7 +159,7 @@ def main():
         elif name == BENCH or has_main:
             cmd = [sys.executable, "-u", name]
         else:
-            cmd = [sys.executable, "-m", "pytest", "-q", name]
+            cmd = [sys.executable, "-m", "pytest", "-vv", name]
         with tempfile.TemporaryDirectory(prefix="matrix-test-") as scratch:
             tmp = Path(scratch)
             (tmp / "sitecustomize.py").write_text(GUARD, encoding="utf-8")
@@ -183,10 +191,16 @@ def main():
                     rc = 124
             output = log.read_text(encoding="utf-8", errors="replace")
             bad_marker = bool(re.search(r"(?m)^RESULT::[^\n]*_FAIL\b|^FAIL(?:\s|:)|\bFAILED=[1-9][0-9]*\b", output))
-            attempts = len(net.read_text(encoding="utf-8").splitlines())
-            status = "PASS" if rc == 0 and not bad_marker and not attempts else "FAIL"
+            events = [json.loads(line) for line in net.read_text(encoding="utf-8").splitlines()]
+            installed = sum(e["event"] == "guard_installed" for e in events)
+            attempts = sum(e["event"] != "guard_installed" for e in events)
+            named_result = bool(re.search(r"(?m)^RESULT::[^\n]*_PASS\b|^PASS(?:\s|:)|^test_[^\n]*\.\.\. ok$|::test_[^\n]*PASSED", output))
+            status = ("FAIL" if rc != 0 or bad_marker or attempts else
+                      "UNVERIFIED_GUARD" if not installed else
+                      "UNVERIFIED_NO_NAMED_RESULT" if not named_result else "PASS")
             entry = {"file": name, "argv": cmd, "exit": rc, "status": status,
-                     "network_attempts": attempts, "failure_marker": bad_marker,
+                     "network_attempts": attempts, "guard_processes": installed,
+                     "named_result": named_result, "failure_marker": bad_marker,
                      "log": str(log), "network_log": str(net)}
             results.append(entry)
             print(json.dumps(entry), flush=True)
