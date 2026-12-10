@@ -52,5 +52,65 @@ class UnreadableExchangeNeverBlocksAClose(unittest.TestCase):
         self.assertEqual(block.get("status"), "OWNERSHIP_GATE_MISSING_EXCHANGE_PROOF", block)
 
 
+class UnreadableNetSendsOwnedSizeNotReduceOnly(unittest.TestCase):
+    """Boss checklist line 9: unreadable net = re-read once, then send the owned size, NOT reduce-only."""
+
+    def setUp(self):
+        import json
+        import time
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON"}, "wallets": {
+            W: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed",
+                "fixed_notional": 1000}}})
+        with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as f:
+            json.dump({"snapshot_id": "snap-seed"}, f)
+        with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as f:
+            json.dump({"last_copy_poll_ms": int(time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(time.time() * 1000),
+                       "last_exchange_snapshot_id": "snap-seed"}, f)
+
+    def test_unreadable_net_rereads_once_then_sends_owned_size_not_reduce_only(self):
+        led = c.ManualLedger(path=TMP / f"led_wire_{c.utc_now_ms()}.json")
+        led.sleeve(W, "BTC")["signed_size"] = 1.0
+        led._recompute_net(led.data)
+        fill = c.LeaderFill("red-wire", W, "BTC", "SELL", 100.0, 1.0, c.utc_now_ms(), "TEST", 0, {"startPosition": "1"})
+        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill)
+        self.assertEqual(intent.decision, "EXIT_ALLOWED", intent.reason)
+        calls = []
+
+        class Exchange:
+            def __init__(self):
+                self.orders = []
+
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+                self.orders.append({"size": size, "reduce_only": reduce_only, "tif": tif["limit"]["tif"]})
+                return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
+                    {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
+
+        fake = Exchange()
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger=led)
+        gw._persisted_exchange_positions = lambda: ({}, "EXCHANGE_SNAPSHOT_UNREADABLE")
+        gw._audit_proof_block_reason = lambda: ""
+        gw._fresh_exchange_net = lambda coin: (calls.append(1), None)[1]   # the account stays unreadable
+        gw._resolve_coin = lambda coin: {"ok": True, "sdk_coin": "BTC", "sz_decimals": 3, "price_max_decimals": 2,
+                                         "perp_dexs": [""], "sdk_order_compatible": True, "min_order_value_usd": 1.0,
+                                         "min_size": 0.0, "status": "OK"}
+        gw._get_exchange_client = lambda *a, **k: fake
+        gw._exchange_client_has_symbol = lambda *a, **k: True
+        gw._validate_final_wire_order = lambda *a, **k: (True, {})
+        gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+        gw._exchange_client_for_coin = lambda coin: (fake, "BTC")
+        os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
+        saved = c.HLAccount, c.HLExchange
+        c.HLAccount, c.HLExchange = object, object
+        try:
+            gw._send_real(intent)
+        finally:
+            c.HLAccount, c.HLExchange = saved
+            os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+        self.assertEqual(len(calls), 2, f"expected one re-read then one more attempt, saw {len(calls)} reads")
+        self.assertEqual(len(fake.orders), 1, f"owned close not sent exactly once: {fake.orders}")
+        self.assertFalse(fake.orders[0]["reduce_only"], "unreadable net sent the close reduce-only; checklist line 9 says NOT")
+        self.assertAlmostEqual(fake.orders[0]["size"], 1.0, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

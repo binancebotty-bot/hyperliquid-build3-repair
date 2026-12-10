@@ -224,6 +224,10 @@ _BLOCKED_FILL_ALERTED: set = set()
 # integrity RED; a malformed fill is never a silent drop. Keyed by a digest of the raw row so a re-read is one alert.
 _MALFORMED_LEADER_FILLS: set = set()
 
+# A close held because a standing rest was undersized. It is requeued and re-offered (never dropped), and it is a distinct
+# status so it never feeds the audit-outage counter (that counter is for SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED only).
+CLOSE_REQUEUE_UNDERSIZED_STATUS = "SEND_NOT_ATTEMPTED_CLOSE_REQUEUE_UNDERSIZED_REST"
+
 
 def _record_malformed_leader_fill(wallet: Any, raw: Any, source: Any, reason: str) -> None:
     try:
@@ -9516,8 +9520,8 @@ class SenderGateway:
                                 leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                                 severity="CRITICAL", terminal_state="CLOSE_REQUEUED", action="WITHDRAW_UNDERSIZED_REST_THEN_REQUEUE",
                                 notes=f"standing rest {_undersized_row.get('size')} smaller than owned remainder {abs(intent.copy_size)}; withdrawn, close requeued")
-                            return False, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", {
-                                "status": "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", "exchange_called": False, "write_send_attempt": False,
+                            return False, CLOSE_REQUEUE_UNDERSIZED_STATUS, {
+                                "status": CLOSE_REQUEUE_UNDERSIZED_STATUS, "exchange_called": False, "write_send_attempt": False,
                                 "notes": "undersized standing rest withdrawn; close requeued for retry at the owned size"}
                     else:
                         # Outside tolerance BUT profitable: alert only, send marketable (IOC)
@@ -14258,7 +14262,7 @@ class LiveCopyCore:
         """A1 requeue (10 Dec): an EXIT/REDUCE the pre-send audit could not record is never dropped. It goes on the existing
         held-entry path (durable, restart-safe) and is re-offered through the normal close gates, so it is sent at most
         once and stays capped at the sleeve. Returns True when held."""
-        if send_status != self._CLOSE_AUDIT_HOLD or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+        if send_status not in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS} or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
             return False
         self._hold_built_entry(fill, intent, "CLOSE_AUDIT_WRITE_FAILED")
         return True
@@ -14472,7 +14476,7 @@ class LiveCopyCore:
                 if not sent and flip_open:
                     self._alert_flip_open_held(intent_id, fill, f"send refused ({status}); kept held")
                     continue  # a held flip open is never terminal-dropped
-                if not sent and status == self._CLOSE_AUDIT_HOLD and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
+                if not sent and status in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS} and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
                     continue  # A1 requeue: a close the audit still refuses stays held; it is never terminal-dropped
                 if not sent:
                     try:

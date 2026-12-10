@@ -116,7 +116,8 @@ class StandingCloseSizeIsChecked(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(fake.calls, [], "a new close was placed beside an undersized standing rest")
         self.assertEqual(fake.cancels, [("BTC", "777")], "the undersized rest was not withdrawn")
-        self.assertEqual(status, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", "close was not requeued for retry")
+        self.assertEqual(status, c.CLOSE_REQUEUE_UNDERSIZED_STATUS, "close was not requeued for retry")
+        self.assertNotEqual(status, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", "requeue must not feed the audit-outage counter")
 
     def test_covering_rest_still_refuses_the_duplicate(self):
         intent = self._close_intent(1.0)
