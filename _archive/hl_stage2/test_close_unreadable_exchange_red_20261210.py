@@ -58,6 +58,8 @@ class UnreadableNetSendsOwnedSizeNotReduceOnly(unittest.TestCase):
     def setUp(self):
         import json
         import time
+        # shared core state: a standing close left by another test module would net this close (isolation)
+        c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON"}, "wallets": {
             W: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed",
                 "fixed_notional": 1000}}})
