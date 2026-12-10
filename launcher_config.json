@@ -1,0 +1,7 @@
+{
+  "durable_launcher": {
+    "path": "C:\\Users\\wigmore\\hyperliquid-testnet-83863ed1\\start_testnet_durable.ps1",
+    "sha256": null
+  },
+  "scheduler_task": "HL_Copy_Engine_UI_Guard"
+}

@@ -8,9 +8,10 @@ $AppPath = Join-Path $CoreDir 'HL_Copy_App_SSOT.py'
 $DataDir = Join-Path $CoreDir 'hl_copy_output'
 $AuditDir = Join-Path $CoreDir 'hl_live_copy_audit_testnet'
 $EnvFile = 'C:\Users\wigmore\hl-prod-base\.env.testnet'
-$LiveConfig = Join-Path $AuditDir 'live_config.json'
+$LiveConfig = Join-Path $CoreDir 'live_config.json'
 $PinCheck = Join-Path $Repo 'watchdog\launcher_pin.py'
-$DurableLauncher = Join-Path $Repo 'start_testnet_durable.ps1'
+$cfg = Get-Content -LiteralPath (Join-Path $Repo 'launcher_config.json') -Raw | ConvertFrom-Json
+$DurableLauncher = $cfg.durable_launcher.path
 
 if ($env:HL_FOLLOWER_NETWORK -and $env:HL_FOLLOWER_NETWORK -ne 'testnet') { throw 'HL_FOLLOWER_NETWORK must be testnet; refusing to start.' }
 if ($env:HL_LEADER_NETWORK -and $env:HL_LEADER_NETWORK -notin @('mainnet', 'testnet')) { throw 'HL_LEADER_NETWORK must be mainnet (reads only) or testnet; refusing to start.' }
