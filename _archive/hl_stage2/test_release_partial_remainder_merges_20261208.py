@@ -15,6 +15,22 @@ os.environ.update({"HL_LIVE_AUDIT_DIR": str(TMP), "HL_LIVE_ENV_FILE": "/nonexist
                    "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64})
 import HL_Live_Copy_Service_Core as c
 
+# Local SDK doubles (as in test_release_through_real_gate): the physical order call is the recorder below, and the
+# test must never reach a live host.
+class _SDKAccount:
+    @staticmethod
+    def from_key(private_key):
+        return object()
+
+
+class _SDKExchange:
+    def __init__(self, account, **kwargs):
+        self.session = None
+        self.info = None
+
+
+c.HLAccount = _SDKAccount
+c.HLExchange = _SDKExchange
 W = "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0"
 COIN, MID, PARKED = "ARB", 0.10628, 83.82043065
 FILLED = 60.0
@@ -40,6 +56,14 @@ class Ex:
 
 c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"},
                                          "wallets": {W: {"enabled": True, "mode": "ON"}}})
+# Ownership is fill-proven from durable copy-account fills (strict rule): record the leader short as copied SELL fills,
+# so the owned size covers the release. Without fills the close is unknown-owned and stays parked (stale fixture).
+import csv as _csv
+c.LIVE_FILLS_CSV.parent.mkdir(parents=True, exist_ok=True)
+with open(c.LIVE_FILLS_CSV, "w", newline="", encoding="utf-8") as _fh:
+    _w = _csv.DictWriter(_fh, fieldnames=c.LIVE_FILL_FIELDS)
+    _w.writeheader()
+    _w.writerow({"leader_wallet": W, "coin": COIN, "side": "SELL", "fill_size": 118.6, "source": "TEST_FIXTURE"})
 led = c.ManualLedger(path=TMP / "led.json")
 g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
 NET = -118.6
