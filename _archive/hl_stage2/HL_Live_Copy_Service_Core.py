@@ -7071,9 +7071,9 @@ class SenderGateway:
                     continue
             netted_now = 0.0
             if gone and row.get("reservation_id") and getattr(self, "ledger", None) is not None:
-                # Cancel confirmed and fills read: this standing close's own reservation is no longer live. Only the
-                # reservation it was placed under is released; the IOC's filled, unbooked part keeps its protection.
-                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=0.0)
+                # Cancel confirmed and fills read: the unfilled remainder is no longer live, but the proven filled part is
+                # still unbooked and keeps its protection under the reservation (R2: never final_size=0 over fills).
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=filled)
             with self._resting_lock:
                 live = self._standing_closes.get(sleeve_id)
                 if live is not None and str(live.get("oid")) == oid:
