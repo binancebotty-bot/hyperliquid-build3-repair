@@ -3834,24 +3834,32 @@ class ConfigManager:
     def wallet_enabled(self, wallet: str) -> bool:
         return bval(self.wallet_cfg(wallet).get("enabled"), True)
 
-    def resolve_sender_alias(self, alias: str) -> Optional[str]:
-        """Resolve only a configured sender_alias; names and wallet fragments are never inferred."""
-        alias = str(alias or "")
-        if not alias:
-            return None
-        matches = [wallet for wallet, cfg in self.wallets().items()
-                   if str(cfg.get("sender_alias") or "") == alias]
-        return matches[0] if len(matches) == 1 else None
+    def display_alias(self, wallet: str) -> str:
+        """A label only, never an identity or an admission test. The configured sender_alias when this wallet's is unique;
+        otherwise the first n hex characters of the address (n from 8 up), the shortest that no other wallet shares."""
+        wallet = normalise_wallet(wallet)
+        wallets = self.wallets()
+        explicit = {w: str(cfg.get("sender_alias") or "").strip() for w, cfg in wallets.items()}
+        count: Dict[str, int] = {}
+        for name in explicit.values():
+            if name:
+                count[name] = count.get(name, 0) + 1
+        if explicit.get(wallet) and count.get(explicit[wallet]) == 1:
+            return explicit[wallet]
+        others = [w for w in wallets if w != wallet]
+        hexpart = wallet[2:]
+        for n in range(8, len(hexpart) + 1):
+            cand = hexpart[:n]
+            if all(w[2:2 + n] != cand for w in others) and cand not in count:
+                return cand
+        return hexpart
 
     def wallet_admission(self, wallet: str) -> str:
         wallet = normalise_wallet(wallet)
         cfg = self.wallet_cfg(wallet)
         if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
             return "WALLET_DISABLED"
-        alias = str(cfg.get("sender_alias") or "")
-        if not alias or self.resolve_sender_alias(alias) != wallet:
-            return "SENDER_ALIAS_UNRESOLVED"
-        return ""
+        return ""  # the address is the identity; a label never gates a wallet (coordinator 10 Dec 09:25Z)
 
     def copy_mode(self, wallet: str) -> str:
         mode = str(self.wallet_cfg(wallet).get("copy_mode", "fixed")).lower().strip()

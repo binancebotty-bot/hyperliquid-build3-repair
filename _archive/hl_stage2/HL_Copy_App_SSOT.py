@@ -1003,13 +1003,12 @@ def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) ->
     account_wallet = str(USER_WALLET or "").lower().strip()
     if account_wallet and wallet_value == account_wallet:
         mode, enabled, reason = "OFF", False, "ACCOUNT_WALLET"
-    elif mode in {"LIVE", "CLO"} and enabled and not sender_alias:
-        reason = "SENDER_ALIAS_REQUIRED"
+    # a label never gates eligibility: the address is the identity (coordinator 10 Dec 09:25Z)
     return {
         "wallet": wallet_value,
         "mode": mode,
         "enabled": enabled,
-        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled and sender_alias),
+        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled),
         "service_eligibility_reason": reason,
     }
 
