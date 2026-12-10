@@ -10382,13 +10382,14 @@ class SenderGateway:
         size = abs(fnum(requested, 0.0))
         if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
             return None
-        if self._pending_close_eligible(intent, size, hold_only=True) is None:
+        eligible_cap = self._pending_close_eligible(intent, size, hold_only=True)
+        if eligible_cap is None:
             return None
         try:
-            sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0)
             before = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+            # Store the eligibility cap (this leader's sleeve AND fill-proven ownership), never the raw sleeve.
             self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms(),
-                                   cap=abs(sleeve))
+                                   cap=abs(eligible_cap))
         except Exception as exc:  # fail closed: a close that could not be held is not sent
             log_error("pending_close_add", exc)
             return None
@@ -13877,7 +13878,10 @@ class LiveCopyCore:
             with prof("send_lock:intent_build"):
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
-            if len(intents) > 1 and self._defer_unreadable_truth(intent.fill, intent, [intent.fill.leader_fill_id]):
+            if len(intents) > 1 and self._is_unreadable_truth_open(intent):
+                if not self._hold_flip_open_leg(intent):  # durable BEFORE the close is sent and before the fill is confirmed
+                    self.dedupe.release_leader(fill.leader_fill_id)  # the fill stays unconfirmed: replay offers it again
+                    return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
                 intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
             elif self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
@@ -13973,6 +13977,78 @@ class LiveCopyCore:
         self._persist_held_entries()
         self._start_held_entry_thread()
 
+    _FLIP_OPEN_NOTE = "FLIP_OPEN_HELD"
+
+    def _is_unreadable_truth_open(self, intent: "Intent") -> bool:
+        """Side-effect-free test: an opening leg refused only because exchange truth could not be read."""
+        reason = str(getattr(intent, "reason", "") or "")
+        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
+        return (intent.decision == "SEND_BLOCKED_RISK"
+                and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
+                and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
+
+    def _hold_flip_open_leg(self, intent: "Intent") -> bool:
+        """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
+        Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
+        open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
+        unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.
+        Returns True only when the held record is confirmed on disk. On a failed write the in-memory entry is removed and
+        a CRITICAL row is raised, so the caller sends nothing (fail closed)."""
+        forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};" + str(intent.notes or ""))
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[forced.intent_id] = (forced.fill, forced, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")
+        if self._persist_held_entries_strict():
+            self._start_held_entry_thread()
+            return True
+        with self._deferred_lock:
+            held.pop(forced.intent_id, None)
+        try:
+            self.audit.append_reconciliation(
+                "HELD_FLIP_OPEN", "HELD_FLIP_OPEN_NOT_DURABLE", leader_wallet=forced.fill.leader_wallet,
+                leader_fill_id=forced.fill.leader_fill_id, intent_id=forced.intent_id, coin=forced.fill.coin,
+                action="FAIL_CLOSED_NO_CLOSE_SENT", severity="CRITICAL", terminal_state="HELD_FLIP_OPEN_NOT_DURABLE",
+                engine_can_send="False",
+                notes="severity=CRITICAL; flip opening leg could not be written to held_entries on disk; "
+                      "the close was NOT sent and the fill stays unconfirmed for replay")
+        except Exception as exc:
+            log_error("held_flip_open_not_durable_row", exc)
+        return False
+
+    def _persist_held_entries_strict(self, path: Optional[Path] = None) -> bool:
+        """Like _persist_held_entries, but reports failure: True only when the held records are on disk."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+            return True
+        except Exception as exc:
+            log_error("held_entries_persist_strict", exc)
+            return False
+
+    def _flip_open_ready(self, intent: "Intent") -> bool:
+        """Re-offer only when the fill is fresh (not a stale WS snapshot) and exchange truth reads cleanly."""
+        if stale_snapshot_replay_reason(intent.fill):
+            return False
+        _positions, truth_reason = self._persisted_exchange_positions()
+        return not truth_reason
+
+    def _alert_flip_open_held(self, intent_id: str, fill: LeaderFill, why: str) -> None:
+        """One visible row per held flip open (not terminal): it stays held and is re-checked every round."""
+        seen = self.__dict__.setdefault("_flip_open_alerted", set())
+        if intent_id in seen:
+            return
+        seen.add(intent_id)
+        try:
+            self.audit.append_reconciliation(
+                "HELD_FLIP_OPEN", "HELD_FLIP_OPEN_WAITING", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, intent_id=intent_id, coin=fill.coin,
+                action="HOLD_NOT_TERMINAL", terminal_state="HELD_FLIP_OPEN_WAITING", engine_can_send="False",
+                notes=f"flip opening leg held, not dropped: {why}; re-offered as ENTRY once truth is readable and the fill is fresh")
+        except Exception as exc:
+            log_error("held_flip_open_alert", exc)
+
     def _start_held_entry_thread(self) -> None:
         with self._deferred_lock:
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
@@ -14036,11 +14112,20 @@ class LiveCopyCore:
                     log_error("held_entry_skip_record", exc)
                     continue
             else:
+                flip_open = self._FLIP_OPEN_NOTE in str(intent.notes or "")
+                if flip_open:
+                    if not self._flip_open_ready(intent):
+                        self._alert_flip_open_held(intent_id, fill, "waiting: truth unreadable or fill stale")
+                        continue  # never terminal: stays held in memory and on disk
+                    intent = replace(intent, decision="ENTRY_ALLOWED")  # the held truth-block is cleared by a readable read
                 try:
                     sent, status = self.sender.send_if_allowed(intent, "")
                 except Exception as exc:
                     _log_held_error(f"{intent_id}:{path}", "held_entry_send", exc)
                     continue  # still held in memory and on disk: offered again next round
+                if not sent and flip_open:
+                    self._alert_flip_open_held(intent_id, fill, f"send refused ({status}); kept held")
+                    continue  # a held flip open is never terminal-dropped
                 if not sent:
                     try:
                         self._append_send_terminal(fill, intent, status)
@@ -14648,7 +14733,6 @@ class LiveCopyCore:
     def start_copy_poll_thread(self, interval_sec: float) -> None:
         """Loop mode: the copy poll gets its own thread, so the leader polls, the cycle's integrity rebuild and its
         state write never hold up ownership of the engine's own fills (run 5: up to ~90 s under load)."""
-        self._load_held_entries()  # held flip entries from before a restart are re-held, not dropped
         if getattr(self, "_copy_thread", None) is not None:
             return
         interval = max(0.25, float(interval_sec))
@@ -17021,6 +17105,7 @@ def main() -> None:
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
         core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
+        core._load_held_entries()  # held flip entries from before a restart are re-held in EVERY mode, not dropped
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
