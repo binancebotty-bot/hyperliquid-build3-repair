@@ -302,15 +302,19 @@ def main() -> None:
           and all({"section", "n", "total_ms", "max_ms"} <= set(s) for s in st2["slowest_sections"]),
           str(st2.get("slowest_sections")))
     # P3: parsing a big audit CSV does not hold the file lock (every append on the send path waits for it)
+    # The parser is csv.reader inside _parse_csv_rows_with_recovery (recovery-parity change 3eb04e53); the old spy on
+    # csv.DictReader never fired, so P3 was testing nothing. The rule itself is unchanged: the byte read is under the lock.
     held = []
-    real_reader = c.csv.DictReader
+    real_reader = c.csv.reader
 
     def spy_reader(*a, **k):
         held.append(c.FILE_LOCK._is_owned())
         return real_reader(*a, **k)
-    c.csv.DictReader = spy_reader
-    c.read_csv_rows(c.LIVE_FILLS_CSV)
-    c.csv.DictReader = real_reader
+    c.csv.reader = spy_reader
+    try:
+        c.read_csv_rows(c.LIVE_FILLS_CSV)
+    finally:
+        c.csv.reader = real_reader
     check("P3_CSV_PARSE_OUTSIDE_THE_FILE_LOCK", held == [False], str(held))
     d = c.DedupeStore({})
     errors = []

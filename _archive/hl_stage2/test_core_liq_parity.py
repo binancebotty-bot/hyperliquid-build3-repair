@@ -82,7 +82,7 @@ def main() -> None:
                 raise RuntimeError("exchange refused update_leverage")
             return {"status": "ok"}
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK order() takes cloid=
             self.calls.append(("order", coin, is_buy, size, px, tif["limit"]["tif"], reduce_only))
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
                 {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}

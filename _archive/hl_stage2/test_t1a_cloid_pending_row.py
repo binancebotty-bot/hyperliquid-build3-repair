@@ -117,10 +117,12 @@ def main() -> None:
         seq[0] += 1
         return c.LeaderFill(f"t{seq[0]}", LEADER, "BTC", side, price, size, c.utc_now_ms() + seq[0], "TEST", 0, {})
 
-    def send(fake, follower=100.0):
+    def send(fake, follower=100.0, gw_override=None):
         mid["f"], mid["l"] = follower, 100.0
         c._FOLLOWER_MIDS.update(px={}, ms=0)
         c._LEADER_MIDS.update(px={}, ms=0)
+        # entries need a fresh validated copy-poll stamp (fail closed when absent; 6af7e88b): the send fixture writes one
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
         led = c.ManualLedger(path=tmp / f"l{seq[0]}.json")
         intent = c.IntentBuilder(c.ConfigManager(), led).build(fill())
         c.atomic_write_json(c.RESTING_ENTRY_ORDERS_FILE, {})
@@ -128,7 +130,7 @@ def main() -> None:
         saved = c.HLAccount, c.HLExchange
         c.HLAccount, c.HLExchange = object, object
         try:
-            ok, status, res = gw._send_real(intent)
+            ok, status, res = (gw_override or gateway(fake))._send_real(intent)  # the gateway that owns THIS fake (the outer gw never reached fake2)
         finally:
             c.HLAccount, c.HLExchange = saved
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
@@ -143,23 +145,34 @@ def main() -> None:
     rows = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
     check("A7_FILLED_IOC_OK", ok and status == "ORDER_FILLED", f"{ok} {status}")
     check("A8_CLOID_ON_THE_PHYSICAL_CALL", fake.calls and fake.calls[0]["cloid"] == expected_cloid, str(fake.calls))
-    check("A9_ONE_PENDING_ROW_BEFORE_REPLY", len(rows) == 1 and rows[0]["status"] == "pending_send"
-          and rows[0]["cloid"] == expected_cloid and rows[0]["attempt_id"] == expected_attempt, str(rows)[:400])
-    gw._append_real_attempt(intent, status, res)
-    rows = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
+    # _place_order now writes the terminal row itself (the single physical-result writer), so after the send the attempt
+    # has its pending row FIRST, then one terminal row, both under the same attempt_id and cloid (no duplicate terminal).
+    mine = [r for r in rows if r.get("attempt_id") == expected_attempt]
+    check("A9_PENDING_ROW_FIRST_THEN_ONE_TERMINAL", len(mine) == 2 and mine[0]["status"] == "pending_send"
+          and mine[1]["status"] == "ORDER_FILLED" and all(r["cloid"] == expected_cloid for r in mine), str(rows)[:400])
+    rows = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)  # the production terminal row, written by _place_order (no test-side append)
     check("A10_FINAL_ROW_APPENDED_SAME_ATTEMPT_ID",
           len(rows) == 2 and rows[0]["status"] == "pending_send" and rows[1]["status"] == "ORDER_FILLED"
           and rows[1]["attempt_id"] == expected_attempt and rows[1]["cloid"] == expected_cloid and rows[1]["exchange_order_id"], str(rows)[:400])
 
     # ---- A11: crash between the two writes (resting limit accepted, engine dies) --------------------
-    fake2 = FakeExchange()
+    class CrashAfterAcceptFake(FakeExchange):
+        """The exchange accepts the resting order, then the process dies before the terminal row is written.
+        SystemExit is not an Exception, so no handler in the engine can write a terminal row for it."""
+        def order(self, *a, **k):
+            super().order(*a, **k)
+            raise SystemExit("engine died after the exchange accepted the order")
+    fake2 = CrashAfterAcceptFake()
     gw2 = gateway(fake2)
-    ok, status, res, intent2 = send(fake2, follower=101.0)   # beyond tolerance -> GTC rests at leader price
+    try:
+        send(fake2, follower=101.0)   # beyond tolerance -> GTC rests at leader price, then the process dies
+    except SystemExit:
+        pass
     rows = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
-    pend = [r for r in rows if r.get("intent_id") == intent2.intent_id]
+    terminal_ids = {r.get("attempt_id") for r in rows if r.get("status") != "pending_send"}
+    pend = [r for r in rows if r.get("status") == "pending_send" and r.get("attempt_id") not in terminal_ids]  # no terminal row
     check("A11_CRASH_LEAVES_ONE_PENDING_ROW_WITH_CLOID",
-          len(pend) == 1 and pend[0]["status"] == "pending_send"
-          and pend[0]["cloid"] == c.generate_cloid(intent2.intent_id), str(pend)[:400])
+          len(pend) == 1 and pend[0]["cloid"] == c.generate_cloid(pend[0]["intent_id"]), str(pend)[:400])
 
     # ---- A12: a pending_send row that has an oid is engine-owned for the matcher --------------------
     p2 = tmp / "owned.csv"
@@ -181,7 +194,7 @@ def main() -> None:
     def boom(*a, **k):
         raise OSError("disk full")
     gw._begin_pending_send = boom
-    ok3, status3, res3, intent3 = send(fake3, follower=100.0)
+    ok3, status3, res3, intent3 = send(fake3, follower=100.0, gw_override=gw)
     check("A13_PENDING_WRITE_FAILURE_SENDS_NOTHING", (not ok3) and not fake3.calls
           and "AUDIT_WRITE_FAILED" in str(status3), f"{ok3} {status3} {fake3.calls}")
 
