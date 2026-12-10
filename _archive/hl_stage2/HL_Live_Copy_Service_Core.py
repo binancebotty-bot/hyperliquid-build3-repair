@@ -219,6 +219,7 @@ DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -
 _DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
 _DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
 _DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
+_BLOCKED_FILL_ALERTED: set = set()  # (coin, decision) faults already alerted; cleared by any non-blocked send
 DAY_NOTIONAL_TTL_MS = 3_600_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
@@ -13504,22 +13505,31 @@ class LiveCopyCore:
                     log_error("released_trace", exc)
                 self._release_queued(batch, q)
 
-    def _append_send_terminal(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
-        if (send_status == "INTENT_NOT_SEND_ALLOWED" and intent.decision == "SYMBOL_UNAVAILABLE"
-                and "24H_NOTIONAL_UNREADABLE" in str(intent.reason or "")
-                and classify_send_lifecycle(intent) in {"ENTRY", "ADD"}):
-            coin = canonical_coin_key(fill.coin)
+    def _record_blocked_leader_fill(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
+        # Boss/coordinator 10 Dec: every blocked leader ENTRY or ADD is a missed fill and raises one CRITICAL ALERT row
+        # (the banner and Telegram read alert rows). One alert per (coin, decision) fault. Any non-blocked send
+        # for that coin clears the fault, so a later fault alerts again.
+        coin = canonical_coin_key(fill.coin)
+        if send_status != "INTENT_NOT_SEND_ALLOWED":
             with _DAY_NOTIONAL_ALERT_LOCK:
-                if coin not in _DAY_NOTIONAL_UNREADABLE_ALERTED:
+                for key in [k for k in _BLOCKED_FILL_ALERTED if k[0] == coin]:
+                    _BLOCKED_FILL_ALERTED.discard(key)
+        elif classify_send_lifecycle(intent) in {"ENTRY", "ADD"}:
+            key = (coin, str(intent.decision))
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                if key not in _BLOCKED_FILL_ALERTED:
                     self.audit.append_reconciliation(
-                        "ALERT", "24H_NOTIONAL_UNREADABLE",
+                        "ALERT", "BLOCKED_LEADER_FILL",
                         leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
-                        intent_id=intent.intent_id, coin=coin, action="OPEN_ADD_BLOCKED_LIQUIDITY_UNREADABLE",
-                        reject_category="LIQUIDITY_READ_FAILURE", terminal_state="24H_NOTIONAL_UNREADABLE",
+                        intent_id=intent.intent_id, coin=coin, action="LEADER_ENTRY_OR_ADD_BLOCKED",
+                        reject_category=str(intent.decision), terminal_state="MISSED_ENTRY_" + str(intent.decision),
                         severity="CRITICAL", engine_can_send=False,
-                        notes=f"severity=CRITICAL; 24h notional unreadable for {coin}; opens/adds remain fail closed",
+                        notes=f"severity=CRITICAL; leader fill blocked ({intent.decision}: {intent.reason}); counted as missed",
                     )
-                    _DAY_NOTIONAL_UNREADABLE_ALERTED.add(coin)
+                    _BLOCKED_FILL_ALERTED.add(key)
+
+    def _append_send_terminal(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
+        self._record_blocked_leader_fill(fill, intent, send_status)  # alert rows first; the rest is unchanged
         if send_status == "SEND_BLOCKED_LEADER_ALREADY_REDUCED":
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
