@@ -5142,6 +5142,30 @@ def _held_entry_from_record(rec: Dict[str, Any]) -> Tuple["LeaderFill", "Intent"
     intent_fields = dict(rec["intent"])
     intent_fields["fill"] = fill
     return fill, Intent(**intent_fields), str(rec.get("reason", ""))
+
+
+def _intent_send_history(intent_id: str, path: Path) -> Optional[bool]:
+    """True when the durable send history already holds a row for this intent id, False when it does not. None when the
+    history cannot be read: the caller must not guess it clean. The sender does not dedupe by intent itself, and the
+    exchange may accept a repeated client order id once the first order has filled, so this is the guard."""
+    try:
+        if not Path(path).exists():
+            return False
+        with open(path, newline="", encoding="utf-8") as fh:
+            return any(str(row.get("intent_id") or "").strip() == intent_id for row in csv.DictReader(fh))
+    except Exception:
+        return None
+
+
+_HELD_ERR_LAST: Dict[str, float] = {}
+
+
+def _log_held_error(key: str, name: str, exc: Exception) -> None:
+    """Held-entry errors are logged once a minute per key, not on every retry round."""
+    now = time.monotonic()
+    if now - _HELD_ERR_LAST.get(key, -1e9) >= 60.0:
+        _HELD_ERR_LAST[key] = now
+        log_error(name, exc)
 OWED_STUCK_MS = 15 * 60 * 1000  # an owed close older than this, not yet cleared, raises one OWED_CLOSE_STUCK alert
 
 
@@ -12830,24 +12854,42 @@ class LiveCopyCore:
         return len(restored)
 
     def _retry_held_entries(self) -> None:
-        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. It leaves
-        memory and disk only after its send has returned, so a crash mid-send leaves it on disk."""
+        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. An intent
+        that already has a send row is closed out, never sent twice. It leaves memory and disk only after its outcome is
+        on record, so a crash mid-send leaves it on disk."""
         with self._deferred_lock:
             items = list(self.__dict__.get("_held_entries", {}).items())
+        path = getattr(self, "_send_attempts_path", None) or SEND_ATTEMPTS_CSV
         changed = False
         for intent_id, (fill, intent, _reason) in items:
             if self.cfg.wallet_admission(fill.leader_wallet):
                 continue
-            try:
-                sent, status = self.sender.send_if_allowed(intent, "")
-            except Exception as exc:
-                log_error("held_entry_send", exc)
-                continue  # still held in memory and on disk: offered again next round
-            if not sent:
+            history = _intent_send_history(intent_id, path)
+            if history is None:
+                _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
+                continue  # stays held: an unreadable history is never guessed clean
+            if history:
                 try:
-                    self._append_send_terminal(fill, intent, status)
+                    self.audit.append_reconciliation(
+                        "SEND_TERMINAL", "HELD_ENTRY_ALREADY_SENT", leader_wallet=fill.leader_wallet,
+                        leader_fill_id=fill.leader_fill_id, intent_id=intent_id, coin=fill.coin,
+                        action="NO_RESEND_INTENT_ALREADY_SENT", terminal_state="HELD_ENTRY_ALREADY_SENT",
+                        engine_can_send="False",
+                        notes="held entry not re-sent: the send history already holds a row for this intent id")
                 except Exception as exc:
-                    log_error("append_send_terminal", exc)
+                    log_error("held_entry_skip_record", exc)
+                    continue
+            else:
+                try:
+                    sent, status = self.sender.send_if_allowed(intent, "")
+                except Exception as exc:
+                    _log_held_error(f"{intent_id}:{path}", "held_entry_send", exc)
+                    continue  # still held in memory and on disk: offered again next round
+                if not sent:
+                    try:
+                        self._append_send_terminal(fill, intent, status)
+                    except Exception as exc:
+                        log_error("append_send_terminal", exc)
             with self._deferred_lock:
                 self.__dict__.get("_held_entries", {}).pop(intent_id, None)
             changed = True

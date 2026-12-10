@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import threading
+from unittest import mock
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -135,12 +136,9 @@ CORE_HELD = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
 
 
 def _core_method(name: str):
-    tree = _tree(CORE_HELD)
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LiveCopyCore")
-    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
-    ns: Dict[str, Any] = {"log_error": lambda *_a, **_k: None}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(CORE_HELD), "exec"), ns)
-    return ns[name]
+    sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+    import HL_Live_Copy_Service_Core as core
+    return getattr(core.LiveCopyCore, name)
 
 
 class HeldEntryTest(unittest.TestCase):
@@ -252,3 +250,85 @@ class HeldEntryRestartTest(unittest.TestCase):
             core.LiveCopyCore._retry_held_entries(second)
             self.assertEqual(len(sent), 1)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
+
+
+class ResendDedupeTest(unittest.TestCase):
+    """A held entry re-sent after a crash must not double-order: an intent that already has a send row is never sent
+    again. A send error is logged once a minute, not on every 0.5 s round."""
+
+    def _engine(self, send_attempts_path, sent, raise_on_send=False):
+        core_mod = _load_core()
+        fill = core_mod.LeaderFill("fill-9", WALLET_B, "BTC", "BUY", 100.0, 1.0, 10, "TEST")
+        intent = core_mod.Intent(
+            intent_id="i-9", fill=fill, copy_side="BUY", copy_size=0.1, copy_notional=10.0,
+            wallet_mode="LIVE", copy_mode="fixed", decision="ENTRY_ALLOWED", reason="", sleeve_id="s",
+            position_id="p", position_direction_before="FLAT", wallet_position_before=0.0,
+            coin_net_before=0.0, reduce_only_intended=False, reduce_only_sent_planned=False)
+        rows = []
+
+        def send(i, _r):
+            if raise_on_send:
+                raise RuntimeError("exchange timeout")
+            sent.append(i)
+            return True, "SENT"
+
+        engine = SimpleNamespace(
+            _held_entries={"i-9": (fill, intent, "x")}, _deferred_lock=threading.Lock(),
+            _held_path=Path(send_attempts_path).with_name("held.json"),
+            _send_attempts_path=send_attempts_path,
+            cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
+            sender=SimpleNamespace(send_if_allowed=send),
+            _append_send_terminal=lambda *_a: None,
+            audit=SimpleNamespace(append_reconciliation=lambda *a, **k: rows.append((a, k))),
+            _persist_held_entries=lambda *_a: None,
+        )
+        engine.rows = rows
+        return core_mod, engine
+
+    def test_resend_is_skipped_when_the_intent_already_has_a_send_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            attempts = Path(d) / "send_attempts.csv"
+            attempts.write_text("attempt_id,intent_id,status\na1,i-9,ORDER_FILLED\n", encoding="utf-8")
+            sent = []
+            core_mod, engine = self._engine(attempts, sent)
+            _core_method("_retry_held_entries")(engine)
+            self.assertEqual(sent, [], "a crash-recovered entry with a prior send row must not be sent again")
+            self.assertEqual(engine._held_entries, {}, "it is closed out on record, not left to retry forever")
+            self.assertTrue(engine.rows, "the skip is written to the reconciliation record")
+
+    def test_resend_proceeds_when_no_send_row_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            attempts = Path(d) / "send_attempts.csv"
+            attempts.write_text("attempt_id,intent_id,status\na1,other,ORDER_FILLED\n", encoding="utf-8")
+            sent = []
+            _, engine = self._engine(attempts, sent)
+            _core_method("_retry_held_entries")(engine)
+            self.assertEqual(len(sent), 1)
+
+    def test_unreadable_send_history_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            attempts = Path(d) / "send_attempts.csv"
+            attempts.mkdir()  # a directory where the file should be: cannot be read as a file
+            sent = []
+            _, engine = self._engine(attempts, sent)
+            _core_method("_retry_held_entries")(engine)
+            self.assertEqual(sent, [], "an unreadable send history must not be guessed as clean")
+
+    def test_send_error_is_logged_once_per_minute_not_every_round(self):
+        with tempfile.TemporaryDirectory() as d:
+            attempts = Path(d) / "send_attempts.csv"
+            attempts.write_text("attempt_id,intent_id,status\n", encoding="utf-8")
+            sent = []
+            core_mod, engine = self._engine(attempts, sent, raise_on_send=True)
+            retry = _core_method("_retry_held_entries")
+            with mock.patch.object(core_mod, "log_error") as logged:
+                for _ in range(5):
+                    retry(engine)
+            self.assertEqual(logged.call_count, 1)
+            self.assertEqual(len(engine._held_entries), 1, "the entry stays held after a failed send")
+
+
+def _load_core():
+    sys.path.insert(0, str(ROOT / "_archive" / "hl_stage2"))
+    import HL_Live_Copy_Service_Core as core
+    return core
