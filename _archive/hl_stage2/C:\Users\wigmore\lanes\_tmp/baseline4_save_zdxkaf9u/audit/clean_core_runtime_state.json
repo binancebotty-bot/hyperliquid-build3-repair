@@ -1,8 +1,0 @@
-{
-  "last_leader_poll_cursor_ms": {
-    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1796876564728
-  },
-  "last_leader_poll_status": "POLL_OK",
-  "last_leader_poll_status_ms": 1796883764802,
-  "live_start_ms": 1
-}
