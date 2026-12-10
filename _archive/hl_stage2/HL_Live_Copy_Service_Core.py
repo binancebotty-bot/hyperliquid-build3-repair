@@ -1233,11 +1233,15 @@ def _validated_truth_stale_reason() -> str:
     if not stamp or utc_now_ms() - stamp > limit_ms:
         return "COPY_POLL_STALE"
     return ""
-def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0) -> int:
+def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0,
+                         enabled_at_ms: int = 0) -> int:
     """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
-    age, so there is no catch-up clamp. A cursor of 0 (never polled) backfills the window instead."""
+    age, so there is no catch-up clamp. With no cursor (never polled, or cleared), a wallet with an enable record
+    replays from its enable time (fills before enabling are never copied); a wallet without one backfills the window."""
     if cursor_ms > 0:
         return max(0, int(cursor_ms) - int(overlap_ms))
+    if int(enabled_at_ms or 0) > 0:
+        return max(0, int(enabled_at_ms) - int(first_overlap_ms))
     return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
 
 
@@ -4512,6 +4516,16 @@ class ManualLedger:
             self._reserved = raw if isinstance(raw, dict) else {}
         return self._reserved
 
+    def release_close_for_remainder(self, intent_id: str) -> None:
+        """A part-filled IOC close is terminal (an IOC never rests), so its reservation is no longer live on the exchange.
+        Its remainder is re-reserved on its own: the reservation is dropped here so the remainder is not blocked by the
+        size the IOC already took (the remainder re-reserve refuses an intent id it still holds). Only called once the
+        IOC's response is in hand; a live order is never released this way."""
+        with self._lock:
+            res = self._close_reserved()
+            if res.pop(intent_id, None) is not None:
+                atomic_write_json(self._reserve_path, res)
+
     def reserve_close(self, sleeve_id: str, intent_id: str, size: float, available: float) -> float:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
@@ -7538,6 +7552,11 @@ class SenderGateway:
             "EXIT_RECOVERY", outcome, leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
             intent_id=str(row.get("intent_id") or ""), coin=intent.fill.coin, exchange_order_id=oid,
             action="NO_ACTION_STANDING_CLOSE_REPLACED", terminal_state=outcome, notes=note)
+        # The cancel is confirmed: the standing order can no longer fill, so its unbooked reservation is released here.
+        # Any fill it already took is handled below against the sleeve, so the next close is not sized around it (10 Dec).
+        _rid = str(row.get("intent_id") or "")
+        if _rid and self.ledger is not None:
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=0.0)
         filled = self._standing_filled_size(oid, fnum(row.get("size")))
         if filled > 0 and self.ledger is not None:
             # it (part-)filled: never close more than the sleeve holds once that fill is counted, whether or not the
@@ -7772,6 +7791,8 @@ class SenderGateway:
             return False
         if self._exit_recovery_exists(intent):
             return True
+        if remainder is not None:  # the IOC is terminal: its reservation must not block the remainder (10 Dec)
+            getattr(self.ledger, "release_close_for_remainder", lambda *a, **k: None)(intent.intent_id)
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
         owned_position = wallet_pos
@@ -13694,6 +13715,17 @@ class LiveCopyCore:
                 notes=f"{type(exc).__name__}: {str(exc)[:300]}; "
                       + ("the error came after the exchange call may have started: check the exchange" if past_send else "retries exhausted"))
 
+    def _withdraw_and_own_resting_for_leader_fill(self, fill: LeaderFill) -> None:
+        """Withdraw this leader's resting entries that the fill supports no longer, and own the fills they took. Same two
+        steps as the send path (network read first, then the ledger under the send lock); the send path's own call finds
+        nothing left to do afterwards."""
+        withdrawn = self.sender.cancel_resting_entries_against(fill)
+        if not withdrawn:
+            return
+        withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn)
+        with self._send_lock:
+            self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
+
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
         # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
@@ -13709,25 +13741,41 @@ class LiveCopyCore:
             except Exception:
                 admission_lifecycle = ""
             if admission_lifecycle not in {"EXIT", "REDUCE"}:
-                self._hold_wallet_admission(fill, admission)
-                return False, "WALLET_ADMISSION_HELD", None
+                # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
+                # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
+                self._withdraw_and_own_resting_for_leader_fill(fill)
+                try:
+                    admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                        fill.leader_wallet, fill.coin, fill.side)
+                except Exception:
+                    admission_lifecycle = ""
+                if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                    self._hold_wallet_admission(fill, admission)
+                    return False, "WALLET_ADMISSION_HELD", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            self.audit.append_reconciliation(
-                "REPLAY_DEFERRED", stale_reason,
-                leader_wallet=fill.leader_wallet,
-                leader_fill_id=fill.leader_fill_id,
-                coin=fill.coin,
-                action="DEFERRED_TO_CURSOR_POLL",
-                reject_category=stale_reason,
-                terminal_state=stale_reason,
-                notes=(
-                    f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
-                    f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
-                    f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
-                    "blocked before intent build and exchange.order"
-                ),
-            )
+            # idempotent: a re-offered stale fill writes its deferral row once, not on every replay pass
+            _defer_seen = self.__dict__.setdefault("_stale_defer_rows_written", set())
+            _defer_key = (fill.leader_fill_id, stale_reason)
+            if _defer_key not in _defer_seen:
+                if len(_defer_seen) > 100000:
+                    _defer_seen.clear()
+                _defer_seen.add(_defer_key)
+                self.audit.append_reconciliation(
+                    "REPLAY_DEFERRED", stale_reason,
+                    leader_wallet=fill.leader_wallet,
+                    leader_fill_id=fill.leader_fill_id,
+                    coin=fill.coin,
+                    action="DEFERRED_TO_CURSOR_POLL",
+                    reject_category=stale_reason,
+                    terminal_state=stale_reason,
+                    notes=(
+                        f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
+                        f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
+                        f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
+                        "blocked before intent build and exchange.order"
+                    ),
+                )
             return False, stale_reason, None
         # Pre-enable silence is the single rule in dedupe.pre_enable (checked above): enabled_at_ms, engine start as fallback.
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
@@ -14770,7 +14818,8 @@ class LiveCopyCore:
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS)
+                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS,
+                                                       self.cfg.enabled_at_ms(w))
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,

@@ -54,12 +54,16 @@ def main() -> None:
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
         "global_controls": {"min_notional": 1, "max_order_notional_usd": 100000},
-        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
+        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-a", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},  # enabled wallet resolves its alias (10 Dec)
     })
 
     # The snapshot fill exists before the engine starts and is older than any freshness window.
     old = c.LeaderFill(FILL_ID, LEADER, "BTC", "BUY", 100.0, 0.1, 1, "WS_SNAPSHOT", 0,
                        {"oid": "91001", "dir": "Open Long", "created_at_ms": 1})
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.sender._pre_send_ownership_gate = lambda _intent: (True, {})
     core._hot_stop_event.set()
