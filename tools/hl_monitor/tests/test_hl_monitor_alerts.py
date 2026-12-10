@@ -1,4 +1,4 @@
-"""Red-first tests: leader-fill freshness must read rows, not file mtime; Telegram failures must log HTTP status."""
+﻿"""Red-first tests: leader-fill freshness must read rows, not file mtime; Telegram failures must log HTTP status."""
 import io
 import json
 import logging
@@ -53,7 +53,7 @@ class LeaderFillsArrivingTest(unittest.TestCase):
 
     def test_recent_roster_fill_counts(self):
         ts_ms = int(self.now * 1000)
-        write_rows(self.path, [{"ts": ts_ms, "k": "fill", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
+        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
         self.assertTrue(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
 
     def test_missing_file_is_not_arriving(self):
@@ -94,3 +94,4 @@ class TelegramFailureLoggingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
