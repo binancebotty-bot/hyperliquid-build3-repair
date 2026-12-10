@@ -221,12 +221,25 @@ class MatrixGapTests(unittest.TestCase):
                              or "PRICE" in str(r.get("terminal_state", "")).upper())
                             and r.get("action") and r.get("notes") for r in rows), rows)
 
+    def _fresh_snapshot(self, stamp_ms):
+        """Write a validated snapshot stamp and matching snapshot file, both in the temp dir."""
+        snap_id = "snap-" + self._testMethodName
+        copy_state = self.tmp / (self._testMethodName + "-copy_poll_state.json")
+        snap_file = self.tmp / (self._testMethodName + "-snapshot.json")
+        self.c.atomic_write_json(copy_state, {"last_exchange_snapshot_refresh_ms": stamp_ms,
+                                              "last_exchange_snapshot_id": snap_id})
+        self.c.atomic_write_json(snap_file, {"snapshot_id": snap_id})
+        return copy_state, snap_file
+
     def test_user_owned_coin_does_not_veto_leader_entry_or_adopt_external_size(self):
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
         gw, ledger, calls = self._world(((beta, 2, 80),), external=3)
         seed = self._intent(alpha, "ENTRY", "BUY", net=2)
         builder = self.c.IntentBuilder(gw.cfg, ledger)
-        with patch.object(self.c, "follower_mid", return_value=100), \
+        copy_state, snap_file = self._fresh_snapshot(self.c.utc_now_ms())
+        with patch.object(self.c, "COPY_POLL_STATE_FILE", copy_state), \
+                patch.object(self.c, "EXCHANGE_ACCOUNT_SNAPSHOT_FILE", snap_file), \
+                patch.object(self.c, "follower_mid", return_value=100), \
                 patch.object(builder, "follower_exposure",
                              return_value={"ok": True, "by_coin": {"BTC": {"net": 5}}}):
             intent = builder.build(seed.fill)
@@ -240,6 +253,20 @@ class MatrixGapTests(unittest.TestCase):
         self.assertEqual(ledger.wallet_coin_position(alpha, "BTC"), 1)
         self.assertEqual(ledger.wallet_coin_position(beta, "BTC"), 2)
         self.assertEqual(ledger.coin_net("BTC"), 3)
+
+    def test_stale_snapshot_still_blocks_leader_entry_on_user_owned_coin(self):
+        alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
+        gw, ledger, _calls = self._world(((beta, 2, 80),), external=3)
+        seed = self._intent(alpha, "ENTRY", "BUY", net=2)
+        builder = self.c.IntentBuilder(gw.cfg, ledger)
+        stale = self.c.utc_now_ms() - 10 * 60 * 1000
+        copy_state, snap_file = self._fresh_snapshot(stale)
+        with patch.object(self.c, "COPY_POLL_STATE_FILE", copy_state), \
+                patch.object(self.c, "EXCHANGE_ACCOUNT_SNAPSHOT_FILE", snap_file), \
+                patch.object(self.c, "follower_mid", return_value=100):
+            intent = builder.build(seed.fill)
+        self.assertFalse(intent.send_allowed)
+        self.assertEqual(intent.reason, "COPY_POLL_STALE")
 
     def test_owned_close_with_external_inventory_sends_only_leaders_own_size(self):
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
