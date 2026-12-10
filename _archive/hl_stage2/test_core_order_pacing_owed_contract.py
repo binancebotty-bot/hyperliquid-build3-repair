@@ -48,6 +48,12 @@ class FakeExchange:
 
 def make_send():
     core.USER_WALLET = FOLLOWER
+    # Harness (12-10): ENTRY sizing needs a fresh validated follower snapshot stamp that names the on-disk snapshot.
+    _d = core.load_json(core.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
+    _sid = str(_d.get("snapshot_id") or "harness-seed") if isinstance(_d, dict) else "harness-seed"
+    if not (isinstance(_d, dict) and _d.get("snapshot_id")):
+        core.atomic_write_json(core.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {**(_d if isinstance(_d, dict) else {}), "snapshot_id": _sid})
+    core.COPY_POLL_STATE_FILE.write_text(__import__("json").dumps({"last_exchange_snapshot_refresh_ms": int(time.time() * 1000), "last_exchange_snapshot_id": _sid}))
     core.LIVE_CONFIG_FILE = TMP / "live_config.json"
     core.MIDS_FETCHER = lambda _payload: {"BTC": "100"}
     core.LEADER_MIDS_FETCHER = lambda _payload: {"BTC": "100"}

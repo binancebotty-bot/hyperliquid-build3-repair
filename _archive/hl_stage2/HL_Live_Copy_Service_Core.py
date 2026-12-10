@@ -766,9 +766,6 @@ def _lock_for(path: Path) -> "threading.RLock":
 
 
 _LOCK_DIAG_SEC = float(os.getenv("HL_LIVE_LOCK_DIAG_SEC", "0.15"))  # an audit append that waits longer than this logs who held the lock (0 = off)
-# Bound on an audit append waiting for its file lock. Was tied to the diagnostic threshold (0.1-0.15 s), so an append
-# that legitimately waited behind another writer raised and lost its row. The diagnostic threshold now only logs.
-_LOCK_WAIT_SEC = float(os.getenv("HL_LIVE_AUDIT_LOCK_WAIT_SEC", "2.0"))
 _LOCK_DIAG = {"last": 0.0, "n": 0}
 
 
@@ -1745,15 +1742,10 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
     lock = _lock_for(path)
     with prof("file_lock_wait"):
         _t0 = time.monotonic()
-        wait_s = max(0.01, _LOCK_WAIT_SEC)
-        if _LOCK_DIAG_SEC > 0:
-            # Contention is logged once the wait passes the diagnostic threshold; the append then keeps waiting.
-            if not lock.acquire(timeout=min(_LOCK_DIAG_SEC, wait_s)):
-                _note_lock_contention(path, time.monotonic() - _t0)
-                if not lock.acquire(timeout=max(0.01, wait_s - (time.monotonic() - _t0))):
-                    raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
-        elif not lock.acquire(timeout=wait_s):
-            raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
+        lock_timeout = max(0.01, _LOCK_DIAG_SEC or 0.15)
+        if not lock.acquire(timeout=lock_timeout):
+            _note_lock_contention(path, time.monotonic() - _t0)
+            raise TimeoutError(f"audit append lock timed out for {path.name} after {lock_timeout:.3f}s")
     try:
         try:
             ensure_csv_header(path, fieldnames)
