@@ -163,9 +163,9 @@ def roster_from_live_config(audit_dir, fallback=None):
     return list(fallback or [])
 
 
-# Rows the engine writes on every poll or process cycle. They keep fill_trace.jsonl fresh
-# without recording any leader fill, so they must not count as "fills arriving".
-FILL_TRACE_HEARTBEAT_KINDS = frozenset({"proc_start", "proc_end", "poll_dispatched"})
+# fill_trace.jsonl row kinds that record a leader fill observed by the engine (HL_Live_Copy_Service_Core.py
+# writes these). Process and release rows (proc_start, proc_end, released_unaccepted) are not fills.
+FILL_TRACE_FILL_KINDS = frozenset({"poll_dispatched", "poll_queue_full", "late_closed_row", "catchup_net_zero"})
 
 
 def leader_fills_arriving(path, roster, now, window_seconds=15 * 60, tail_bytes=2 * 1024 * 1024):
@@ -191,7 +191,7 @@ def leader_fills_arriving(path, roster, now, window_seconds=15 * 60, tail_bytes=
             continue
         if not isinstance(row, dict):
             continue
-        if str(row.get("k", "")) in FILL_TRACE_HEARTBEAT_KINDS:
+        if str(row.get("k", "")) not in FILL_TRACE_FILL_KINDS:
             continue
         wallet = str(row.get("w", "")).strip().lower()[:10]
         if wallet not in prefixes:

@@ -37,6 +37,16 @@ class LeaderFillsArrivingTest(unittest.TestCase):
         ])
         self.assertFalse(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
 
+    def test_released_unaccepted_roster_rows_do_not_count(self):
+        ts_ms = int(self.now * 1000)
+        write_rows(self.path, [{"ts": ts_ms, "k": "released_unaccepted", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
+        self.assertFalse(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
+
+    def test_poll_dispatched_roster_rows_count_as_real_fills(self):
+        ts_ms = int(self.now * 1000)
+        write_rows(self.path, [{"ts": ts_ms, "k": "poll_dispatched", "id": "x", "w": "0xf5d81a13", "c": "BTC"}])
+        self.assertTrue(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
+
     def test_non_roster_fill_rows_do_not_count(self):
         write_rows(self.path, [{"ts": 1, "k": "fill", "id": "x", "w": "0x06ee56c1", "c": "BTC"}])
         self.assertFalse(hl_monitor.leader_fills_arriving(self.path, ROSTER, self.now))
