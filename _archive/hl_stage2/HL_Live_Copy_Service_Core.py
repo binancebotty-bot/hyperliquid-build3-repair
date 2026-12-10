@@ -7015,6 +7015,10 @@ class SenderGateway:
                             notes=f"sleeve {sleeve_id}: cancelled; fill size unreadable on attempt {attempts}; retry bounded at {STANDING_FILLS_RETRY_CAP}")
                     continue
             netted_now = 0.0
+            if gone and row.get("reservation_id") and getattr(self, "ledger", None) is not None:
+                # Cancel confirmed and fills read: this standing close's own reservation is no longer live. Only the
+                # reservation it was placed under is released; the IOC's filled, unbooked part keeps its protection.
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=0.0)
             with self._resting_lock:
                 live = self._standing_closes.get(sleeve_id)
                 if live is not None and str(live.get("oid")) == oid:
@@ -7679,7 +7683,7 @@ class SenderGateway:
             action="NO_ACTION_STANDING_CLOSE_REPLACED", terminal_state=outcome, notes=note)
         # The cancel is confirmed: the standing order can no longer fill, so its unbooked reservation is released here.
         # Any fill it already took is handled below against the sleeve, so the next close is not sized around it (10 Dec).
-        _rid = str(row.get("intent_id") or "")
+        _rid = str(row.get("reservation_id") or row.get("intent_id") or "")  # the id the standing close reserved under
         if _rid and self.ledger is not None:
             getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=0.0)
         filled = self._standing_filled_size(oid, fnum(row.get("size")))
@@ -8028,6 +8032,7 @@ class SenderGateway:
                     self._standing_closes[intent.sleeve_id] = {
                         "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": close_size,
                         "side": intent.copy_side, "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+                        "reservation_id": res_id,
                         "position_id": intent.position_id, "limit_px": limit_px, "sz_dec": sz_dec,
                         "placed_ms": utc_now_ms(),
                         "reduce_only": bool(_ro), "sleeve_signed": wallet_pos, "wallet": intent.fill.leader_wallet,
