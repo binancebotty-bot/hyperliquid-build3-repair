@@ -198,8 +198,10 @@ def main() -> None:
 
     # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
     import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
     with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
-        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
 
     # isolate the send path exactly like the other test files: symbol resolution, the exchange client
