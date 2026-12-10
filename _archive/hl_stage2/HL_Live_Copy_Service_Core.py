@@ -179,6 +179,7 @@ MANUAL_LIVE_POSITIONS_FILE = AUDIT_DIR / "manual_live_positions.json"
 EXCHANGE_ACCOUNT_SNAPSHOT_FILE = AUDIT_DIR / "exchange_account_snapshot.json"
 RESTING_ENTRY_ORDERS_FILE = AUDIT_DIR / "resting_entry_orders.json"  # missed-entry limits resting at the leader's price
 STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # recovery closes resting, by sleeve
+MALFORMED_LEADER_FILLS_FILE = AUDIT_DIR / "malformed_leader_fills.json"  # durable: a malformed leader fill stays RED across restarts
 PENDING_CLOSE_FILE = AUDIT_DIR / "pending_close_balance.json"  # follower closes held below the minimum or lot size
 EXCHANGE_ACCOUNT_SNAPSHOT_APP_FILE = AUDIT_DIR / "exchange_account_snapshot_app.json"
 LIVE_INTEGRITY_STATUS_FILE = AUDIT_DIR / "live_integrity_status.json"
@@ -231,15 +232,40 @@ CLOSE_REQUEUE_UNDERSIZED_STATUS = "SEND_NOT_ATTEMPTED_CLOSE_REQUEUE_UNDERSIZED_R
 CLOSE_CANCEL_PENDING_STATUS = "SEND_NOT_ATTEMPTED_CLOSE_CANCEL_PENDING_REST_LIVE"
 
 
+def _malformed_leader_fill_keys() -> set:
+    """Every malformed fill this engine has recorded: the durable file (survives a restart) plus this process's memory."""
+    keys = set(_MALFORMED_LEADER_FILLS)
+    try:
+        stored = load_json(MALFORMED_LEADER_FILLS_FILE, []) or []
+        keys.update(str(k) for k in stored if k)
+    except Exception as exc:
+        log_error("malformed_leader_fills_read", exc)
+    return keys
+
+
 def _record_malformed_leader_fill(wallet: Any, raw: Any, source: Any, reason: str) -> None:
     try:
         digest = hashlib.sha1(repr(sorted(dict(raw).items()) if isinstance(raw, dict) else raw).encode("utf-8", "replace")).hexdigest()[:16]
     except Exception:
         digest = "unhashable"
     key = f"{wallet}|{source}|{digest}"
-    if key not in _MALFORMED_LEADER_FILLS:
-        _MALFORMED_LEADER_FILLS.add(key)
-        print(f"CRITICAL: MALFORMED_LEADER_FILL {reason} wallet={wallet} source={source}; not copied, integrity RED", file=sys.stderr)
+    if key in _malformed_leader_fill_keys():
+        return
+    _MALFORMED_LEADER_FILLS.add(key)
+    print(f"CRITICAL: MALFORMED_LEADER_FILL {reason} wallet={wallet} source={source}; not copied, integrity RED", file=sys.stderr)
+    # Durable record (review 12-10): the key is written to disk and a CRITICAL reconciliation row is appended, so a restart stays RED.
+    try:
+        stored = load_json(MALFORMED_LEADER_FILLS_FILE, []) or []
+        atomic_write_json(MALFORMED_LEADER_FILLS_FILE, sorted(set(str(k) for k in stored) | {key}))
+    except Exception as exc:
+        log_error("malformed_leader_fill_persist", exc)
+    try:
+        AuditLogWriter().append_reconciliation(
+            "MALFORMED_LEADER_FILL", "MALFORMED_LEADER_FILL_CRITICAL", leader_wallet=str(wallet), coin="",
+            severity="CRITICAL", terminal_state="MALFORMED_FILL_NOT_COPIED", action="NOT_COPIED_INTEGRITY_RED",
+            engine_can_send="False", notes=f"{reason}; source={source}; key={key}")
+    except Exception as exc:
+        log_error("malformed_leader_fill_audit", exc)
 
 
 _UNREADABLE_COPY_ALERT_PENDING: set = set()  # coins copied with an unreadable 24h notional; alert row written on the send  # (coin, decision) faults already alerted; cleared by any non-blocked send
@@ -3326,9 +3352,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; leader copies go through with a CRITICAL alert")
     if unreadable_notional_coins:
         risk = "RED"  # an unreadable notional is never green
-    if _MALFORMED_LEADER_FILLS:
+    _malformed_keys = _malformed_leader_fill_keys()
+    if _malformed_keys:
         risk = "RED"
-        reasons.append(f"MALFORMED_LEADER_FILL: {len(_MALFORMED_LEADER_FILLS)} leader fill(s) could not be parsed; "
+        reasons.append(f"MALFORMED_LEADER_FILL: {len(_malformed_keys)} leader fill(s) could not be parsed; "
                        "CRITICAL, not copied")
     _critical_rows = critical_alert_rows(recon, now, missed_terminal_window_ms)
     if _critical_rows:
@@ -8526,7 +8553,8 @@ class SenderGateway:
         limit the follower account, so every sleeve can close out even when that raises the follower's exposure (Boss,
         12 Oct). Reduce-only only where the exchange requires it (a dust close of the whole account position, or a trimmed
         order under the minimum) and where HL_LIVE_CLOSE_TO_TARGET is off. An unreadable account sends the owned size NOT reduce-only
-        (checklist line 9), and a close with nothing held in the coin (ledger flat) sends nothing.
+        (checklist line 9), and a close with nothing held in the coin (ledger flat) sends nothing. Exception: while the ledger may
+        lag a part fill (ledger_may_lag), the flat-ledger rules do not apply; the close is sized from fill-proven ownership instead.
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         timing = timing if timing is not None else {}
         if not self._is_close_intent(intent):

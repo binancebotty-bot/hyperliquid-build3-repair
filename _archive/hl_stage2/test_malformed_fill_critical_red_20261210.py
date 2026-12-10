@@ -28,6 +28,8 @@ def good_raw(**over):
 class MalformedFillIsLoud(unittest.TestCase):
     def setUp(self):
         c._MALFORMED_LEADER_FILLS.clear()
+        if os.path.exists(c.MALFORMED_LEADER_FILLS_FILE):
+            os.remove(c.MALFORMED_LEADER_FILLS_FILE)
 
     def test_blank_coin_raises_critical_and_is_recorded(self):
         fill = c.LeaderFillIngestor.parse_fill(W, good_raw(coin=""), "POLL")
@@ -37,6 +39,22 @@ class MalformedFillIsLoud(unittest.TestCase):
     def test_zero_size_raises_critical(self):
         self.assertIsNone(c.LeaderFillIngestor.parse_fill(W, good_raw(sz="0"), "POLL"))
         self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1)
+
+    def test_malformed_fill_survives_restart_and_integrity_stays_red(self):
+        # Coordinator review (12-10, HIGH): the record must be durable. A restart (memory cleared, new process) must still be RED.
+        cases = [("blank coin", good_raw(coin=""), W),
+                 ("zero size", good_raw(sz="0"), W),
+                 ("invalid wallet", {k: v for k, v in good_raw().items() if k not in ("user", "wallet")}, "0xnotawallet")]
+        for name, raw, wallet in cases:
+            with self.subTest(case=name):
+                c.LeaderFillIngestor.parse_fill(wallet, raw, "POLL")
+                c._MALFORMED_LEADER_FILLS.clear()   # restart: this process forgets everything it held in memory
+                st = c.build_live_integrity_status()
+                self.assertEqual(st.get("status"), "RED", f"{name}: integrity not RED after restart: {st.get('status')}")
+                self.assertTrue(any("MALFORMED_LEADER_FILL" in r for r in st.get("reasons", [])), name)
+                self.assertTrue(os.path.exists(c.MALFORMED_LEADER_FILLS_FILE), f"{name}: no durable record written")
+                os.remove(c.MALFORMED_LEADER_FILLS_FILE)
+                c._MALFORMED_LEADER_FILLS.clear()
 
     def test_invalid_wallet_fill_is_recorded_not_dropped(self):
         # F1 (coordinator review 12-10): an invalid wallet used to return None before any record, so the fill vanished silently.
