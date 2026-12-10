@@ -40,6 +40,9 @@ c.follower_mid = lambda coin: MIDS.get(coin, 0.0)
 class Crash(BaseException):
     """Simulated process death between the marker write and the send."""
 
+# Harness (12-10): holds and releases need FILL-PROVEN ownership (merged rule 0e189829). The incident fills are not in this
+# fixture, so prove each coin owned as its sleeve (NET), which is what those fills proved on the incident.
+c.SenderGateway._fill_proven_owned_strict = lambda self, intent: abs(NET.get(str(intent.fill.coin), 0.0))
 def seed_ledger(led):
     """The real ledger state for the incident: one leader sleeve per coin, and the coin net, all SHORT."""
     for coin, v in NET.items():
@@ -61,14 +64,17 @@ def fresh_world():
     for coin, amt, ts in ROWS:
         g.pending_close.add(LEADER, coin, "BUY", amt, ts)
     orders = []
-    def place(exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, timing=None, started_key="", cloid=None, lifecycle="ENTRY"):
+    def place(exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, timing=None, started_key="", cloid=None, lifecycle="ENTRY", intent=None):  # intent: the production _place_order passes it (harness, 12-10)
         filled = min(size, FILL_CAP.get(sdk_coin, size))
         orders.append({"coin": sdk_coin, "is_buy": is_buy, "size": size, "filled": filled, "reduce_only": reduce_only,
                        "tif": tif, "limit_px": limit_px, "lifecycle": lifecycle})
         return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
             {"filled": {"totalSz": str(filled), "avgPx": str(limit_px), "oid": len(orders)}}]}}}
     g._place_order = place
-    g._get_exchange_client = lambda *a, **k: object()
+    class _Recorder:  # orders go through place() (_place_order); this object only has to accept the cloid keyword
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            raise AssertionError("order placed around _place_order")
+    g._get_exchange_client = lambda *a, **k: _Recorder()
     g._resolve_coin = lambda coin: {"ok": True, "sdk_coin": coin, "raw_coin": coin, "min_order_value_usd": 10.0,
                                     "min_size": 0.0, "sz_decimals": 2, "price_max_decimals": 6,
                                     "sdk_order_compatible": True, "perp_dexs": [], "status": "OK"}
