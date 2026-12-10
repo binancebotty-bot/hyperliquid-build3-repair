@@ -755,7 +755,7 @@ class TimedLock:
 LEADER_POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_LEADER_POLL_OVERLAP_MS", "30000"))
 POLL_WINDOW_MS = int(os.getenv("HL_LIVE_POLL_WINDOW_MS", str(24 * 60 * 60 * 1000)))
 POLL_MAX_PAGES_PER_WALLET = int(os.getenv("HL_LIVE_POLL_MAX_PAGES_PER_WALLET", "40"))
-MAX_WALLETS = int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10"))
+MAX_WALLETS = min(10, int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10")))
 POSITION_EPSILON = float(os.getenv("HL_LIVE_POSITION_EPSILON", "1e-9"))
 STALE_REPLAY_GRACE_MS = int(os.getenv("HL_LIVE_STALE_REPLAY_GRACE_MS", "5000"))
 
@@ -5575,11 +5575,8 @@ class IntentBuilder:
             current += fnum((resting.get("by_wallet_usd") or {}).get(normalise_wallet(wallet)), 0.0)
             if current + order_notional > max_wallet:
                 return "SEND_BLOCKED_RISK", "max wallet exposure exceeded"
-        if self.cfg.auto_send_enabled and not bval(os.getenv("HL_LIVE_MOCK_SEND"), False):
-            # ENG-016: never net into inventory this engine does not own (checked whenever real orders are armed)
-            unowned = self._unowned_inventory_block(fill)
-            if unowned:
-                return "SEND_BLOCKED_RISK", unowned
+        # External inventory cannot veto a leader's entry. Only actual matched
+        # copy fills are booked into the leader's sleeve.
         # total / per-asset caps use follower EXCHANGE truth (all DEX scopes), not the local ledger
         exposure_block = self._exposure_cap_block(fill, order_notional, value_px)
         if exposure_block:
@@ -7436,53 +7433,11 @@ class SenderGateway:
         exchange_net = fnum(exchange.get(coin_key), 0.0)
         manual_net = self.ledger.coin_net(coin_key) if self.ledger else 0.0
         sleeves = self._manual_sleeves_for_coin(coin_key)
-        live_sleeves = [(w, s) for w, s in sleeves if abs(fnum(s.get("signed_size"), 0.0)) > POSITION_EPSILON]
-
-        # ENTRY/ADD creates or increases this wallet's own sleeve and is matched
-        # by the resulting exchange order id. Shared-symbol ambiguity is a close
-        # ownership problem, not an entry permission problem. Blocking entries
-        # here caused valid copy-required leader entries to be missed whenever
-        # another wallet already had the same coin open.
-        tol = max(POSITION_EPSILON, 1e-9 * max(abs(manual_net), abs(exchange_net)))
-        unexplained = (abs(exchange_net) > abs(manual_net) + tol
-                       or (abs(exchange_net) > tol and manual_net * exchange_net < 0))
+        # Boss 10 Dec: external inventory is not a coin-level veto. Entry creates
+        # only this leader's sleeve; close permission comes only from that sleeve.
         if lifecycle in {"ENTRY", "ADD"}:
-            if unexplained:
-                # the engine could open here but never close (closes into an unexplained position are refused
-                # below), so each round trip would leave another position it can't close: no entries either
-                block = self._ownership_gate_block(
-                    intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
-                    f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; no new entries "
-                    "in this coin until it is reconciled on the exchange",
-                    manual_net, exchange_net,
-                )
-                block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
-                return False, block
             return True, {}
 
-        if abs(manual_net) > POSITION_EPSILON and abs(exchange_net) > POSITION_EPSILON and manual_net * exchange_net < 0:
-            return False, self._ownership_gate_block(
-                intent, "OWNERSHIP_GATE_SIGN_CONFLICT",
-                "manual ledger and exchange account net have opposite signs",
-                manual_net, exchange_net,
-            )
-        if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
-            # never close into a position the engine's own sleeves don't explain (another bot's or a person's,
-            # e.g. the mainnet leftovers): the exchange holding MORE than the sleeves' sum, or the other way
-            if unexplained:
-                block = self._ownership_gate_block(
-                    intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
-                    f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; not closing into "
-                    "a position the engine did not open; reconcile on the exchange",
-                    manual_net, exchange_net,
-                )
-                block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
-                self._hold_close_no_ownership(intent, "exchange position not explained by our sleeves")
-                return False, block
-        if len(live_sleeves) > 1:
-            # For EXIT/REDUCE: ownership is unambiguous — the leader_wallet identifies the
-            # sleeve to close. Fall through to the wallet-sleeve existence check below.
-            pass
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
             wallet = normalise_wallet(intent.fill.leader_wallet)
             sleeve = next((s for w, s in sleeves if w == wallet), None)
@@ -9350,7 +9305,10 @@ class SenderGateway:
         missed: Optional[Dict[str, Any]] = None
         if lifecycle in {"ENTRY", "ADD"} and bval(os.getenv("HL_LIVE_MISSED_ENTRY_RULE"), True):
             market_px = follower_px if LEADER_NETWORK == FOLLOWER_NETWORK else leader_mid(intent.fill.coin, use_cached=True)
-            missed = missed_entry_decision(intent.copy_side, fnum(intent.fill.price, 0.0), market_px, follower_px, bps)
+            # The header tolerance governs admission; marketable_bps only prices the IOC.
+            tolerance_bps = (self.cfg.max_close_adverse_diff_pct() * 100.0
+                             if "max_close_adverse_diff_pct" in self.cfg.global_controls else bps)
+            missed = missed_entry_decision(intent.copy_side, fnum(intent.fill.price, 0.0), market_px, follower_px, tolerance_bps)
             if not missed.get("ok"):
                 detail = (f"no fresh {LEADER_NETWORK} price for {intent.fill.coin} to compare with the leader's price "
                           f"{intent.fill.price}; intent_id={intent.intent_id}")
@@ -9363,7 +9321,7 @@ class SenderGateway:
             # Boss: a trade at the same price, better, or within tolerance executes at once however late it is;
             # only one beyond tolerance rests a limit at the leader's price (the 30 s stale cutoff is withdrawn)
             if missed["take"]:  # same, better or within tolerance: never pay beyond leader price + tolerance
-                base_px = min(follower_px, missed["desired_px"]) if intent.copy_side == "BUY" else max(follower_px, missed["desired_px"])
+                base_px = follower_px  # marketable at the current price, capped by header tolerance below
             else:  # moved too far: no chase, rest a limit at the leader's price
                 base_px, mult = missed["desired_px"], 1.0
         rest_now = missed is not None and not missed["take"]
@@ -9411,7 +9369,7 @@ class SenderGateway:
                     try:
                         if self.ledger:
                             sleeve = self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin))
-                            entry_price = fnum(sleeve.get("entry_price"), 0.0)
+                            entry_price = fnum(sleeve.get("avg_entry_px"), 0.0)
                             if entry_price > 0:
                                 # SELL close = closing long: profitable if mid > entry
                                 # BUY close = closing short: profitable if mid < entry
