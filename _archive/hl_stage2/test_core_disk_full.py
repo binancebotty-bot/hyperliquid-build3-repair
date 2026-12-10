@@ -160,8 +160,9 @@ class FakeExchange:
         self.calls = []
         self.response = response
 
-    def order(self, coin, is_buy, size, px, tif, reduce_only=False):
-        self.calls.append({"coin": coin, "is_buy": is_buy, "size": size, "px": px, "reduce_only": reduce_only})
+    def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+        self.calls.append({"coin": coin, "is_buy": is_buy, "size": size, "px": px,
+                           "reduce_only": reduce_only, "cloid": str(cloid or "")})
         if self.response is not None:
             return self.response
         return {"response": {"data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px),
@@ -177,6 +178,7 @@ def main() -> None:
     os.environ.pop("HL_LIVE_MOCK_SEND", None)          # the real send path, with a fake exchange
     import requests
     import HL_Live_Copy_Service_Core as c
+    c.LIVE_CONFIG_FILE = tmp / "live_config.json"
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
@@ -281,20 +283,21 @@ def main() -> None:
     check("B2_FAIL_CLOSED_STATUS_RETURNED", raised_b is None and status_b in
           {"SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", "AUDIT_WRITE_FAILED"},
           "raised=%r status=%r" % (raised_b, status_b))
-    # Extend to the FINAL status row: the pending row lands, the final row cannot be written.
+    # The initial and physical-attempt prepare rows land, then the terminal row cannot be written.
     c.ensure_csv_header(c.SEND_ATTEMPTS_CSV, c.SEND_ATTEMPT_FIELDS)
     fake_b3 = FakeExchange()
     s._get_exchange_client = lambda *_a, **_k: fake_b3
     it_b3 = intent(fid="b3")
     raised_b3, status_b3 = None, None
-    with Inject(c, {"send_attempts.csv"}, skip=1):   # 1st append ok (pending), 2nd fails (final row)
+    with Inject(c, {"send_attempts.csv"}, skip=2):   # both durable prepares land; the terminal append fails
         try:
             _sent_b3, status_b3 = s.send_if_allowed(it_b3)
         except BaseException as exc:  # noqa: BLE001
             raised_b3 = exc
     rows_b3 = [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r.get("intent_id") == it_b3.intent_id]
-    expect_cloid = c.generate_cloid(it_b3.intent_id)
-    pending_ok = len(rows_b3) == 1 and rows_b3[0].get("status") == "pending_send" and rows_b3[0].get("cloid") == expect_cloid
+    sent_cloid = fake_b3.calls[0]["cloid"] if fake_b3.calls else ""
+    pending_rows = [r for r in rows_b3 if r.get("status") == "pending_send"]
+    pending_ok = bool(sent_cloid) and any(r.get("cloid") == sent_cloid for r in pending_rows)
     print("OBSERVE::B3 exchange_calls=%d raised=%r status=%r rows_for_intent=%d" % (len(fake_b3.calls), raised_b3, status_b3, len(rows_b3)))
     check("B3_FINAL_ROW_WRITE_FAILURE_STILL_SENDS_THE_ORDER_ONCE_AND_KEEPS_IT_NAMED",
           len(fake_b3.calls) == 1 and pending_ok,
@@ -333,13 +336,12 @@ def main() -> None:
     check("C2A_THE_PRODUCTION_SEND_CALLER_CONTAINS_THE_LOST_RECONCILIATION_ROW",
           bool(re.search(r"try:\s*\n\s*sent, send_status = self\.sender\.send_if_allowed\(", src)),
           "no handler around the per-fill send_if_allowed call")
-    # A retry must reuse the same deterministic cloid (the exchange then rejects the duplicate) and the order
-    # must already be engine-owned, so no second physical order is placed for the same intent.
+    # Reconciliation failure does not erase the durable physical-attempt identity.
     cloids_c, oids_c = s._engine_owned_cloids_and_oids()
-    expect_cloid_c = c.generate_cloid(it_c.intent_id)
-    check("C3_THE_SENT_ORDER_IS_ENGINE_OWNED_AND_ITS_CLOID_IS_DETERMINISTIC",
-          expect_cloid_c in cloids_c and c.generate_cloid(it_c.intent_id) == expect_cloid_c,
-          "cloid=%s owned=%s" % (expect_cloid_c, expect_cloid_c in cloids_c))
+    sent_cloid_c = fake_c.calls[0]["cloid"] if fake_c.calls else ""
+    check("C3_THE_SENT_ORDER_IS_ENGINE_OWNED_BY_ITS_DURABLE_CLOID",
+          bool(sent_cloid_c) and sent_cloid_c in cloids_c and sent_cloid_c != c.generate_cloid(it_c.intent_id),
+          "cloid=%s owned=%s" % (sent_cloid_c, sent_cloid_c in cloids_c))
     st = c.build_live_integrity_status()
     counts = st.get("counts") or {}
     lost = {k: v for k, v in counts.items() if "audit_write" in k and v}

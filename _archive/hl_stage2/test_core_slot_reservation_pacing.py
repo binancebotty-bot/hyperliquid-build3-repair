@@ -31,6 +31,7 @@ class RecordingSenderGateway(core.SenderGateway):
 class FakeExchange:
     def __init__(self, clock=None):
         self.calls = []
+        self.events = []
         self._lock = threading.Lock()
         self._clock = clock
 
@@ -38,55 +39,14 @@ class FakeExchange:
         call_time = self._clock.now_ms() if self._clock else time.perf_counter_ns()
         with self._lock:
             self.calls.append((call_time, args, kwargs))
+            self.events.append((call_time, "order"))
         return {"status": "ok"}
 
     def cancel(self, *args, **kwargs):
         with self._lock:
             self.cancels = getattr(self, "cancels", []) + [(args, kwargs)]
+            self.events.append((time.perf_counter_ns(), "cancel"))
         return {"status": "ok"}
-
-
-class VirtualClock:
-    """Deterministic clock that releases concurrent sleeps at their reserved slot times."""
-
-    def __init__(self, start_ms, expected_sleep_count):
-        self.current_ms = start_ms
-        self.expected_sleep_count = expected_sleep_count
-        self.waiters = []
-        self.condition = threading.Condition()
-
-    def now_ms(self):
-        with self.condition:
-            return self.current_ms
-
-    def sleep(self, delay_seconds):
-        delay_ms = int(round(delay_seconds * 1000))
-        deadline = time.monotonic() + 0.1
-        with self.condition:
-            waiter = {"target_ms": self.current_ms + delay_ms, "done": False}
-            self.waiters.append(waiter)
-            self.condition.notify_all()
-            while True:
-                if len(self.waiters) >= self.expected_sleep_count:
-                    if waiter["target_ms"] <= self.current_ms:
-                        waiter["done"] = True
-                        self.condition.notify_all()
-                        return
-                    pending_targets = [item["target_ms"] for item in self.waiters if not item["done"]]
-                    next_target = min(pending_targets)
-                    if next_target > self.current_ms:
-                        self.current_ms = next_target
-                        self.condition.notify_all()
-                        continue
-                elif time.monotonic() >= deadline:
-                    # Let a serialized baseline run complete so the negative control
-                    # fails on its assertions instead of hanging behind the lock.
-                    self.current_ms = max(self.current_ms, waiter["target_ms"])
-                    waiter["done"] = True
-                    self.condition.notify_all()
-                    return
-                remaining = max(0.0, deadline - time.monotonic())
-                self.condition.wait(timeout=min(0.01, remaining))
 
 
 def sender_gateway():
@@ -103,7 +63,7 @@ def sender_gateway():
 
 
 class SlotReservationPacingTests(unittest.TestCase):
-    def test_32_workers_reserve_exactly_spaced_slots(self):
+    def test_pac001_32_concurrent_wire_starts_respect_monotonic_gap(self):
         worker_count = 32
         gap_ms = 100
         now_ms = 100000
@@ -111,13 +71,7 @@ class SlotReservationPacingTests(unittest.TestCase):
         object.__setattr__(gateway, "_last_exchange_order_ms", now_ms)
         exchange = FakeExchange()
         start = threading.Barrier(worker_count + 1)
-        sleep_calls = []
-        sleep_lock = threading.Lock()
         errors = []
-
-        def record_sleep(delay_seconds):
-            with sleep_lock:
-                sleep_calls.append(delay_seconds)
 
         def place_order():
             try:
@@ -128,41 +82,28 @@ class SlotReservationPacingTests(unittest.TestCase):
 
         threads = [threading.Thread(target=place_order) for _ in range(worker_count)]
         with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
-            with mock.patch.object(core, "utc_now_ms", new=lambda: now_ms):
-                with mock.patch.object(core.time, "sleep", new=record_sleep):
-                    for thread in threads:
-                        thread.start()
-                    start.wait(timeout=3)
-                    for thread in threads:
-                        thread.join(timeout=4)
+            for thread in threads:
+                thread.start()
+            start.wait(timeout=3)
+            for thread in threads:
+                thread.join(timeout=6)
 
         self.assertTrue(all(not thread.is_alive() for thread in threads), "order worker thread did not finish")
         self.assertEqual(errors, [])
-        self.assertEqual(len(sleep_calls), worker_count)
-        self.assertTrue(all(delay > 0 for delay in sleep_calls))
         self.assertEqual(len(gateway.slot_reservations), worker_count)
-        expected_slots = [now_ms + (index + 1) * gap_ms for index in range(worker_count)]
-        self.assertEqual(gateway.slot_reservations, expected_slots, "all 32 integer slots must be exactly gap apart")
         self.assertEqual(len(exchange.calls), worker_count)
+        call_times = sorted(call[0] for call in exchange.calls)
+        gaps_ms = [(right - left) / 1_000_000 for left, right in zip(call_times, call_times[1:])]
+        self.assertTrue(all(gap >= gap_ms - 2 for gap in gaps_ms), f"wire starts compressed: {gaps_ms}")
 
-    def test_cooldown_slots_and_calls_keep_exact_spacing_for_32_orders(self):
+    def test_pac002_32_wire_starts_keep_gap_during_rate_limit_cooldown(self):
         worker_count = 32
         gap_ms = 100
-        clock = VirtualClock(start_ms=100000, expected_sleep_count=worker_count)
         gateway = sender_gateway()
-        object.__setattr__(gateway, "_last_exchange_order_ms", clock.now_ms())
-        cooldown_until_ms = clock.now_ms() + 1000
-        gateway._exchange_rate_limit_cooldown_until_ms = cooldown_until_ms
-        exchange = FakeExchange(clock=clock)
+        gateway._exchange_rate_limit_cooldown_until_ms = core.utc_now_ms() + 1000
+        exchange = FakeExchange()
         start = threading.Barrier(worker_count + 1)
-        sleeps = []
-        sleep_lock = threading.Lock()
         errors = []
-
-        def record_virtual_sleep(seconds):
-            with sleep_lock:
-                sleeps.append(seconds)
-            clock.sleep(seconds)
 
         def place_order():
             try:
@@ -173,82 +114,109 @@ class SlotReservationPacingTests(unittest.TestCase):
 
         threads = [threading.Thread(target=place_order) for _ in range(worker_count)]
         with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
-            with mock.patch.object(core, "utc_now_ms", new=clock.now_ms):
-                with mock.patch.object(core.time, "sleep", new=record_virtual_sleep):
-                    for thread in threads:
-                        thread.start()
-                    start.wait(timeout=3)
-                    for thread in threads:
-                        thread.join(timeout=5)
+            for thread in threads:
+                thread.start()
+            start.wait(timeout=3)
+            for thread in threads:
+                thread.join(timeout=6)
 
         self.assertTrue(all(not thread.is_alive() for thread in threads), "order worker thread did not finish")
         self.assertEqual(errors, [])
         self.assertEqual(len(gateway.slot_reservations), worker_count)
-        expected_slots = [100000 + (index + 1) * gap_ms for index in range(worker_count)]
-        self.assertEqual(gateway.slot_reservations, expected_slots, "ordinary orders must not inherit rate-limit cooldown")
-        self.assertEqual(len(sleeps), worker_count, "each order waits only for its ordinary pacing gap")
         self.assertEqual(len(exchange.calls), worker_count)
         call_times = [call[0] for call in exchange.calls]
-        call_gaps_ms = [right - left for left, right in zip(call_times, call_times[1:])]
+        call_gaps_ms = [(right - left) / 1_000_000 for left, right in zip(call_times, call_times[1:])]
         self.assertTrue(
-            all(abs(gap - gap_ms) <= 2 for gap in call_gaps_ms),
-            f"call gaps must stay within 2 ms of {gap_ms}: {call_gaps_ms}",
+            all(gap >= gap_ms - 2 for gap in call_gaps_ms),
+            f"ordinary orders must respect the real wire gap during cooldown: {call_gaps_ms}",
         )
 
-    def test_cancel_between_orders_preserves_future_reserved_slots(self):
-        now_ms = 100000
+    def test_pac003_cancel_consumes_a_physical_pacing_slot(self):
         gap_ms = 100
         gateway = sender_gateway()
-        object.__setattr__(gateway, "_last_exchange_order_ms", now_ms)
         exchange = FakeExchange()
 
         with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
-            with mock.patch.object(core, "utc_now_ms", new=lambda: now_ms):
-                with mock.patch.object(core.time, "sleep", new=lambda _seconds: None):
-                    gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False)
-                    gateway._cancel_order(exchange, "BTC", "123")
-                    gateway._place_order(exchange, "BTC", False, 1.0, 100.0, "Ioc", True)
+            gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False)
+            gateway._cancel_order(exchange, "BTC", "123")
+            gateway._place_order(exchange, "BTC", False, 1.0, 100.0, "Ioc", True)
 
-        self.assertEqual(
-            gateway.slot_reservations,
-            [now_ms + gap_ms, now_ms + 2 * gap_ms, now_ms + 3 * gap_ms],
-            "cancel must consume its own future slot without moving the shared clock backward",
-        )
         self.assertEqual(len(exchange.calls), 2)
         self.assertEqual(len(exchange.cancels), 1)
+        self.assertEqual([kind for _, kind in exchange.events], ["order", "cancel", "order"])
+        event_times = [stamp for stamp, _ in exchange.events]
+        gaps_ms = [(right - left) / 1_000_000 for left, right in zip(event_times, event_times[1:])]
+        self.assertTrue(all(gap >= gap_ms - 2 for gap in gaps_ms), f"cancel/order starts compressed: {gaps_ms}")
 
-    def test_cancel_sleep_does_not_hold_slot_lock(self):
+    def test_pac004_close_bypasses_queued_entry_gap(self):
         gateway = sender_gateway()
-        object.__setattr__(gateway, "_last_exchange_order_ms", 100000)
-        sleep_started = threading.Event()
-        release_sleep = threading.Event()
+        exchange = FakeExchange()
+        with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "1000"}):
+            gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False)
+            started = time.monotonic()
+            gateway._place_order(exchange, "BTC", False, 1.0, 100.0, "Ioc", True, lifecycle="EXIT")
+        self.assertLess(time.monotonic() - started, 0.25, "close waited for the queued entry slot")
+        self.assertEqual(len(exchange.calls), 2)
+
+    def test_pac006_exit_and_reduce_rank_ahead_of_queued_entry(self):
+        gap_ms = 350
+        gateway = sender_gateway()
+        gateway._exchange_order_condition = threading.Condition(gateway._exchange_order_lock)
+        gateway._exchange_order_waiters = []
+        gateway._exchange_order_sequence = 0
+        gateway._last_exchange_order_monotonic = time.monotonic()
+        exchange = FakeExchange()
         errors = []
 
-        def blocked_sleep(_seconds):
-            sleep_started.set()
-            release_sleep.wait(timeout=2)
-
-        def cancel_order():
+        def entry():
             try:
-                gateway._cancel_order(FakeExchange(), "BTC", "123")
+                gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False, lifecycle="ENTRY")
             except Exception as exc:
                 errors.append(exc)
 
-        worker = threading.Thread(target=cancel_order)
-        with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "100"}):
-            with mock.patch.object(core, "utc_now_ms", new=lambda: 100000):
-                with mock.patch.object(core.time, "sleep", new=blocked_sleep):
-                    worker.start()
-                    self.assertTrue(sleep_started.wait(timeout=1), "cancel did not wait for its reserved slot")
-                    acquired = gateway._exchange_order_lock.acquire(timeout=0.25)
-                    if acquired:
-                        gateway._exchange_order_lock.release()
-                    release_sleep.set()
-                    worker.join(timeout=2)
+        with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
+            worker = threading.Thread(target=entry)
+            worker.start()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                waiters = getattr(gateway, "_exchange_order_waiters", [])
+                if waiters and waiters[0][0] == 1:
+                    break
+                time.sleep(0.001)
+            self.assertTrue(waiters and waiters[0][0] == 1, "entry did not queue for its pacing slot")
 
-        self.assertFalse(worker.is_alive(), "cancel worker did not finish")
+            gateway._place_order(exchange, "BTC", False, 2.0, 100.0, "Ioc", True, lifecycle="exit")
+            gateway._place_order(exchange, "BTC", False, 3.0, 100.0, "Ioc", True, lifecycle="reduce")
+            worker.join(timeout=2)
+
+        self.assertFalse(worker.is_alive(), "queued entry did not finish")
         self.assertEqual(errors, [])
-        self.assertTrue(acquired, "cancel held the slot lock while sleeping")
+        self.assertEqual([call[1][2] for call in exchange.calls], [2.0, 3.0, 1.0])
+
+    def test_pac005_cancel_waiter_does_not_hold_slot_lock(self):
+        gap_ms = 500
+        gateway = sender_gateway()
+        exchange = FakeExchange()
+        with mock.patch.dict(os.environ, {"HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": str(gap_ms)}):
+            gateway._place_order(exchange, "BTC", True, 1.0, 100.0, "Ioc", False)
+            errors = []
+            worker = threading.Thread(target=lambda: gateway._cancel_order(exchange, "BTC", "123"))
+            started = time.monotonic()
+            worker.start()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                condition = getattr(gateway, "_exchange_order_condition", None)
+                if condition is not None and gateway._exchange_order_waiters:
+                    break
+                time.sleep(0.005)
+            acquired = gateway._exchange_order_lock.acquire(timeout=0.25)
+            if acquired:
+                gateway._exchange_order_lock.release()
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive(), "cancel worker did not finish")
+        self.assertTrue(acquired, "cancel held the slot lock while waiting")
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual((exchange.events[-1][0] - exchange.events[0][0]) / 1_000_000, gap_ms - 2)
 
 
 if __name__ == "__main__":

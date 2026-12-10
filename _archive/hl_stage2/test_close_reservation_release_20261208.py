@@ -28,8 +28,8 @@ class ReservationRelease(unittest.TestCase):
         self.assertEqual(self.led.reserve_close(S, "i1", 5.0, 5.0), 5.0)
         self.assertEqual(self.led.reserve_close(S, "i2", 5.0, 0.0), 0.0)
         reloaded = core.ManualLedger(Path(self.tmp.name) / "ledger.json")
-        self.assertEqual(reloaded._close_reserved(), {})
-        self.assertEqual(self.led.reserve_close(S, "i3", 5.0, 5.0), 5.0, "a new sleeve must not inherit a dead reservation")
+        self.assertIn("i1", reloaded._close_reserved())
+        self.assertEqual(reloaded.reserve_close(S, "i3", 5.0, 5.0), 0.0, "a possibly live order still owns the close")
 
 
 if __name__ == "__main__":
