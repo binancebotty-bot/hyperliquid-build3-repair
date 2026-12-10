@@ -237,6 +237,39 @@ class SettleProducerTests(unittest.TestCase):
         self.gateway.__dict__["_close_recovery_thread"].join(10)
         self.assertNotIn("hold", self.ledger._close_reserved()["held"])
 
+    # --- integration review (PR #8 comment 7574053510) -------------------------------------------------
+    def test_reconciler_absence_without_no_fill_proof_keeps_reservation(self):
+        self.ledger.reserve_close("wallet|BTC", "att", 0.5, 1.0)
+        self.ledger._close_reserved()["att"]["attempts"] = [{"status": "ORDER_UNKNOWN", "cloid": "cloid-att"}]
+        core._XNET = FakeXnet(lambda payloads: [
+            {"ok": True, "data": {"status": "unknownOid"}} if p["type"] == "orderStatus" else {"ok": True, "data": []}
+            for p in payloads])
+        core._follower_dex_names = lambda: set()
+        self.gateway._reconcile_close_reservations("wallet|BTC")
+        self.assertIn("att", self.ledger._close_reserved())
+
+    def test_close_sizing_path_does_not_run_reconcile(self):
+        calls = []
+        self.gateway._reconcile_close_reservations = lambda sleeve, *a, **k: calls.append(sleeve)
+        intent = type("I", (), {"intent_id": "x", "sleeve_id": "wallet|BTC", "copy_side": "SELL"})()
+        self.gateway._cap_close_wire_size(intent, 1.0, None, owned=1.0)
+        self.assertEqual(calls, [])
+
+    def test_background_pass_reads_rotated_segments(self):
+        import csv
+        self.hold("rotated-held", 0.5)
+        rotated = core.SEND_ATTEMPTS_CSV.parent / "send_attempts.20261209.1.csv"
+        with rotated.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=core.SEND_ATTEMPT_FIELDS)
+            w.writeheader()
+            w.writerow({**{f: "" for f in core.SEND_ATTEMPT_FIELDS}, "intent_id": "rotated-held",
+                        "created_at_ms": "1", "cloid": "cloid-rot", "status": "ORDER_SENT"})
+        self.write_send("current-only", cloid="cloid-cur", created_ms=2)
+        core._XNET = FakeXnet(order_response("filled", "1", "0.6"))
+        result = self.gateway.recover_held_close_reservations_full_history(limit=8)
+        self.assertEqual(result["resolved"], 1)
+        self.assertEqual(result["no_evidence"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
