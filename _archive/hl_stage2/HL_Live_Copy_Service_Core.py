@@ -7735,6 +7735,14 @@ class SenderGateway:
                 notes=f"{detail}; the close continues through fresh close-to-target sizing",
             )
             return wire_size, None
+        if row.get("reservation_id") and getattr(self, "ledger", None) is not None and outcome:
+            # Cancel confirmed AND fills proven: the unfilled remainder is no longer live, so its reservation is released.
+            # With fills unreadable the reservation stays held (never released on a guess).
+            try:
+                self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=0.0)
+            except Exception as exc:
+                log_error("standing_close_filled_size", exc)
         with self._resting_lock:
             live = self._standing_closes.get(intent.sleeve_id)
             if live is not None and str(live.get("oid")) == oid:
