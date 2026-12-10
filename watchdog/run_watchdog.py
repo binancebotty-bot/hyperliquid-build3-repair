@@ -72,6 +72,33 @@ def _read_reconciliation(audit_dir):
         return []
 
 
+BANNER_STATE_FILE = "banner_red_state.json"  # written by the engine: the banner's red items, atomically, with a timestamp
+BANNER_MAX_AGE = dt.timedelta(seconds=90)
+BANNER_CLOCK_SKEW = dt.timedelta(seconds=5)
+
+
+def read_banner_alerts(audit_dir, now):
+    """Alerts for the engine banner's red items. Fails loud: missing, unreadable, malformed, future-stamped or stale
+    banner state is itself a red alert, so a silent writer can never look like a green banner."""
+    try:
+        data = json.loads((audit_dir / BANNER_STATE_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ["banner state file missing"]
+    except (OSError, ValueError):
+        return ["banner state file unreadable"]
+    if not isinstance(data, dict) or not isinstance(data.get("red"), list):
+        return ["banner state file malformed"]
+    try:
+        written = dt.datetime.fromtimestamp(float(data["written_at_ms"]) / 1000, dt.timezone.utc)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return ["banner state file has no readable timestamp"]
+    if written - now > BANNER_CLOCK_SKEW:
+        return ["banner state file timestamp is in the future"]
+    if now - written > BANNER_MAX_AGE:
+        return ["banner state file stale"]
+    return [f"banner red: {str(item.get('text') or 'unnamed item')}" for item in data["red"] if isinstance(item, dict)]
+
+
 def _read_confirmed_faults(audit_dir):
     try:
         faults = json.loads((audit_dir / "watchdog_notifications.json").read_text(encoding="utf-8")).get("confirmed_faults")
@@ -143,7 +170,7 @@ def write_once(audit_dir, now, env_file=None, alert_sender=None):
         env_names=set(),
         required_env=set(),
         now=now,
-    ) + env
+    ) + env + read_banner_alerts(audit_dir, now)
     tmp = audit_dir / "watchdog_status.json.tmp"
     tmp.write_text(json.dumps(build_status(alerts, now)), encoding="utf-8")
     os.replace(tmp, audit_dir / "watchdog_status.json")
