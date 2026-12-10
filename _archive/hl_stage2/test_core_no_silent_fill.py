@@ -44,6 +44,8 @@ Prints RESULT:: lines and TOTAL=/FAILED=, exit 0/1. No network, no orders, no re
 from __future__ import annotations
 
 import math
+import json as _json
+import time as _time
 import os
 import sys
 import tempfile
@@ -85,6 +87,9 @@ def p90(values):
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="hotbench_"))
+    # a live cycle always has a fresh validated follower stamp; seed one (fail-closed gate)
+    with open(os.path.join(str(tmp), 'copy_poll_state.json'), 'w') as _f:
+        _json.dump({'last_copy_poll_ms': int(_time.time() * 1000), 'last_exchange_snapshot_refresh_ms': int(_time.time() * 1000)}, _f)
     os.environ.update({
         "HL_LIVE_AUDIT_DIR": str(tmp),
         "HL_LEADER_NETWORK": "mainnet",       # cross-network: the send path prices against the leader market
