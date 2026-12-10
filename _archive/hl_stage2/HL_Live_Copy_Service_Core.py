@@ -3588,7 +3588,7 @@ def _safe_marker_name(value: str) -> str:
 
 _INFLIGHT_CLAIMS: set = set()  # copy fill ids this process is applying right now
 _INFLIGHT_CLAIM_TOKENS: Dict[str, str] = {}
-_INFLIGHT_CLAIM_OWNERS: Dict[str, int] = {}
+_INFLIGHT_CLAIM_OWNERS: Dict[str, int] = {}  # copy fill id -> thread ident of the claimant
 _INFLIGHT_CLAIMS_LOCK = threading.Lock()
 
 
@@ -3673,9 +3673,11 @@ def commit_copy_fill_process_marker(copy_fill_id: str, owner_token: Optional[str
         finally:
             os.close(fd)
         with _INFLIGHT_CLAIMS_LOCK:
-            _INFLIGHT_CLAIMS.discard(copy_fill_id)
-            _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
-            _INFLIGHT_CLAIM_OWNERS.pop(copy_fill_id, None)
+            # release only this claimant's own token: a sibling's live claim on the same fill stays in flight
+            if _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "") in ("", expected_token):
+                _INFLIGHT_CLAIMS.discard(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
+                _INFLIGHT_CLAIM_OWNERS.pop(copy_fill_id, None)
         return True
     except Exception as exc:
         log_error("commit_copy_fill_process_marker", exc)
@@ -11100,24 +11102,30 @@ class CopyFillMatcher:
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
         retry_claim = False
-        owns_claim = False
+        result = False
         try:
             with prof("send_lock:copy_fill_apply"):
                 result = self._match_and_apply(copy_fill, intents_by_id)
         except CopyFillClaimRetry:
             retry_claim = True
-            result = False
-        finally:  # whatever happened, this process is no longer working on the claim
+        finally:  # only the claim this thread holds is finished or released here; a live sibling's claim is untouched
+            me = threading.get_ident()
             with _INFLIGHT_CLAIMS_LOCK:
-                owns_claim = _INFLIGHT_CLAIM_OWNERS.get(copy_id) == threading.get_ident()
-                if owns_claim:
+                my_token = _INFLIGHT_CLAIM_TOKENS.get(copy_id, "") if _INFLIGHT_CLAIM_OWNERS.get(copy_id) == me else ""
+                sibling_holds = bool(_INFLIGHT_CLAIM_TOKENS.get(copy_id)) and not my_token
+                if my_token:
                     _INFLIGHT_CLAIMS.discard(copy_id)
-        if result:
-            commit_copy_fill_process_marker(copy_id)
-        elif owns_claim:
+                    if not result:  # failed or raised: nothing was applied, so the claim is released for a replay
+                        _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                        _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        if result and my_token:
+            commit_copy_fill_process_marker(copy_id, my_token)
             with _INFLIGHT_CLAIMS_LOCK:
-                _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
-                _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+                if _INFLIGHT_CLAIM_TOKENS.get(copy_id) == my_token:
+                    _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                    _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        elif result and not sibling_holds:
+            commit_copy_fill_process_marker(copy_id)  # applied with no claim in flight: record it as done
         if retry_claim:
             cb = self.__dict__.get("on_retry")
             if cb is not None:
