@@ -1,0 +1,60 @@
+"""Review finding (12-10, CRITICAL): a leader fill that fails to parse was dropped silently (parse_fill returned None) and the
+poll cursor could move past it. A malformed fill must raise a CRITICAL alert and force integrity RED. It must never be a
+silent drop. A well-formed fill still parses and raises nothing."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_TMP = Path(tempfile.mkdtemp(prefix="malformed_fill_"))
+os.environ.update({
+    "HL_LIVE_AUDIT_DIR": str(_TMP), "HL_LIVE_ENV_FILE": "/nonexistent",
+    "HL_LIVE_CONFIG_FILE": str(_TMP / "live_config.json"), "HL_LIVE_WS_ENABLED": "0",
+})
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _test_isolation  # noqa: F401,E402
+import HL_Live_Copy_Service_Core as c  # noqa: E402
+
+W = "0x" + "a" * 40
+
+
+def good_raw(**over):
+    raw = {"user": W, "coin": "BTC", "side": "B", "px": "100.0", "sz": "1.5", "time": c.utc_now_ms(), "hash": "0xabc", "tid": 7}
+    raw.update(over)
+    return raw
+
+
+class MalformedFillIsLoud(unittest.TestCase):
+    def setUp(self):
+        c._MALFORMED_LEADER_FILLS.clear()
+
+    def test_blank_coin_raises_critical_and_is_recorded(self):
+        fill = c.LeaderFillIngestor.parse_fill(W, good_raw(coin=""), "POLL")
+        self.assertIsNone(fill)
+        self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1, "blank-coin fill was dropped without a CRITICAL record")
+
+    def test_zero_size_raises_critical(self):
+        self.assertIsNone(c.LeaderFillIngestor.parse_fill(W, good_raw(sz="0"), "POLL"))
+        self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1)
+
+    def test_malformed_fill_forces_integrity_red(self):
+        c.LeaderFillIngestor.parse_fill(W, good_raw(coin=""), "POLL")
+        st = c.build_live_integrity_status()
+        self.assertEqual(st.get("status"), "RED", st)
+        self.assertTrue(any("MALFORMED" in str(r) for r in st.get("reasons", [])), st.get("reasons"))
+
+    def test_well_formed_fill_parses_and_raises_nothing(self):
+        fill = c.LeaderFillIngestor.parse_fill(W, good_raw(), "POLL")
+        self.assertIsNotNone(fill)
+        self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 0)
+
+    def test_same_malformed_fill_seen_twice_is_one_alert(self):
+        raw = good_raw(coin="")
+        c.LeaderFillIngestor.parse_fill(W, raw, "POLL")
+        c.LeaderFillIngestor.parse_fill(W, raw, "POLL")  # the poll window is read again next cycle
+        self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

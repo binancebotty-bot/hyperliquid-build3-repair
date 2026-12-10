@@ -220,6 +220,22 @@ _DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
 _DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
 _DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
 _BLOCKED_FILL_ALERTED: set = set()
+# Leader fills that failed to parse (blank coin, non-positive price or size, unparseable). Each is CRITICAL and forces
+# integrity RED; a malformed fill is never a silent drop. Keyed by a digest of the raw row so a re-read is one alert.
+_MALFORMED_LEADER_FILLS: set = set()
+
+
+def _record_malformed_leader_fill(wallet: Any, raw: Any, source: Any, reason: str) -> None:
+    try:
+        digest = hashlib.sha1(repr(sorted(dict(raw).items()) if isinstance(raw, dict) else raw).encode("utf-8", "replace")).hexdigest()[:16]
+    except Exception:
+        digest = "unhashable"
+    key = f"{wallet}|{source}|{digest}"
+    if key not in _MALFORMED_LEADER_FILLS:
+        _MALFORMED_LEADER_FILLS.add(key)
+        print(f"CRITICAL: MALFORMED_LEADER_FILL {reason} wallet={wallet} source={source}; not copied, integrity RED", file=sys.stderr)
+
+
 _UNREADABLE_COPY_ALERT_PENDING: set = set()  # coins copied with an unreadable 24h notional; alert row written on the send  # (coin, decision) faults already alerted; cleared by any non-blocked send
 DAY_NOTIONAL_TTL_MS = 3_600_000
 BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
@@ -3304,6 +3320,10 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; leader copies go through with a CRITICAL alert")
     if unreadable_notional_coins:
         risk = "RED"  # an unreadable notional is never green
+    if _MALFORMED_LEADER_FILLS:
+        risk = "RED"
+        reasons.append(f"MALFORMED_LEADER_FILL: {len(_MALFORMED_LEADER_FILLS)} leader fill(s) could not be parsed; "
+                       "CRITICAL, not copied")
     _critical_rows = critical_alert_rows(recon, now, missed_terminal_window_ms)
     if _critical_rows:
         risk = "RED"
@@ -11282,6 +11302,7 @@ class LeaderFillIngestor:
                 return None
             coin = str(raw.get("coin") or "").upper().strip()
             if not coin:
+                _record_malformed_leader_fill(w, raw, source, "blank coin")
                 return None
             raw_side = str(raw.get("side") or raw.get("dir") or "").lower()
             side = "BUY" if raw_side in {"b", "buy", "open long", "close short"} or "long" in raw_side and "short" not in raw_side else "SELL"
@@ -11290,11 +11311,13 @@ class LeaderFillIngestor:
             ts = int(fnum(raw.get("time", raw.get("timestamp_ms", raw.get("timestamp"))), utc_now_ms()))
             ws_received = int(fnum(raw.get("ws_received_ms", raw.get("_ws_received_ms")), 0))
             if price <= 0 or size <= 0:
+                _record_malformed_leader_fill(w, raw, source, "non-positive price or size")
                 return None
             fid = LeaderFillIngestor.stable_leader_fill_id(w, raw)
             return LeaderFill(fid, w, coin, side, price, size, ts, source, ws_received, dict(raw))
         except Exception as exc:
             log_error("parse_leader_fill", exc)
+            _record_malformed_leader_fill(wallet, raw, source, f"unparseable ({type(exc).__name__})")
             return None
 
     def read_from_csv(self, source_csv: Path, wallets: Iterable[str], since_ms: int = 0) -> List[LeaderFill]:
