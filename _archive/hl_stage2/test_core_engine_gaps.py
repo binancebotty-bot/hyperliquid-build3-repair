@@ -122,7 +122,8 @@ def main() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
             self.calls.append({"size": size, "px": px, "tif": tif["limit"]["tif"], "reduce_only": reduce_only})
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [{"resting": {"oid": 7}}]}}}
 
@@ -130,7 +131,15 @@ def main() -> None:
     gw.ledger.sleeve(LEADER, "BTC")["signed_size"] = 2.0
     used = []
     real_place = gw._place_order
-    gw._place_order = lambda *a, **k: used.append(a[5]) or real_place(*a, **k)
+    _rets = []
+    def _spy(*a, **k):
+        used.append(a[5])
+        try:
+            r = real_place(*a, **k)
+        except BaseException as _e:
+            _rets.append(repr(_e)); raise
+        _rets.append(r); return r
+    gw._place_order = _spy
     config()
     intent = c.IntentBuilder(c.ConfigManager(), gw.ledger).build(fill("SELL", start=1.0))  # leader flat: the close is provable
     fake = FakeExchange()
@@ -138,9 +147,10 @@ def main() -> None:
     gw.cfg.master_switch_now = lambda: True
     gw.cfg.send_mode_now = lambda: "ON"  # TRIAGE: _place_order gates on send_mode_now, not master_switch_now
     # sending on: a standing close is never placed while it is off (run 4)
-    gw._queue_exit_recovery_if_needed(fake, "BTC", intent, 99.0, 2.0, {}, "could not immediately match")
+    # sz_dec passed: without it the close is sized as "unknown" and goes reduce-only; the normal path is not-reduce-only.
+    gw._queue_exit_recovery_if_needed(fake, "BTC", intent, 99.0, 2.0, {}, "could not immediately match", sz_dec=0)
     check("O2_EXIT_RECOVERY_GOES_THROUGH_THE_ONE_SITE",
-          used == ["Gtc"] and fake.calls == [{"size": 2.0, "px": 99.0, "tif": "Gtc", "reduce_only": True}], f"{used} {fake.calls}")
+          used == ["Gtc"] and fake.calls == [{"size": 2.0, "px": 99.0, "tif": "Gtc", "reduce_only": False}], f"{used} {fake.calls}")
 
     # ---- D: daily loss limit --------------------------------------------------------------
     pnl = {"rows": None, "reads": 0}
