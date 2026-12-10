@@ -1,4 +1,8 @@
-"""Regression coverage for held close settlement recovery."""
+"""Regression coverage for held close settlement recovery.
+
+Evidence rows are written by the real producer (SenderGateway.append_send_attempt) into a temp
+send_attempts.csv, and read back by the real bounded tail reader. Only the exchange boundary (_XNET) is faked.
+"""
 from __future__ import annotations
 
 import os
@@ -16,15 +20,62 @@ sys.path.insert(0, str(HERE))
 import HL_Live_Copy_Service_Core as core  # noqa: E402
 
 
+class FakeXnet:
+    """Exchange boundary: returns canned responses, one per payload."""
+
+    def __init__(self, responses=None, seen=None):
+        self.responses = responses
+        self.seen = seen if seen is not None else []
+
+    def post_many(self, _fetcher, payloads, *_args):
+        self.seen.extend(payloads)
+        if self.responses is not None:
+            return self.responses(payloads)
+        return [{"ok": True, "data": []} for _ in payloads]
+
+
+def order_response(status, orig_sz, sz):
+    order = {"status": status}
+    if orig_sz is not None:
+        order["origSz"] = orig_sz
+    if sz is not None:
+        order["sz"] = sz
+    return lambda payloads: [{"ok": True, "data": {"order": {"order": order}}} for _ in payloads]
+
+
 class SettleProducerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="settle_producers_")
-        self.ledger = core.ManualLedger(Path(self.tmp.name) / "ledger.json")
+        root = Path(self.tmp.name)
+        self.ledger = core.ManualLedger(root / "ledger.json")
         self.gateway = object.__new__(core.SenderGateway)
         self.gateway.ledger = self.ledger
+        self.writer = object.__new__(core.AuditLogWriter)
+        self._old_sa_csv = core.SEND_ATTEMPTS_CSV
+        self._old_xnet = core._XNET
+        self._old_dexes = core._follower_dex_names
+        self._old_tail = os.environ.get("HL_LIVE_INTEGRITY_TAIL_BYTES")
+        core.SEND_ATTEMPTS_CSV = root / "send_attempts.csv"
 
     def tearDown(self):
+        core.SEND_ATTEMPTS_CSV = self._old_sa_csv
+        core._XNET = self._old_xnet
+        core._follower_dex_names = self._old_dexes
+        if self._old_tail is None:
+            os.environ.pop("HL_LIVE_INTEGRITY_TAIL_BYTES", None)
+        else:
+            os.environ["HL_LIVE_INTEGRITY_TAIL_BYTES"] = self._old_tail
         self.tmp.cleanup()
+
+    # --- real evidence producer -------------------------------------------------
+    def write_send(self, intent_id, cloid="", oid="", created_ms=1):
+        row = {"intent_id": intent_id, "created_at_ms": str(created_ms), "exchange_order_id": oid,
+               "cloid": cloid, "status": "ORDER_SENT", "terminal_state": "ORDER_SENT"}
+        core.AuditLogWriter.append_send_attempt(self.writer, row)  # the real send-attempt producer
+
+    def hold(self, intent_id, size=0.5):
+        self.ledger.reserve_close("wallet|BTC", intent_id, size, 1.0)
+        self.ledger.settle_close(intent_id, hold=True)
 
     def test_same_intent_reserve_does_not_replace_held_row(self):
         self.assertEqual(self.ledger.reserve_close("wallet|BTC", "same", 1.0, 1.0), 1.0)
@@ -38,121 +89,95 @@ class SettleProducerTests(unittest.TestCase):
 
     def test_order_status_accepts_cloid_lookup(self):
         seen = []
-
-        class FakeXnet:
-            def post_many(self, _fetcher, payloads, *_args):
-                seen.extend(payloads)
-                return [{"ok": True, "data": {"order": {"order": {
-                    "status": "open", "origSz": "1", "sz": "1"
-                }}}}]
-
-        old_xnet = core._XNET
-        core._XNET = FakeXnet()
-        try:
-            result = self.gateway._close_reservation_order_status("0x" + "a" * 32)
-        finally:
-            core._XNET = old_xnet
-
+        core._XNET = FakeXnet(order_response("open", "1", "1"), seen)
+        result = self.gateway._close_reservation_order_status("0x" + "a" * 32)
         self.assertEqual(seen[0]["oid"], "0x" + "a" * 32)
         self.assertEqual(result["state"], "open")
 
     def test_open_order_absence_does_not_prove_no_fill(self):
-        old_xnet = core._XNET
-        old_dexes = core._follower_dex_names
-
-        class FakeXnet:
-            def post_many(self, _fetcher, payloads, *_args):
-                return [{"ok": True, "data": []} for _ in payloads]
-
         core._XNET = FakeXnet()
         core._follower_dex_names = lambda: set()
-        try:
-            result = self.gateway._close_order_absence_all_scopes("42")
-        finally:
-            core._XNET = old_xnet
-            core._follower_dex_names = old_dexes
-
+        result = self.gateway._close_order_absence_all_scopes("42")
         self.assertEqual(result["state"], "absent")
         self.assertNotIn("no_fill_proved", result)
 
     def test_held_reservation_recovery_respects_batch_limit(self):
         for i in range(5):
-            intent_id = f"held-{i}"
-            self.ledger.reserve_close("wallet|BTC", intent_id, 0.2, 1.0)
-            self.ledger.settle_close(intent_id, hold=True)
+            self.hold(f"held-{i}", 0.2)
+            self.write_send(f"held-{i}", cloid=f"cloid-{i}", created_ms=i + 1)
         seen = []
-        self.gateway._close_reservation_order_status = lambda oid="", cloid="": seen.append(oid or cloid) or {
-            "state": "open", "filled_size": 0.0
-        }
-        old_reader = core.read_csv_tail_rows
-        core.read_csv_tail_rows = lambda _path, _tail: [
-            {"intent_id": f"held-{i}", "created_at_ms": str(i + 1),
-             "exchange_order_id": "", "cloid": f"cloid-{i}"}
-            for i in range(5)
-        ]
-        try:
-            result = self.gateway.recover_held_close_reservations(limit=2)
-        finally:
-            core.read_csv_tail_rows = old_reader
-
+        core._XNET = FakeXnet(order_response("open", "1", "1"), seen)
+        result = self.gateway.recover_held_close_reservations(limit=2)
         self.assertEqual(result["attempted"], 2)
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(seen, ["cloid-0", "cloid-1"])
+        self.assertEqual([p["oid"] for p in seen], ["cloid-0", "cloid-1"])
 
     def test_duplicate_no_send_preserves_original_held_reservation(self):
-        self.ledger.reserve_close("wallet|BTC", "held", 0.5, 1.0)
-        self.ledger.settle_close("held", hold=True)
+        self.hold("held", 0.5)
         owner = type("Owner", (), {"ledger": self.ledger})()
         wrapped = core._settles_close_reservation(
             lambda *_args: (False, "SEND_NOT_ATTEMPTED", {"exchange_called": False})
         )
-
         wrapped(owner, type("Intent", (), {"intent_id": "held"})())
-
         self.assertTrue(self.ledger._close_reserved()["held"]["hold"])
         self.assertEqual(self.ledger.reserve_close("wallet|BTC", "next", 1.0, 1.0), 0.5)
 
-    def test_legacy_no_oid_row_outside_tail_recovers_by_cloid(self):
-        self.ledger.reserve_close("wallet|BTC", "legacy-held", 0.5, 1.0)
-        self.ledger.settle_close("legacy-held", hold=True)
+    def test_legacy_no_id_row_outside_tail_is_not_full_scanned(self):
+        # A held reservation whose only send row (no OID, no cloid) has rotated out of the bounded tail.
+        # Recovery must not read the whole retained history before send; the reservation stays held.
+        self.hold("legacy-held", 0.5)
+        self.write_send("legacy-held", created_ms=1)
+        for i in range(40):
+            self.write_send(f"filler-{i}", cloid=f"f-{i}", created_ms=i + 2)
+        os.environ["HL_LIVE_INTEGRITY_TAIL_BYTES"] = "600"
         seen = []
-        self.gateway._close_reservation_order_status = lambda oid="", cloid="": seen.append((oid, cloid)) or {
-            "state": "absent", "filled_size": 0.0, "no_fill_proved": True
-        }
-        old_tail_reader = core.read_csv_tail_rows
-        old_full_reader = core.read_csv_rows
-        core.read_csv_tail_rows = lambda *_args: []
-        core.read_csv_rows = lambda _path: [
-            {"intent_id": "legacy-held", "created_at_ms": "1", "exchange_order_id": "", "cloid": "legacy-cloid"},
-            {"intent_id": "legacy-held", "created_at_ms": "2", "exchange_order_id": "", "cloid": ""},
-        ]
+        core._XNET = FakeXnet(order_response("open", "1", "1"), seen)
+        full_reads = []
+        old_full = core.read_csv_rows
+        core.read_csv_rows = lambda path: full_reads.append(path) or old_full(path)
         try:
-            result = self.gateway.recover_held_close_reservations(limit=1)
+            result = self.gateway.recover_held_close_reservations(limit=8)
         finally:
-            core.read_csv_tail_rows = old_tail_reader
-            core.read_csv_rows = old_full_reader
-
-        self.assertEqual(result, {"attempted": 1, "resolved": 1})
-        self.assertEqual(seen, [("", "legacy-cloid")])
-        self.assertNotIn("legacy-held", self.ledger._close_reserved())
+            core.read_csv_rows = old_full
+        self.assertEqual(full_reads, [])
+        self.assertEqual(result, {"attempted": 0, "resolved": 0})
+        self.assertEqual(seen, [])
+        self.assertTrue(self.ledger._close_reserved()["legacy-held"]["hold"])
 
     def test_absence_without_terminal_proof_keeps_held_reservation(self):
-        self.ledger.reserve_close("wallet|BTC", "held", 0.5, 1.0)
-        self.ledger.settle_close("held", hold=True)
-        self.gateway._close_reservation_order_status = lambda _oid="", _cloid="": {
-            "state": "absent", "filled_size": 0.0
-        }
-        old_reader = core.read_csv_tail_rows
-        core.read_csv_tail_rows = lambda _path, _tail: [
-            {"intent_id": "held", "created_at_ms": "1", "exchange_order_id": "", "cloid": "cloid-held"}
-        ]
-        try:
-            result = self.gateway.recover_held_close_reservations(limit=1)
-        finally:
-            core.read_csv_tail_rows = old_reader
-
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        core._XNET = FakeXnet(order_response("unknownoid", None, None))
+        core._follower_dex_names = lambda: set()
+        result = self.gateway.recover_held_close_reservations(limit=1)
         self.assertEqual(result, {"attempted": 1, "resolved": 0})
         self.assertTrue(self.ledger._close_reserved()["held"]["hold"])
+
+    # --- invalid numeric evidence must never release a reservation -------------
+    def test_non_numeric_terminal_size_keeps_reservation(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        core._XNET = FakeXnet(order_response("canceled", "bogus", "0"))
+        result = self.gateway.recover_held_close_reservations(limit=1)
+        self.assertEqual(result, {"attempted": 1, "resolved": 0})
+        self.assertTrue(self.ledger._close_reserved()["held"]["hold"])
+
+    def test_non_finite_open_size_keeps_reservation(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        core._XNET = FakeXnet(order_response("open", "nan", "1"))
+        with self.assertRaises(RuntimeError):
+            self.gateway._close_reservation_order_status("", "cloid-held")
+        result = self.gateway.recover_held_close_reservations(limit=1)
+        self.assertEqual(result["resolved"], 0)
+        self.assertTrue(self.ledger._close_reserved()["held"]["hold"])
+
+    def test_valid_filled_order_still_releases_fill(self):
+        self.hold("held", 0.5)
+        self.write_send("held", cloid="cloid-held", created_ms=1)
+        core._XNET = FakeXnet(order_response("filled", "1", "0.6"))
+        result = self.gateway.recover_held_close_reservations(limit=1)
+        self.assertEqual(result, {"attempted": 1, "resolved": 1})
+        self.assertNotIn("hold", self.ledger._close_reserved().get("held", {}))
 
 
 if __name__ == "__main__":

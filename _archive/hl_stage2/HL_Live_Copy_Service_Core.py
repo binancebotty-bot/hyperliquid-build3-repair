@@ -894,6 +894,20 @@ def fnum(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _strict_size(value: Any) -> float:
+    """A finite, non-negative size from exchange evidence. Anything else raises, so it can never release a reservation
+    (fnum() would silently turn garbage into 0, which reads as 'no fill')."""
+    if value is None or isinstance(value, bool) or not str(value).strip():
+        raise RuntimeError("close order size evidence missing")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("close order size evidence not numeric") from exc
+    if not math.isfinite(out) or out < 0:
+        raise RuntimeError("close order size evidence not finite or negative")
+    return out
+
+
 def _leader_flat_proven(fill) -> bool:
     """True only when the fill itself carries proof that the leader is flat after it."""
     raw = fill.raw or {}
@@ -6789,14 +6803,14 @@ class SenderGateway:
         if order_state in {"unknownoid", "unknown oid"}:
             return self._close_order_absence_all_scopes(oid, cloid)
         if order_state in {"open", "resting"}:
-            orig_size = abs(fnum(order.get("origSz"), 0.0))
-            remaining = abs(fnum(order.get("sz"), 0.0))
+            orig_size = _strict_size(order.get("origSz"))
+            remaining = _strict_size(order.get("sz"))
             return {"state": "open", "filled_size": max(0.0, orig_size - remaining)}
         if order_state in {"filled", "canceled", "cancelled", "triggered", "margin canceled"}:
             if order.get("origSz") is None or order.get("sz") is None:
                 raise RuntimeError("close order status lacks fill-size fields")
-            orig_size = abs(fnum(order.get("origSz"), 0.0))
-            remaining = abs(fnum(order.get("sz"), 0.0))
+            orig_size = _strict_size(order.get("origSz"))
+            remaining = _strict_size(order.get("sz"))
             filled = max(0.0, orig_size - remaining)
             return {
                 "state": "filled" if order_state == "filled" else "absent",
@@ -6852,19 +6866,8 @@ class SenderGateway:
                 if isinstance(row, dict) and row.get("hold")]
         if not held:
             return {"attempted": 0, "resolved": 0}
-        if any(not (str(row.get("exchange_order_id") or "").strip()
-                    or str(row.get("cloid") or "").strip()) for _, row in held):
-            try:
-                for row in read_csv_rows(SEND_ATTEMPTS_CSV):
-                    intent_id = str(row.get("intent_id") or "").strip()
-                    if not intent_id or not (str(row.get("exchange_order_id") or "").strip()
-                                             or str(row.get("cloid") or "").strip()):
-                        continue
-                    prior = latest.get(intent_id)
-                    if prior is None or fnum(row.get("created_at_ms"), 0) >= fnum(prior.get("created_at_ms"), 0):
-                        latest[intent_id] = row
-            except Exception as exc:
-                log_error("close_reservation_recovery_history_read", exc)
+        # Held rows whose only send evidence has rotated out of the bounded tail stay held (fail closed). A full-file
+        # scan here would block the send path, so it is never done.
         held.sort(key=lambda item: (int(fnum(item[1].get("recovery_attempts"), 0)),
                                    int(fnum(item[1].get("ts_ms"), 0)), item[0]))
         cap = min(32, max(0, int(fnum(limit, 8))))
@@ -6880,7 +6883,7 @@ class SenderGateway:
             attempted += 1
             try:
                 status = self._close_reservation_order_status(oid, cloid)
-                filled = max(0.0, fnum(status.get("filled_size"), 0.0))
+                filled = _strict_size(status.get("filled_size"))  # invalid evidence raises: the reservation stays held
                 if (status.get("state") == "filled" and filled > POSITION_EPSILON
                         or status.get("state") == "absent" and status.get("no_fill_proved")):
                     self.ledger.settle_close(intent_id, final_size=filled)
