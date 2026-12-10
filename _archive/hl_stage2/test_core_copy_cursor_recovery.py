@@ -21,7 +21,7 @@ def check(name, cond, detail=""):
 
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="copycursor_"))
-    cfg_path = Path(os.environ["HL_LIVE_CONFIG_FILE"])
+    cfg_path = Path(os.environ.get("HL_LIVE_CONFIG_FILE") or (tmp / "live_config.json"))  # standalone run: own config file
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     config = {"auto_send_enabled": False, "global_controls": {}, "wallets": {}}
     cfg_path.write_text(json.dumps(config), encoding="utf-8")

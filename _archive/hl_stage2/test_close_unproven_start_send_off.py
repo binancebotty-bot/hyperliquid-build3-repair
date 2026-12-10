@@ -46,6 +46,7 @@ def main() -> None:
     ledger = c.ManualLedger(path=tmp / "led.json")
     sleeve = ledger.sleeve(A, "BTC")
     sleeve.update({"signed_size": 10.0, "direction": "LONG", "position_id": "p", "opened_by_intent_id": "i"})
+    ledger._recompute_net(ledger.data)  # keep the whole-coin net consistent with the sleeve (as in the O2 fix)
     builder = c.IntentBuilder(cfg, ledger)
     fill = c.LeaderFill("unproven-close", A, "BTC", "SELL", 100.0, 2.0, c.utc_now_ms(), "TEST", 0, {"dir": "Close Long"})
     intent = builder.build(fill)

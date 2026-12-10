@@ -204,9 +204,8 @@ gw1b = make_gateway(fake1b, ledger1b)
 intent1b = make_intent("EXIT", "SELL", 0.001, wallet_pos_before=1.0, coin_net_before=1.0, reduce_only_intended=True)
 ok1b, status1b, result1b, calls1b = send_via_send_real(gw1b, intent1b)
 
-# This wallet has a recorded owned sleeve; aggregate flatness does not veto its close.
-check("J2_1D_FLAT_NET_OWNED_CLOSE_IS_SENT", ok1b and len(calls1b) == 1
-      and abs(calls1b[0]["size"] - 0.001) < 1e-12 and not calls1b[0]["reduce_only"],
+# Ruling (12-10 18:02Z): exchange flat AND whole-coin ledger flat means nothing is sent, even with a recorded owned sleeve.
+check("J2_1D_FLAT_NET_OWNED_CLOSE_IS_REFUSED", (not ok1b) and len(calls1b) == 0,
       f"ok={ok1b}, status={status1b}, calls={calls1b}")
 
 
