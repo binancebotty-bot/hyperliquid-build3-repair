@@ -344,7 +344,7 @@ def main() -> None:
         retry_release.wait(2.0)
         retry_finished.set()
         return [{"oid": "801"}]
-    gb.retry_pending_withdrawals = blocked_retry
+    gb.retry_pending_withdrawal = lambda kind, key: blocked_retry()  # per-order contract (10 Dec)
     def on_retried(rows):
         callback_rows.extend(rows)
         callback_threads.append(threading.get_ident())
@@ -355,7 +355,7 @@ def main() -> None:
     duplicate_not_started = callable(queue_retry) and not queue_retry()
     returned_while_running = scheduled and entered and not retry_finished.is_set() and duplicate_not_started
     retry_release.set()
-    retry_thread = getattr(gb, "_pending_withdrawal_retry_thread", None)
+    retry_thread = next(iter(gb._retry_workers.values()), None)
     if retry_thread is not None:
         retry_thread.join(3.0)
     check("D7_PENDING_WITHDRAWAL_RETRY_QUEUED_IN_BACKGROUND",

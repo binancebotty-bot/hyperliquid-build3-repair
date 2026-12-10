@@ -5317,7 +5317,7 @@ class SenderGateway:
         self._suppress_unknown_asset_persist: bool = False
         self._exchange_order_lock = threading.Lock()
         self._pending_withdrawal_retry_lock = threading.Lock()
-        self._pending_withdrawal_retry_thread: Optional[threading.Thread] = None
+        self._retry_workers: Dict[Tuple[str, str], threading.Thread] = {}  # one background retry per pending order
         self.sender_key_invalid: str = ""  # set by a definite exchange rejection of the signing key; stops all sending
         self._resting_entries: Dict[str, Dict[str, Any]] = load_json(RESTING_ENTRY_ORDERS_FILE, {}) or {}
         for _row in self._resting_entries.values():
@@ -5976,17 +5976,34 @@ class SenderGateway:
                 # an aged reduce-only close is only pulled when its replacement can be sent at once
                 if why == "older than the maximum age" and row.get("reduce_only") and not self.cfg.master_switch_now():
                     continue
+                # claim the order under the lock with the final check: a leader close or the send path that lands
+                # now sees the claim and does not cancel the same order a second time
                 with self._resting_lock:
                     live = self._standing_closes.get(sleeve_id)
                     if (live is None or str(live.get("oid")) != str(row.get("oid"))
-                            or live.get("withdraw_pending")):
+                            or live.get("withdraw_pending") or live.get("withdrawing")):
                         continue
-                exchange, sdk_coin = self._exchange_client_for_coin(coin)
-                response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
+                    live["withdrawing"] = True
+                    atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                try:
+                    exchange, sdk_coin = self._exchange_client_for_coin(coin)
+                    response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
+                except Exception:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    raise
                 statuses = (response or {}).get("response", {}).get("data", {}).get("statuses", []) if isinstance(response, dict) else []
                 first = statuses[0] if statuses else None
                 gone = first == "success" or (isinstance(first, dict) and re.search(r"already canceled|filled|never placed", str(first.get("error", "")), re.I))
                 if not gone:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                     log_error("standing_close_guard_cancel", RuntimeError(json.dumps(response, default=str)[:300]))
                     continue  # still working: checked again next round
                 requeue_age_close = why == "older than the maximum age" and bool(row.get("reduce_only"))
@@ -5995,6 +6012,12 @@ class SenderGateway:
                         live = self._standing_closes.get(sleeve_id)
                         if live is not None and str(live.get("oid")) == str(row.get("oid")):
                             self._standing_closes.pop(sleeve_id, None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                else:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
                             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                 cancelled += 1
                 self.audit.append_reconciliation(
@@ -6102,7 +6125,7 @@ class SenderGateway:
                 oid = str(row.get("oid") or "")
                 if dex in read_ok:
                     live["exchange_open_confirmed"] = bool(oid and oid in open_oids)
-                    if (not live.get("withdraw_pending") and not live["exchange_open_confirmed"]
+                    if (not live.get("withdraw_pending") and not live.get("withdrawing") and not live["exchange_open_confirmed"]
                             and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
                         self._standing_closes.pop(sleeve_id, None)
                 else:
@@ -6174,10 +6197,20 @@ class SenderGateway:
         with self._resting_lock:
             seen = (wallet, key, fill.side)
             self._leader_side_seen_ms[seen] = max(self._leader_side_seen_ms.get(seen, 0), ts)
-            rows = self._claim_rows([r for r in self._resting_entries.values()
-                                     if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
-                                     and r.get("side") != fill.side
-                                     and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts])
+            matching = [r for r in self._resting_entries.values()
+                        if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
+                        and r.get("side") != fill.side
+                        and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts]
+            marked = False
+            for r in matching:
+                if r.get("withdrawing") and not r.get("withdraw_pending"):
+                    # held by another path: the marker makes that path's failure (or the retry) cancel it too
+                    r["withdraw_pending"] = f"leader {fill.side} {fill.size} @ {fill.price} reduces that position"
+                    r["withdraw_label"] = "RESTING_ENTRY_CANCELLED_LEADER_REDUCED"
+                    marked = True
+            if marked:
+                atomic_write_json(RESTING_ENTRY_ORDERS_FILE, dict(self._resting_entries))
+            rows = self._claim_rows(matching)
             # 12-08 ruling: a VERIFIED leader close resolves the sleeve's standing close, even if our send is blocked
             standing = self._claim_verified_standing_closes(wallet, key, fill, ts)
         withdrawn = (self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position",
@@ -6237,10 +6270,11 @@ class SenderGateway:
         except Exception as exc:
             log_error("report_preserved_standing_close", exc)
 
-    def _withdraw_standing_closes(self, claimed: List[Dict[str, Any]], fill: Optional[LeaderFill]) -> None:
+    def _withdraw_standing_closes(self, claimed: List[Dict[str, Any]], fill: Optional[LeaderFill]) -> List[Dict[str, Any]]:
         """Cancel each verified standing close. Removed from the registry only once the exchange confirms it is gone
         (cancelled or already filled). A partial fill during the cancel is reported as an owed remainder, never sent.
         A failed cancel is kept registered, unclaimed, and reported."""
+        gone_rows: List[Dict[str, Any]] = []
         for row in claimed:
             sleeve_id, oid = str(row.pop("sleeve_id")), str(row.get("oid"))
             gone, error, outcome = False, "", ""
@@ -6286,56 +6320,80 @@ class SenderGateway:
                 if fill is not None:
                     self._report_preserved_standing_close(sleeve_id, row, fill,
                                                           f"partial fill {filled} during cancel; owed remainder for review")
+                else:
+                    self.audit.append_reconciliation(
+                        "LEADER_CLOSE", "STANDING_CLOSE_PARTIAL_DURING_RETRY", leader_wallet=str(row.get("wallet") or ""),
+                        leader_fill_id=str(row.get("withdraw_pending_fill_id") or ""), intent_id=str(row.get("intent_id") or ""),
+                        coin=str(row.get("coin") or ""), exchange_order_id=oid, action="OWED_REMAINDER_FOR_REVIEW",
+                        terminal_state="STANDING_CLOSE_PARTIAL_DURING_RETRY",
+                        notes=f"sleeve {sleeve_id}: partial fill {filled} during a retried cancel")
             if gone:
+                gone_rows.append({**row, "withdraw_outcome": outcome})
                 self.audit.append_reconciliation(
                     "LEADER_CLOSE", outcome, leader_wallet=str(row.get("wallet") or ""),
                     leader_fill_id=str((fill.leader_fill_id if fill is not None else row.get("withdraw_pending_fill_id")) or ""),
                     intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""),
                     exchange_order_id=oid, action="STANDING_CLOSE_TERMINAL",
                     terminal_state=outcome, notes=f"sleeve {sleeve_id}: exchange confirmed gone")
+        return gone_rows
+
+    def _pending_withdrawal_keys(self) -> List[Tuple[str, str]]:
+        """Each order with a durable withdraw_pending marker: ("resting", oid) or ("standing", sleeve_id)."""
+        with self._resting_lock:
+            keys = [("resting", str(oid)) for oid, r in self._resting_entries.items() if r.get("withdraw_pending")]
+            keys += [("standing", str(sid)) for sid, r in self._standing_closes.items() if r.get("withdraw_pending")]
+        return keys
+
+    def retry_pending_withdrawal(self, kind: str, key: str) -> List[Dict[str, Any]]:
+        """Retry ONE pending withdrawal and claim it first, so no other path cancels the same order at the same time.
+        Returns the rows confirmed gone (resting limits and standing closes), so their fills can be owned."""
+        if kind == "resting":
+            with self._resting_lock:
+                live = self._resting_entries.get(key)
+                rows = self._claim_rows([live]) if live is not None and live.get("withdraw_pending") else []
+            if not rows:
+                return []
+            label = str(rows[0].get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED")
+            return self._withdraw_rows(rows, f"retry of a failed withdrawal ({rows[0].get('withdraw_pending')})", "", label)
+        with self._resting_lock:
+            live = self._standing_closes.get(key)
+            if live is None or not live.get("withdraw_pending") or live.get("withdrawing"):
+                return []
+            live["withdrawing"] = True
+            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            row = {**dict(live), "sleeve_id": key}
+        return self._withdraw_standing_closes([row], None)
 
     def retry_pending_withdrawals(self) -> List[Dict[str, Any]]:
-        """Each cycle: retry failed entry and verified standing-close withdrawals."""
-        with self._resting_lock:
-            rows = self._claim_rows([r for r in self._resting_entries.values() if r.get("withdraw_pending")])
+        """Synchronous retry of every pending withdrawal, one order at a time. Used where no background is wanted."""
         withdrawn: List[Dict[str, Any]] = []
-        for label in sorted({str(r.get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED") for r in rows}):
-            same = [r for r in rows if str(r.get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED") == label]
-            withdrawn += self._withdraw_rows(same, f"retry of a failed withdrawal ({same[0].get('withdraw_pending')})", "", label)
-        with self._resting_lock:
-            standing = []
-            for sid, live in self._standing_closes.items():
-                if live.get("withdraw_pending") and not live.get("withdrawing"):
-                    live["withdrawing"] = True
-                    standing.append({**dict(live), "sleeve_id": sid})
-            if standing:
-                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
-        if standing:
-            self._withdraw_standing_closes(standing, None)
+        for kind, key in self._pending_withdrawal_keys():
+            withdrawn += self.retry_pending_withdrawal(kind, key)
         return withdrawn
 
     def queue_pending_withdrawal_retry(self, on_withdrawn: Optional[Callable[[List[Dict[str, Any]]], None]] = None) -> bool:
-        """Retry pending withdrawals off-cycle; only one retry worker may run at a time."""
+        """Off-cycle and per order: each pending withdrawal runs on its own background thread, and an order whose retry
+        is still running is not started again. Returns at once, so a blocked cancel holds only its own order."""
+        started = False
         with self._pending_withdrawal_retry_lock:
-            if self._pending_withdrawal_retry_thread is not None and self._pending_withdrawal_retry_thread.is_alive():
-                return False
-            with self._resting_lock:
-                if not (any(r.get("withdraw_pending") for r in self._resting_entries.values())
-                        or any(r.get("withdraw_pending") for r in self._standing_closes.values())):
-                    return False
+            self._retry_workers = {k: t for k, t in self._retry_workers.items() if t.is_alive()}
+            for kind, key in self._pending_withdrawal_keys():
+                if (kind, key) in self._retry_workers:
+                    continue
 
-            def run() -> None:
-                try:
-                    withdrawn = self.retry_pending_withdrawals()
-                    if withdrawn and on_withdrawn is not None:
-                        on_withdrawn(withdrawn)
-                except Exception as exc:
-                    log_error("retry_pending_withdrawals", exc)
+                def run(kind: str = kind, key: str = key) -> None:
+                    try:
+                        withdrawn = self.retry_pending_withdrawal(kind, key)
+                        if withdrawn and on_withdrawn is not None:
+                            on_withdrawn(withdrawn)
+                    except Exception as exc:
+                        log_error("retry_pending_withdrawal", exc)
 
-            worker = threading.Thread(target=run, name="pending-withdrawal-retry", daemon=True)
-            self._pending_withdrawal_retry_thread = worker
-            worker.start()
-            return True
+                worker = threading.Thread(target=run, name=f"pending-withdrawal-{kind}-{key[:16]}", daemon=True)
+                self._retry_workers[(kind, key)] = worker
+                worker.start()
+                started = True
+        return started
 
     def _claim_rows(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Under _resting_lock: mark rows as being withdrawn so no other path cancels the same limit at the same
