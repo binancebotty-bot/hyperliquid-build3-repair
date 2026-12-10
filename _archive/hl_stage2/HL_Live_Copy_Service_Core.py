@@ -9147,24 +9147,6 @@ class SenderGateway:
         timing = self._base_timing(intent)
         timing["ownership_gate_started_ms"] = utc_now_ms()
         gate_ok, gate_block = self._pre_send_ownership_gate(intent)
-        lag_statuses = {"OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION", "OWNERSHIP_GATE_SIGN_CONFLICT"}
-        if not gate_ok and gate_block.get("status") in lag_statuses:
-            # often only the ledger (copy poll) or the exchange snapshot lagging the other by a few seconds: bring
-            # both up to date and look again; only a mismatch that survives fresh records is a real one
-            deadline = time.monotonic() + max(0.0, fnum(os.getenv("HL_LIVE_UNEXPLAINED_WAIT_SEC"), 6.0))
-            refreshes = 0
-            while not gate_ok and gate_block.get("status") in lag_statuses and time.monotonic() < deadline:
-                if self.truth_refresh is not None and refreshes < 3:
-                    refreshes += 1
-                    try:
-                        self.truth_refresh()
-                    except Exception as exc:
-                        log_error("ownership_gate_truth_refresh", exc)
-                else:
-                    time.sleep(0.5)
-                gate_ok, gate_block = self._pre_send_ownership_gate(intent)
-                if not gate_ok and gate_block.get("status") in lag_statuses and time.monotonic() < deadline:
-                    time.sleep(0.5)
         timing["ownership_gate_finished_ms"] = utc_now_ms()
         if not gate_ok:
             gate_block["timing"] = timing
