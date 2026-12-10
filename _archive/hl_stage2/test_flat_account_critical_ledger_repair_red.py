@@ -16,6 +16,12 @@ os.environ.update({
     "HL_LIVE_CLOSE_MAX_ATTEMPTS": "3",
 })
 sys.path.insert(0, str(HERE))
+# Positive "no fills recorded" marker: a missing fills file is UNKNOWN ownership (owed kept), so tests that expect a
+# confirmed-zero ownership write an explicit header-only live_fills.csv into the audit dir first.
+_fills_dir = os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "append_only")
+os.makedirs(_fills_dir, exist_ok=True)
+with open(os.path.join(_fills_dir, "live_fills.csv"), "w", encoding="utf-8") as _fh:
+    _fh.write("leader_wallet,coin,side,fill_size,source\n")
 import HL_Live_Copy_Service_Core as c
 
 c.HLAccount = type("StubAccount", (), {"from_key": staticmethod(lambda key: object())})

@@ -1,5 +1,5 @@
 """Exit-recovery remainder (ledger may lag the part-fill): Boss 30 Nov 12:50Z, line 9 (final). The close sends the owned
-size, not clamped to the exchange net, not reduce-only; a readable flat net sends nothing. The remainder passed in is already
+size, not clamped to the exchange net, not reduce-only; aggregate flatness does not veto owned remainder. The remainder passed in is already
 net of the part that filled, so it is the owned size. Unless the exchange itself requires reduce-only (dust / cannot size).
 Owned size without fill evidence is capped at the sleeve (Boss 14:19Z: never close more than we opened).
 Run from _archive/hl_stage2: python -u test_close_lag_no_clamp.py   (also runs under pytest)"""
@@ -50,7 +50,7 @@ check("LAG_CLOSE_WITHIN_NET_SENDS_OWNED_NOT_REDUCE_ONLY", r == (False, 1.0, ""),
 r = plan("SELL", 10, 10, 4, min_ok=lambda s: False)
 check("LAG_CLOSE_NO_TRIM_NOT_REDUCE_ONLY", r == (False, 1.0, ""), str(r))
 r = plan("SELL", 10, 10, 0.0)
-check("LAG_READABLE_FLAT_SENDS_NOTHING", r[1] == 0.0 and r[0] is False, str(r))
+check("LAG_READABLE_FLAT_SENDS_PROVEN_OWNED_REMAINDER", r == (False, 1.0, ""), str(r))
 r = plan("SELL", 3, 3, 5)
 check("LAG_SMALLER_REMAINDER_SENDS_REMAINDER", r == (False, 1.0, ""), str(r))
 r = plan("SELL", 10, 10, 4, filled=True)

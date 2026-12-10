@@ -13,6 +13,12 @@ os.environ.update({
     "HL_LIVE_PREWARM_SDK_CLIENT": "0", "HL_LIVE_HOT_SEND_WORKERS": "1", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0",
     "HL_LIVE_MISSED_ENTRY_RULE": "1", "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64,
 })
+# Positive "no fills recorded" marker: a missing fills file is UNKNOWN ownership (owed kept), so tests that expect a
+# confirmed-zero ownership write an explicit header-only live_fills.csv into the audit dir first.
+_fills_dir = os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "append_only")
+os.makedirs(_fills_dir, exist_ok=True)
+with open(os.path.join(_fills_dir, "live_fills.csv"), "w", encoding="utf-8") as _fh:
+    _fh.write("leader_wallet,coin,side,fill_size,source\n")
 import HL_Live_Copy_Service_Core as c
 
 R = []

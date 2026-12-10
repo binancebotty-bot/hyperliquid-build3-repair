@@ -81,19 +81,19 @@ check("SHORT_MIRROR_SHARED_SENDS_OWNED_SIZE", r == (False, 12.0, ""), str(r))
 st["net"] += r[1]
 check("SHORT_MIRROR_SHARED_EXCHANGE_ENDS_AT_OTHER_SLEEVE", abs(st["net"] - 2.0) < 1e-9, str(st["net"]))
 
-# 6) readable flat net sends nothing, sole or shared
+# 6) aggregate flatness does not veto an owned close, sole or shared
 gw, led, st = world({A: 12.0}, 0.0)
 r = send(gw, "SELL", 12)
-check("READABLE_FLAT_SENDS_NOTHING", r[1] == 0.0 and r[2], str(r))
+check("READABLE_FLAT_SENDS_OWNED_SIZE", r == (False, 12.0, ""), str(r))
 gw, led, st = world({A: 12.0, D: -2.0}, 0.0)
 r = send(gw, "SELL", 12)
-check("READABLE_FLAT_SHARED_SENDS_NOTHING", r[1] == 0.0 and r[2], str(r))
+check("READABLE_FLAT_SHARED_SENDS_OWNED_SIZE", r == (False, 12.0, ""), str(r))
 
-# 7) a residual with the exchange flat is held, and the repair clears it
+# 7) aggregate flatness does not turn an owned residual into held owed work
 gw, led, st = world({A: 2.0}, 0.0)
 r = send(gw, "SELL", 2)
-rep = gw._repair_ledger_if_exchange_flat(it("SELL", 2), "residual")
-check("RESIDUAL_HELD_THEN_REPAIRED", r[1] == 0.0 and abs(ours(led)) < 1e-9 and bool(rep), f"{r} ledger={ours(led)}")
+check("FLAT_NET_RESIDUAL_SENDS_OWNED_CLOSE_WITHOUT_OWED", r == (False, 2.0, "") and gw.owed.get(A, "BTC") is None,
+      f"{r} owed={gw.owed.get(A, 'BTC')}")
 
 # 8) shared coin but the LEDGER does not match the EXCHANGE: exchange +10, ledger sum -8 (our 12, other -20).
 #    Boss 30 Nov 12:38Z ruling (4): a mismatch only alerts. The owned 12 goes out NOT reduce-only, and the exchange ends at -2.
