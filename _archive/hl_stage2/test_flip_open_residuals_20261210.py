@@ -98,7 +98,11 @@ class SettlementGatesReadiness(unittest.TestCase):
         self.assertIn("res-open-intent", h._held_entries)
 
     def test_settled_close_is_ready(self):
-        led, builder = world(0.0)  # the close was booked: the pre-flip SHORT side is gone
+        # 10 Dec ruling: a missing reservation is NOT settlement proof. The close must carry a durable settlement record
+        # for its own intent (reserved, then booked in full) AND the sleeve must have left the pre-flip SHORT side.
+        led, builder = world(0.0)
+        led.reserve_close("sleeve-settle", "close-intent", 1.0, 1.0)
+        led.settle_close("close-intent", booked=1.0)
         h, calls, _alerts = make_holder(TMP / "settled.json", led, builder)
         h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()

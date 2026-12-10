@@ -4601,6 +4601,15 @@ class ManualLedger:
             self._reserved = raw if isinstance(raw, dict) else {}
         return self._reserved
 
+    def _close_settled_records(self) -> Dict[str, Dict[str, Any]]:
+        """Closes whose reservation was resolved by the exchange answer (booked in full, or final with nothing more to fill),
+        by intent id. Durable and positive: a missing reservation alone is never proof of settlement (10 Dec ruling)."""
+        if not hasattr(self, "_settled"):
+            self._settled_path = self.path.with_name(self.path.stem + ".close_settled.json")
+            raw = load_json(self._settled_path, {})
+            self._settled = raw if isinstance(raw, dict) else {}
+        return self._settled
+
     def release_close_for_remainder(self, intent_id: str) -> None:
         """A part-filled IOC close is terminal (an IOC never rests), so its reservation is no longer live on the exchange.
         Its remainder is re-reserved on its own: the reservation is dropped here so the remainder is not blocked by the
@@ -4685,6 +4694,9 @@ class ManualLedger:
                 row["size"] = min(row["size"], final_size)
             if row["size"] - row["booked"] <= POSITION_EPSILON:
                 res.pop(intent_id, None)
+                settled = self._close_settled_records()
+                settled[intent_id] = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
+                atomic_write_json(self._settled_path, settled)
             atomic_write_json(self._reserve_path, res)
 
     def record_close_attempt(self, intent_id: str, attempt_id: str, cloid: str, size: float) -> None:
@@ -14299,8 +14311,8 @@ class LiveCopyCore:
                     pre = 0
         if pre not in (1, -1):
             return False
-        # Proof per closing intent: the flip's own close must have left the reservation book (booked or released). A
-        # sleeve that happens to have crossed the sign is not enough on its own.
+        # Proof per closing intent: the flip's own close must be off the reservation book AND have a durable settlement
+        # record from its own exchange answer. A missing reservation alone, or a sleeve that crossed the sign, is not proof.
         close_id = ""
         for part in str(intent.notes or "").split(";"):
             if part.startswith("flip_close="):
@@ -14310,6 +14322,8 @@ class LiveCopyCore:
         try:
             if close_id in self.ledger._close_reserved():
                 return False
+            if close_id not in self.ledger._close_settled_records():
+                return False  # no positive settlement record for this closing intent: fail closed
         except Exception as exc:
             log_error("flip_close_settled_reservations", exc)
             return False
