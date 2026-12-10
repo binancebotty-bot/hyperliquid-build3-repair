@@ -1,0 +1,126 @@
+"""Sender identity is the wallet address only; new wallets get an enable time; owned closes stay ungated.
+
+Each check reads the archived app/core source so it runs without a server, a network or credentials.
+"""
+
+import ast
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Copy_App_SSOT.py"
+CORE_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
+WALLET_A = "0x" + "a" * 40
+WALLET_B = "0x" + "b" * 40
+
+
+def _tree(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8-sig"))
+
+
+def _function(tree: ast.Module, name: str) -> ast.FunctionDef:
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def _endpoint(tree: ast.Module, name: str) -> ast.AsyncFunctionDef:
+    return next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+
+
+def _calls_in(node: ast.AST) -> List[str]:
+    out = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            f = sub.func
+            out.append(f.id if isinstance(f, ast.Name) else getattr(f, "attr", ""))
+    return out
+
+
+def _load(names: List[str], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    tree = _tree(APP_SOURCE)
+    body = [_function(tree, n) for n in names]
+    ns: Dict[str, Any] = {"Any": Any, "Dict": Dict, "List": List, "Optional": Optional,
+                          "USER_WALLET": "0x" + "c" * 40,
+                          "parse_bool": lambda v: str(v).strip().lower() in {"1", "true", "yes", "y", "on"},
+                          "fnum": lambda v, d=0: float(v) if v is not None else d,
+                          "ENGINE_IGNORED_WALLET_KEYS": (), "_SENDER_ALIAS_MAX_LEN": 32}
+    ns.update(extra or {})
+    for n in names:  # helper constants the functions need are copied in by the caller via extra
+        pass
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(APP_SOURCE), "exec"), ns)
+    return ns
+
+
+class SenderIdentityTest(unittest.TestCase):
+    def test_alias_that_is_a_wallet_address_is_rejected(self):
+        ns = _load(["_validate_sender_alias"])
+        with self.assertRaisesRegex(ValueError, "SENDER_ALIAS_IS_IDENTITY"):
+            ns["_validate_sender_alias"]("0x" + "d" * 40, {"wallets": {}}, WALLET_B)
+
+    def test_alias_equal_to_a_tracked_wallet_address_is_rejected_in_any_case(self):
+        ns = _load(["_validate_sender_alias"])
+        config = {"wallets": {WALLET_A: {"mode": "LIVE"}}}
+        with self.assertRaisesRegex(ValueError, "SENDER_ALIAS_IS_IDENTITY"):
+            ns["_validate_sender_alias"](WALLET_A.upper().replace("0X", "0x"), config, WALLET_B)
+
+    def test_plain_label_is_accepted_and_blank_means_no_alias(self):
+        ns = _load(["_validate_sender_alias"])
+        self.assertEqual(ns["_validate_sender_alias"]("desk-a", {"wallets": {}}, WALLET_B), "desk-a")
+        self.assertEqual(ns["_validate_sender_alias"]("", {"wallets": {}}, WALLET_B), "")
+
+    def test_invalid_label_shapes_fail_closed(self):
+        ns = _load(["_validate_sender_alias"])
+        for bad in ("desk a", "../x", "x" * 40, "desk/a"):
+            with self.subTest(alias=bad), self.assertRaisesRegex(ValueError, "SENDER_ALIAS_INVALID"):
+                ns["_validate_sender_alias"](bad, {"wallets": {}}, WALLET_B)
+
+    def test_add_and_set_wallet_endpoints_validate_the_alias(self):
+        tree = _tree(APP_SOURCE)
+        for endpoint in ("add_live_config_wallet", "set_live_config_wallet"):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn("_validate_sender_alias", _calls_in(_endpoint(tree, endpoint)))
+
+    def test_alias_uniqueness_is_case_insensitive(self):
+        ns = _load(["_enforce_sender_alias_uniqueness"])
+        with self.assertRaisesRegex(ValueError, "DUPLICATE_SENDER_ALIAS"):
+            ns["_enforce_sender_alias_uniqueness"]({"wallets": {
+                WALLET_A: {"sender_alias": "Desk-A"}, WALLET_B: {"sender_alias": "desk-a"}}})
+
+
+class NewWalletEligibilityTest(unittest.TestCase):
+    def test_newly_added_eligible_wallet_gets_an_enable_time(self):
+        ns = _load(["normalize_live_wallet_config", "_normalise_live_wallet_payload", "_eligible_now", "_stamp_enable_transition"])
+        new = ns["_normalise_live_wallet_payload"]({"mode": "LIVE", "sender_alias": "desk-a"}, {})
+        stamped = ns["_stamp_enable_transition"]({}, new, 1_700_000_000_000)
+        self.assertEqual(stamped["enabled_at_ms"], 1_700_000_000_000)
+        self.assertTrue(ns["normalize_live_wallet_config"](WALLET_B, stamped)["service_eligible"])
+
+    def test_wallet_that_stays_eligible_keeps_its_original_enable_time(self):
+        ns = _load(["normalize_live_wallet_config", "_normalise_live_wallet_payload", "_eligible_now", "_stamp_enable_transition"])
+        old = {"mode": "LIVE", "enabled": True, "sender_alias": "desk-a", "enabled_at_ms": 5}
+        new = ns["_normalise_live_wallet_payload"]({"mode": "LIVE", "sender_alias": "desk-a"}, old)
+        self.assertEqual(ns["_stamp_enable_transition"](old, new, 999)["enabled_at_ms"], 5)
+
+    def test_endpoints_stamp_the_enable_time_on_write(self):
+        tree = _tree(APP_SOURCE)
+        for endpoint in ("add_live_config_wallet", "set_live_config_wallet", "set_live_config_mode"):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn("_stamp_enable_transition", _calls_in(_endpoint(tree, endpoint)))
+
+
+class OwnedCloseRetentionTest(unittest.TestCase):
+    def test_owned_close_is_written_as_an_intent_before_the_admission_gate(self):
+        tree = _tree(CORE_SOURCE)
+        proc = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == "_process_leader_fill_inner")
+        calls = [(c.lineno, c) for c in ast.walk(proc) if isinstance(c, ast.Call)]
+        append_lines = [ln for ln, c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "append_order_intent"]
+        gate_lines = [ln for ln, c in calls if isinstance(c.func, ast.Name) and c.func.id == "_wallet_admission_holds_intent"]
+        self.assertTrue(append_lines and gate_lines)
+        self.assertLess(min(append_lines), min(gate_lines),
+                        "an owned close must be durably recorded before any admission hold can apply")
+
+
+if __name__ == "__main__":
+    unittest.main()
