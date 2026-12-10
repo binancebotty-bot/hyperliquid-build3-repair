@@ -93,7 +93,7 @@ class CloseFaultTest(Base):
             "placed_ms": c.utc_now_ms() - int(age_s * 1000), "intent_id": "exit-1"}
         return s, rows
 
-    def test_h8_stale_close_escalates_once_and_blocks_add(self):
+    def test_h8_stale_close_escalates_once_and_allows_add(self):
         s, rows = self.sender_with_close(500)
         self.assertEqual(s.escalate_stale_closes(), 1)
         self.assertEqual(s.escalate_stale_closes(), 0)  # once only
@@ -101,7 +101,7 @@ class CloseFaultTest(Base):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0][2]["terminal_state"], "MANUAL_REVIEW")
         self.assertTrue(alerts[0][2]["notes"].startswith("severity=CRITICAL;"))
-        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER)), (False, "ADD_BLOCKED_CLOSE_FAULT"))
+        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER)), (True, "MOCK_ORDER_SENT"))
 
     def test_h9_young_close_neither_escalates_nor_blocks_and_other_coin_unaffected(self):
         s, rows = self.sender_with_close(5)
@@ -114,9 +114,9 @@ class CloseFaultTest(Base):
         s, _ = self.sender_with_close(500)
         self.assertEqual(self.send(s, make_intent(side="BUY", lifecycle="EXIT", before=-3.0, wallet=OTHER)), (True, "MOCK_ORDER_SENT"))
 
-    def test_h10_close_gone_releases_block(self):
+    def test_h10_stale_close_and_gone_close_both_allow_add(self):
         s, _ = self.sender_with_close(500)
-        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER))[1], "ADD_BLOCKED_CLOSE_FAULT")
+        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER))[1], "MOCK_ORDER_SENT")
         s._standing_closes.clear()
         self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER)), (True, "MOCK_ORDER_SENT"))
 
@@ -125,10 +125,9 @@ class CloseFaultTest(Base):
         s.escalate_stale_closes()
         self.assertEqual(len([r for r in rows if r[0] == "AUDIT"]), 1)
 
-    def test_negative_control_without_escalation_add_is_sent(self):
+    def test_stale_close_does_not_block_new_entry(self):
         s, _ = self.sender_with_close(500)
-        s._close_fault_block = lambda _i: ""
-        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0, wallet=OTHER)), (True, "MOCK_ORDER_SENT"))
+        self.assertEqual(self.send(s, make_intent(lifecycle="ENTRY", wallet=OTHER)), (True, "MOCK_ORDER_SENT"))
 
     def test_threshold_zero_disables(self):
         s, _ = self.sender_with_close(500)

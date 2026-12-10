@@ -9012,19 +9012,12 @@ class SenderGateway:
                 intent_id=str(row.get("intent_id") or ""), exchange_order_id=oid,
                 action="CRITICAL_CLOSE_RESTING_TOO_LONG", reject_category="CLOSE_FAULT", terminal_state="MANUAL_REVIEW",
                 notes=(f"severity=CRITICAL; close oid={oid} {row.get('side')} {row.get('size')} "
-                       f"{'repeat alert; ' if repeated else ''}resting {rested_sec:.0f}s; adds on this coin are blocked"))
+                       f"{'repeat alert; ' if repeated else ''}resting {rested_sec:.0f}s; close needs attention"))
             emitted = True
         if emitted:
             with self._resting_lock:
                 atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
         return fresh
-
-    def _close_fault_block(self, intent: Intent) -> str:
-        rows = self._close_fault_rows(intent.fill.coin)
-        if not rows:
-            return ""
-        self.escalate_stale_closes()
-        return f"coin={intent.fill.coin} has a close resting too long (oid={rows[0].get('oid')})"
 
     def _mark_pending_exit(self, intent: Intent) -> None:
         """Reserve the pending-exit slot for this intent and sleeve. Caller holds the lock."""
@@ -9087,13 +9080,6 @@ class SenderGateway:
             pending_close = self._pending_close_for_add(intent)
             if pending_close:
                 return self._hold_add_for_pending_close(intent, pending_close)
-        if lifecycle in {"ENTRY", "ADD"}:
-            fault = self._close_fault_block(intent)
-            if fault:
-                self._append_local_block_reconciliation(intent, "ADD_BLOCKED_CLOSE_FAULT", {
-                    "terminal_state": "ADD_BLOCKED_CLOSE_FAULT", "reject_category": "CLOSE_FAULT",
-                    "operator_action": "NO_SEND_CLOSE_FAULT", "write_reconciliation": True, "notes": fault})
-                return False, "ADD_BLOCKED_CLOSE_FAULT"
         timing = self._base_timing(intent)
         timing["ownership_gate_started_ms"] = utc_now_ms()
         gate_ok, gate_block = self._pre_send_ownership_gate(intent)
@@ -13669,7 +13655,7 @@ class LiveCopyCore:
                     f"side={fill.side}; copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
-        elif send_status in {"ADD_HELD_PENDING_CLOSE", "ADD_BLOCKED_CLOSE_FAULT"}:
+        elif send_status == "ADD_HELD_PENDING_CLOSE":
             return  # the sender wrote the hold and any overdue critical review row atomically
         elif send_status == "INTENT_NOT_SEND_ALLOWED" and not str(intent.decision or "").startswith("SEND_BLOCKED"):
             # A fill blocked before send_if_allowed (wallet OFF/CLO, symbol unavailable, etc.)
