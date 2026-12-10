@@ -378,7 +378,10 @@ def main() -> None:
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     fake.calls.clear()
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P3_UNREADABLE_STATUS_ASSUMES_THE_STANDING_CLOSE_FILLED", fake.calls and abs(fake.calls[0]["size"] - 0.5) < 1e-9,
+    # Replay residual (2): with the standing close's fills unproven, the reservation is not released before a fill
+    # proof, so the next close is not sent around it: nothing is sold past the proven capacity, and the hold stays.
+    check("P3_UNREADABLE_STATUS_HOLDS_THE_CLOSE_NOT_RELEASED", not fake.calls and any(
+        r.get("hold") for r in led._close_reserved().values()),
           str(fake.calls))
     c.OPEN_ORDERS_FETCHER = order_status
     status_of.update(orig=1.5, left=0.0)

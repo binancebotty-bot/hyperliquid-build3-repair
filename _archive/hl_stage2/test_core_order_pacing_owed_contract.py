@@ -700,8 +700,10 @@ def test_eng007_partial_ioc_then_gtc_recovery_keeps_distinct_durable_identity(mo
     finally:
         restore_sdk(saved_account, saved_exchange)
 
+    # Replay residual (1): the standing GTC is sent under the reserved remainder id, so its send row carries that id.
+    own_ids = {intent.intent_id, f"{intent.intent_id}:remainder"}
     rows = [row for row in core.read_csv_rows(path)
-            if row.get("intent_id") == intent.intent_id and row.get("status") == "pending_send"]
+            if row.get("intent_id") in own_ids and row.get("status") == "pending_send"]
     assert [(row["order_type"], float(row["copy_size"]), float(row["limit_price"])) for row in rows] == [
         ("PHYSICAL_IOC", 1.0, 100.0), ("PHYSICAL_GTC", 0.6, 100.0),
     ]
