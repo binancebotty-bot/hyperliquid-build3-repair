@@ -1,4 +1,6 @@
-# Invariant table, 10 Dec 2026 (final head: claude/flip-settle-alert-20261210 @ a23990b1)
+# Invariant table — 10 December 2026
+
+Historical PASS results below are reported by the original author on a23990b1, NOT newly executed by Coder B. Controller correction RC-a868cea3 supersedes the mid-age and blocklist rules; revised cases remain UNVERIFIED until host raw evidence and independent review.
 
 Source rules: `ops/BOSS_RULES_CHECKLIST.md` (project files) and `certification/MASTER_PRODUCT_INVARIANTS_AND_CERTIFICATION.md`.
 Test location: `_archive/hl_stage2/`. Core `HL_Live_Copy_Service_Core.py` SHA-256 `76d0241ea7cc0c3432ec36ece287b81d48220e186d5efec937b6169a7d8fd8e6` (unchanged by this batch).
@@ -27,7 +29,7 @@ or with a test that does not assert it, is a GAP. Nothing here is a mainnet cert
 | No ownership record: send nothing and alert; held close re-sent once ownership appears (line 9) | `test_close_held_no_ownership` | PASS |
 | Close never exceeds the leader's own opened quantity (sleeve cap only, 12-07 14:19Z) | `test_replay_close_sleeve_cap`, `test_close_sleeve_cap_red`, `test_close_inflight_four_closes` | PASS |
 | Close flip: send as leader sized; close whole asset if no other sleeve (30 Oct 11:41Z) | `test_c14_flat_flip_trim_20261208`, `test_flip_settle_record_20261210` | PASS |
-| Closes are not tolerance-gated (checklist line 5) | `test_close_tolerance_20261208` | PASS |
+| Close within header tolerance sends; outside and profitable sends; outside and loss rests at leader price with alert | `test_close_tolerance_20261208`; named per-leader cases in `test_matrix_gaps_20261210` below | UNVERIFIED on corrected rules |
 | Dust: sub-minimum sent only as a whole-position reduce-only exit (29 Oct 16:10Z) | `test_core_dust_rules`, `test_dust_close_carry_red` | PASS |
 | Unreadable D1/D2 settings fail loud; close still sends in degraded mode | `test_d1_closes_only_degraded_20261208` | PASS |
 | A close with a missing follower mid is never rejected | `test_core_c01_close_no_mid`, `test_close_missing_follower_mid` | PASS |
@@ -42,8 +44,8 @@ or with a test that does not assert it, is a GAP. Nothing here is a mainnet cert
 | Per-leader ledger: each leader's sleeve is its own; coin-level proof is not enough (12-08 09:12Z) | `test_core_per_leader_ledger`, `test_leader_ownership_invariant` | PASS |
 | Ownership rows and sleeve rows are written per leader | `test_ownership_sleeve_rows`, `test_ownership_rows_20261208` | PASS |
 | Ownership alarm fires instantly when a sleeve and a leader disagree | `test_ownership_alarm_instant` | PASS |
-| Engine never adopts or closes positions it did not open | `test_known_external_position` | PARTIAL: asserts external positions are not mismatches. Does not test that the engine never closes them. |
-| User-owned coins are traded if the leader trades them (28 Oct 14:31Z) | none | GAP. The rule and `test_known_external_position` disagree. Needs a Boss ruling before a test is written. |
+| Engine never adopts or closes positions it did not open | `test_known_external_position`; per-leader external inventory cases below | UNVERIFIED on corrected rules |
+| User-owned coins are traded if the leader trades them, without adopting or closing external inventory | `test_matrix_gaps_20261210` (per-leader) | UNVERIFIED; base coin-level refusal must be removed in gate lane |
 | Leader fill of an owned sleeve after a restart keeps its sleeve | `test_owned_sleeve_survival_b4i11_20261208` | PASS |
 | Recovery placement records the same attempt identity as the normal send path | `test_recovery_record_identity_20261210` | PASS |
 
@@ -53,12 +55,12 @@ or with a test that does not assert it, is a GAP. Nothing here is a mainnet cert
 |---|---|---|
 | Netting: opposite leaders net; opposite entries never skipped ("Let them net", 9 Oct) | `test_core_run3_fixes` (N8, N2-N9) | PASS |
 | Missed entry: within tolerance take at once, beyond tolerance one limit at leader price with a diff row (ENG-017) | `test_core_run3_fixes` (S2 group), `test_core_missed_entry_rule` | PASS |
-| Entry needs a fresh follower mid (5 s), else no order (OD-01) | none direct | GAP: no test asserts the 5 s bound |
+| Header max_close_adverse_diff_pct governs price tolerance; no accurate price fails loudly, never a timed rejection | `test_matrix_gaps_20261210` (named open and missing-price cases below) | UNVERIFIED; 5 s rule WITHDRAWN, not a gap |
 | Mainnet liquidation parity or better; ours further from mark than the leader's, or skip (21 Oct 12:36Z) | `test_liq_parity_class`, `test_liq_equity_projection`, `test_core_liq_parity` | PASS |
 | Liquidity filter skips entries and adds only; never blocks closes (24 Oct 17:44 UK) | `test_inv_liquidity_gate_20261209`, `test_core_liquidity_gate` | PASS. Testnet floor is $1,000, not the 3,000 threshold in the checklist. |
 | XYZ entries and adds fail closed when the XYZ read fails; closes unaffected | `test_xyz_entry_fail_closed`, `test_xyz_gate_and_fetch`, `test_xyz_liquidity_dex_aware_red` | PASS |
 | Scope: every perp the leader trades, except spot (25 Oct 11:00 UK) | `test_core_dex_scope_and_ui_truth` | PASS |
-| Wallet cap of 10 websockets; the 11th is rejected loudly; never raise the cap (28 Oct 09:11Z) | `test_core_ws_pool_and_slots` | PARTIAL: slot ranking and pool tested. The 11th-wallet rejection is not asserted. |
+| Wallet cap of 10 websockets; the 11th is rejected loudly; never raise the cap (28 Oct 09:11Z) | `test_core_ws_pool_and_slots`; named startup and override cases below | UNVERIFIED; old pool test only partial |
 
 ## Replay
 
@@ -87,36 +89,54 @@ or with a test that does not assert it, is a GAP. Nothing here is a mainnet cert
 | Order pacing and owed contract | `test_core_order_pacing_owed_contract` | PASS |
 | Standing close guard: lag-with-nothing-to-close skips | `test_core_standing_close_guard` | PASS |
 | Latency: leader fill to live fill attributed to leader timestamp | `test_core_live_fill_latency` | PASS (attribution, 10 checks) |
-| Latency budget: fill-to-ack p90 under 2 s | `test_hotpath_replay_bench` | PARTIAL: default gate PASS. One default run measured fill-to-ack p90 2436 ms against the 2000 ms target. The strict gate (`HL_BENCH_STRICT=1`) was not run, so it is not shown to pass. |
+| Latency budget: fill-to-ack p90 <= 2000 ms, with empty symbol blocklist and all fills reaching fake exchange | `test_hotpath_replay_bench` | UNVERIFIED; controller reports old p90 1944 ms, but 180 blocked fills make that result inapplicable to the corrected workload |
 | Screen and UI truth: sender status and state folder match the network | `test_core_network_and_global_controls`, `test_screen_run4` | PASS |
-| Mainnet only on the operator's word | none | GAP. No test asserts it. |
-
-## Gaps found while building this table
-
-1. User-owned coins: the rule (28 Oct 14:31Z) and `test_known_external_position` disagree. Boss must rule.
-2. Fresh follower mid (5 s): no test asserts the bound.
-3. Mainnet-only-on-word: no test asserts it.
-4. Wallet cap of 10: the 11th-wallet rejection is not asserted.
-5. Latency budget: the strict fill-to-ack gate is not shown to pass (one default run measured 2436 ms p90).
-6. Network isolation: in a first run, before the UI test dependency was installed, the proxy refused 16 connections to a testnet host from within this run. A second run of the same 70 files, with the dependency installed, showed no refusal. I did not identify which file made the first call. Re-check with the network log before trusting the isolation claim for those files.
-7. Scope of this table: only the 70 files it names were run on this head. The other archived test files were not run here.
+| Mainnet only on explicit operator confirmation | `test_matrix_gaps_20261210` (simulated policy variable, actual endpoints remain testnet) | UNVERIFIED; runtime flag cannot establish human identity |
 
 
-## Coder B matrix gap closure ledger — 10 December 2026
 
-Base `3b0dd7ec05cb59fd0219b79e62bffd1aa4366e64`; test source `765996b8d637e6b6b3ecf52867d01d841908e5df`. The complete invariant table above is retained, including its historical results. **No new PASS is claimed** until named test execution on the immutable candidate and independent review. No Core/UI production changes; no mainnet, no live keys, no physical engine startup.
+## Matrix closure ledger — RC-a868cea3
 
-| Invariant / documented gap | Named candidate / required evidence | New status |
+Base: `3b0dd7ec05cb59fd0219b79e62bffd1aa4366e64`. Test revision `8bbe07109cc8845b55fee86823c6da7dffaaee67`, all-send benchmark `c3b0f06408c4a88567158ab30d29fccfc61df3d1`, host runner `e1a44017d219de4d0d584e101c5cbe8e9fd88757`. Prior 5-second tests removed. All new cases are in `_archive/hl_stage2/test_matrix_gaps_20261210.py`; no production code changed. **Host execution and independent review pending; zero new PASS claims.**
+
+| Invariant | Exact named test / evidence | Status |
 |---|---|---|
-| External inventory cannot confer authority over another leader's close | `test_external_inventory_does_not_give_unowned_leader_close_authority` (two leaders, same coin, external residual; checks no wire permission, zero close capacity, unchanged owned quantities) | UNVERIFIED; scoped close admission and sizing, not a full real send |
-| User-owned coin trades if leader trades it | No new PASS: original table records conflicting rule; base `_pre_send_ownership_gate` and `_unowned_inventory_block` reject external inventory at coin level | BLOCKED: Boss ruling / gate lane integration required; don't turn this into a coin-level veto or adopt external quantity |
-| OD-01 5-second fresh mid | `test_follower_mid_5000ms_inclusive_5001ms_rejected`; `test_entry_and_add_with_stale_mid_never_reach_order_boundary` | UNVERIFIED |
-| Mainnet only on explicit operator confirmation | `test_mainnet_confirmation_required_at_start_and_physical_order`; `test_explicit_mainnet_flag_reaches_only_mocked_start_boundary` | UNVERIFIED; simulated policy variable only; flag does not authenticate the human |
-| 11th active leader rejected loudly | `test_ten_active_leaders_allowed_eleventh_loudly_refused_before_engine` | UNVERIFIED; default cap only. Base `MAX_WALLETS` is an unclamped environment integer, so a configured cap >10 is a separate source defect; gate lane must reconcile hard cap |
-| Fill-to-ack p90 <=2000ms | Existing `test_hotpath_replay_bench` / `BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT` with `HL_BENCH_STRICT=1 HL_BENCH_TIME_SCALE=1 HL_BENCH_FILLS=300` | OPEN; historical 2436ms is not a PASS |
-| Network isolation of original 70 files | Rerun all in isolated processes with blocked and logged socket/DNS attempts; identify the earlier 16 attempts | OPEN; new module has socket/DNS guard, not proof of the original 70 |
-| Other archived files outside the 70 | Separate full archived inventory and isolated run; no extrapolation from named subset | OPEN |
+| Open inside header tolerance | `test_open_within_header_tolerance_sends` | UNVERIFIED |
+| Open better | `test_open_better_than_header_tolerance_sends` | UNVERIFIED |
+| Open outside tolerance, alert + leader-price limit | `test_open_outside_header_tolerance_rests_leader_price_and_alerts` | UNVERIFIED |
+| Close inside tolerance | `test_close_within_header_tolerance_sends_own_sleeve` | UNVERIFIED |
+| Close outside tolerance in profit | `test_close_outside_tolerance_profitable_own_sleeve_sends` | UNVERIFIED; opposite PnL in second sleeve |
+| Close outside tolerance at loss | `test_close_outside_tolerance_loss_own_sleeve_rests_and_alerts` | UNVERIFIED; opposite PnL in second sleeve |
+| No accurate opening price | `test_no_accurate_open_price_fails_loudly_without_order` | UNVERIFIED |
+| External inventory must not veto leader entry or be adopted | `test_user_owned_coin_does_not_veto_leader_entry_or_adopt_external_size` | UNVERIFIED; base gate conflicts |
+| Owned close sends only own sleeve despite external inventory | `test_owned_close_with_external_inventory_sends_only_leaders_own_size` | UNVERIFIED; base gate conflicts |
+| Unowned leader cannot close external inventory or second leader | `test_external_inventory_does_not_give_unowned_leader_close_authority` | UNVERIFIED |
+| Explicit mainnet confirmation (offline simulation only) | `test_mainnet_confirmation_required_at_start_and_physical_order`, `test_explicit_mainnet_flag_reaches_only_mocked_start_boundary` | UNVERIFIED |
+| Ten active leaders, eleventh loudly refused | `test_ten_active_leaders_allowed_eleventh_loudly_refused_before_engine` | UNVERIFIED |
+| Environment override cannot raise hard cap | `test_environment_override_cannot_raise_hard_wallet_cap` | UNVERIFIED; base cap is unclamped |
+| Empty blocklist workload and latency | `BENCH_ALL_FILLS_REACHED_FAKE_EXCHANGE`, `BENCH_ZERO_FILLS_BLOCKED_LOCALLY`, `BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT`, `BENCH_STAGE_METRICS_COVER_ALL_FILLS` in `test_hotpath_replay_bench.py` | UNVERIFIED; 300 fills, strict, unscaled, no local block |
+| Network isolation and remaining named/archived coverage | `tools/run_matrix_20261210.py`, per-file logs and network-attempt records | UNVERIFIED; original table reports 16 attempted testnet connections in first run; runner enumerates 77 distinct file references, versus historical claimed 70 |
+| Independent non-author production source review | Exact integrated SHA, test output, and review verdict | OPEN |
 
-Graphify report is stale (built from `81c394bd` and targets old service); GRAPHIFY_UNAVAILABLE locally. Exact source inspection covered follower_mid, _send_real, main, _place_order, ConfigManager.active_wallets, _pre_send_ownership_gate, _cap_close_wire_size, existing test fixtures and strict benchmark. Acceptance: exact named tests exit zero, no unexpected network attempts, no modified production source, full strict benchmark meets actual limits, and independent non-author review.
+### Source defects identified (handoff to production/gate lanes)
 
-Execution command from _archive/hl_stage2: `python -m unittest -v test_matrix_gaps_20261210`. Fresh isolated testnet environment only, temporary paths, no real credentials. Hermes execution-only session `api_1796898591_b1b2c5ff` independently confirmed remote test SHA and started checkout; Windows full checkout hit invalid tracked paths. No test result yet. Use a disposable sparse/exported checkout of exact required tracked source if safe; do not edit live checkout. Independent verifier to report raw commands, named outcomes, exit code, network-attempt log, exact SHA on PR #8.
+- Base `_send_real` uses marketable slippage bps rather than the header tolerance for entry decisions. New test deliberately uses 5 bps slippage and 1% header tolerance.
+- Base `ManualLedger.apply_copy_fill` writes `avg_entry_px`, while close-profit logic in `_send_real` reads `entry_price`. Test books real ledger fills rather than injecting the erroneous field.
+- Base `_pre_send_ownership_gate` vetoes external inventory at coin level. New tests use real per-leader ledger and actual send admission, with mocked exchange facts/wire only.
+- Base `MAX_WALLETS` is an unrestricted environment integer; hard cap regression is intentionally not weakened.
+- Graphify report is stale (`81c394bd`), GRAPHIFY_UNAVAILABLE locally; actual base paths inspected. No coding-lane edits to Core or UI.
+
+### Reproducible host commands
+
+Run only in a disposable checkout at the candidate or integrated SHA, with host-level outbound networking disabled (including non-Python children); the runner additionally installs a Python audit hook and logs DNS/socket attempts. No live credentials, no engine start. From repo root, at the runner commit shown above, the exact commands are:
+
+```text
+python tools/run_matrix_20261210.py --suite gaps --expect-sha e1a44017d219de4d0d584e101c5cbe8e9fd88757 --out ../matrix-gaps-e1a44017
+python tools/run_matrix_20261210.py --suite bench --expect-sha e1a44017d219de4d0d584e101c5cbe8e9fd88757 --out ../matrix-bench-e1a44017
+python tools/run_matrix_20261210.py --suite named --expect-sha e1a44017d219de4d0d584e101c5cbe8e9fd88757 --out ../matrix-named-e1a44017
+python tools/run_matrix_20261210.py --suite archive --expect-sha e1a44017d219de4d0d584e101c5cbe8e9fd88757 --out ../matrix-archive-e1a44017
+```
+
+For later integrated candidates use that exact full SHA instead, with new output directories. Named runs include benchmark; archive includes named and new tests, so avoid redundant full runs when sufficient raw logs are available. Runner prints exact cwd and argv, saves unabridged file logs, per-file network log, and summary JSON; direct gap command from `_archive/hl_stage2` is `python -m unittest -v test_matrix_gaps_20261210`, direct benchmark is `python -u test_hotpath_replay_bench.py` with `HL_BENCH_STRICT=1 HL_BENCH_TIME_SCALE=1 HL_BENCH_FILLS=300` in the isolated environment. Runner reports evidence, not certification; script/pytest discovery and any non-named results must be independently reviewed.
+
+Prior executor delivery was confirmed by history, but Windows checkout encountered invalid tracked paths; controller owns host execution now. No new runtime evidence obtained by Coder B. Host must supply raw names, outcome, p90, number of sends/blocked, environment/command and exact SHA before any row is upgraded.
