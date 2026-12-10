@@ -8494,7 +8494,9 @@ class SenderGateway:
 
     def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], owned: Optional[float] = None) -> float:
         """Cap the wire size at sleeve ownership less standing and unbooked closes, and reserve it."""
-        current = abs(float(self._sleeve_now(intent) if owned is None else owned))
+        sleeve_now = abs(float(self._sleeve_now(intent)))
+        # Sleeve cap, always (Boss 12-07 ruling): a close never exceeds the leader's own sleeve, whatever owned a caller passes.
+        current = min(abs(float(sleeve_now if owned is None else owned)), sleeve_now)
         standing = getattr(self, "_standing_closes", {}).get(getattr(intent, "sleeve_id", "")) or {}  # atomic dict read
         resting = (abs(fnum(standing.get("size"), 0.0))
                    if str(standing.get("side") or "").upper() == intent.copy_side.upper()
@@ -10541,8 +10543,16 @@ class SenderGateway:
         key = canonical_coin_key(intent.fill.coin)
         sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0)
         owned = SenderGateway._fill_proven_owned_strict(self, intent)
+        fault_key = (str(intent.fill.leader_wallet).lower(), key)
+        logged = self.__dict__.setdefault("_close_ownership_unknown_logged", set())
+        if owned is not None:
+            logged.discard(fault_key)  # the fault is cleared: a new fault is logged again
         if owned is None:
-            # unknown ownership: keep the pending balance for retry on the next cycle, and say so loudly every time
+            # unknown ownership: keep the pending balance for retry on the next cycle; one row and one alert per fault
+            # until it clears (no per-cycle churn)
+            if fault_key in logged:
+                return None
+            logged.add(fault_key)
             try:
                 self.audit.append_reconciliation(
                     "CLOSE_OWNERSHIP_UNKNOWN_RETRY", "CLOSE_OWNERSHIP_UNKNOWN", leader_wallet=intent.fill.leader_wallet,

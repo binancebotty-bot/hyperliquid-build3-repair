@@ -38,6 +38,20 @@ def test_unknown_ownership_keeps_balance_and_writes_loud_row(monkeypatch):
     assert rows[0][1] == "CLOSE_OWNERSHIP_UNKNOWN"
 
 
+def test_unknown_ownership_row_is_rate_limited_per_fault(monkeypatch):
+    rows = []
+    gw = _stub(rows, sleeve_signed=2.0)
+    monkeypatch.setattr(c.SenderGateway, "_fill_proven_owned_strict", staticmethod(lambda _self, _i: None))
+    for _ in range(5):
+        assert c.SenderGateway._pending_close_eligible(gw, _intent(), 1.0) is None
+    assert [r[0] for r in rows] == ["CLOSE_OWNERSHIP_UNKNOWN_RETRY"]  # one row per fault, not per cycle
+    monkeypatch.setattr(c.SenderGateway, "_fill_proven_owned_strict", staticmethod(lambda _self, _i: 5.0))
+    c.SenderGateway._pending_close_eligible(gw, _intent(), 1.0)  # cleared
+    monkeypatch.setattr(c.SenderGateway, "_fill_proven_owned_strict", staticmethod(lambda _self, _i: None))
+    c.SenderGateway._pending_close_eligible(gw, _intent(), 1.0)  # a new fault is logged again
+    assert [r[0] for r in rows] == ["CLOSE_OWNERSHIP_UNKNOWN_RETRY"] * 2
+
+
 def test_proven_ownership_caps_at_sleeve(monkeypatch):
     rows = []
     gw = _stub(rows, sleeve_signed=2.0)
