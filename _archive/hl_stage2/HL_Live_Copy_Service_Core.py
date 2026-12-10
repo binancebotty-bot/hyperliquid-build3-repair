@@ -1233,18 +1233,55 @@ def _validated_truth_stale_reason() -> str:
     if not stamp or utc_now_ms() - stamp > limit_ms:
         return "COPY_POLL_STALE"
     return ""
+def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0) -> int:
+    """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
+    age, so there is no catch-up clamp. A cursor of 0 (never polled) backfills the window instead."""
+    if cursor_ms > 0:
+        return max(0, int(cursor_ms) - int(overlap_ms))
+    return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
+
+
+def read_leader_poll_cursors(state: Any) -> Dict[str, int]:
+    """Per-wallet leader poll cursors from the runtime state. They are saved, so they survive a restart."""
+    raw = state.get("last_leader_poll_cursor_ms") if isinstance(state, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): int(fnum(v, 0)) for k, v in raw.items()}
+
+
+def persist_leader_poll_cursors(state_path: Path, cursor_updates: Dict[str, int], active_wallets: Iterable[str],
+                                poll_status: str, now_ms: int) -> None:
+    """Save the leader poll cursors (active wallets only) and the poll status, under the runtime state lock."""
+    with RUNTIME_STATE_LOCK:
+        _cs = load_json(state_path, {})
+        if not isinstance(_cs, dict):
+            _cs = {}
+        _active = {str(w).lower() for w in active_wallets}
+        _ec = _cs.get("last_leader_poll_cursor_ms")
+        _ec = {str(w).lower(): v for w, v in _ec.items() if str(w).lower() in _active} if isinstance(_ec, dict) else {}
+        if cursor_updates:
+            _ec.update(cursor_updates)
+        _cs["last_leader_poll_cursor_ms"] = _ec
+        _cs["last_leader_poll_status"] = poll_status
+        _cs["last_leader_poll_status_ms"] = now_ms
+        atomic_write_json(state_path, _cs)
+
+
+STALE_WS_SNAPSHOT_DEFERRED = "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR"
 
 
 def stale_snapshot_replay_reason(fill: "LeaderFill", core_started_at_ms: int = PROCESS_STARTED_AT_MS) -> str:
+    """Non-empty only for a stale WS snapshot copy. That copy is never a terminal drop: the same fill is in the
+    durable leader poll from the cursor and is processed there. Durable REBUILD/REPLAY fills are never stale."""
     source = str(getattr(fill, "source", "") or "").upper()
-    if not any(marker in source for marker in ("SNAPSHOT", "REPLAY", "REBUILD")):
+    if "SNAPSHOT" not in source:
         return ""
     raw = getattr(fill, "raw", {}) if isinstance(getattr(fill, "raw", {}), dict) else {}
     leader_ts = int(fnum(getattr(fill, "timestamp_ms", 0), 0))
     raw_created_at_ms = int(fnum(raw.get("created_at_ms"), 0))
     stale_before_ms = max(0, int(core_started_at_ms) - max(0, STALE_REPLAY_GRACE_MS))
     if any(ts > 0 and ts < stale_before_ms for ts in (leader_ts, raw_created_at_ms)):
-        return "STALE_WS_SNAPSHOT_IGNORED" if source == "WS_SNAPSHOT" else "STALE_REPLAY_IGNORED"
+        return STALE_WS_SNAPSHOT_DEFERRED
     return ""
 
 
@@ -2630,6 +2667,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "DUPLICATE_BLOCKED",
             "DEDUPED",
             "STALE_WS_SNAPSHOT_IGNORED",
+            STALE_WS_SNAPSHOT_DEFERRED,
             "STALE_REPLAY_IGNORED",
             "PENDING_EXIT_GUARD_ACTIVE",
             "PENDING_EXIT_GUARD",
@@ -13340,7 +13378,7 @@ class LiveCopyCore:
                     f"coin={fill.coin}; side={fill.side}; reason={intent.reason}"
                 ),
             )
-        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", "STALE_REPLAY_IGNORED"}:
+        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", STALE_WS_SNAPSHOT_DEFERRED}:
             self.audit.append_reconciliation(
                 "STALE_SNAPSHOT_REPLAY_SKIPPED", send_status,
                 leader_wallet=fill.leader_wallet,
@@ -13671,26 +13709,26 @@ class LiveCopyCore:
             return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            if not self.audit.has_durable_fill_row(fill.leader_fill_id):
-                self.audit.append_reconciliation(
-                    "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
-                    leader_wallet=fill.leader_wallet,
-                    leader_fill_id=fill.leader_fill_id,
-                    coin=fill.coin,
-                    action="NO_SEND_STALE_SNAPSHOT_REPLAY",
-                    reject_category=stale_reason,
-                    terminal_state=stale_reason,
-                    notes=(
-                        f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
-                        f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
-                        f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
-                        "blocked before intent build and exchange.order"
-                    ),
-                )
-            if self.audit.has_durable_fill_row(fill.leader_fill_id):
-                with self._idem_lock:
-                    self._idem_accepted.add(self._guard_key(fill))
+            self.audit.append_reconciliation(
+                "REPLAY_DEFERRED", stale_reason,
+                leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id,
+                coin=fill.coin,
+                action="DEFERRED_TO_CURSOR_POLL",
+                reject_category=stale_reason,
+                terminal_state=stale_reason,
+                notes=(
+                    f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
+                    f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
+                    f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
+                    "blocked before intent build and exchange.order"
+                ),
+            )
             return False, stale_reason, None
+        # Boss rule: a fill from before its wallet was enabled is silent: no copy, no alert.
+        _enabled_ms = int(fnum(self.cfg.wallet_cfg(fill.leader_wallet).get("enabled_at_ms"), 0))
+        if _enabled_ms > 0 and 0 < fill.timestamp_ms < _enabled_ms:
+            return False, "PRE_ENABLE_SILENT", None
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV
@@ -14391,6 +14429,7 @@ class LiveCopyCore:
         lags: List[int] = []
         lock_wait_ms = 0
         deferred = 0
+        deferred_cursor_ms = 0
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills:
             try:
                 update_xyz_position_state_from_fills(fetched_copy_fills, "copy_account_poll")
@@ -14435,6 +14474,7 @@ class LiveCopyCore:
                                        or self.matcher._fresh_sent_row_for_oid(oid) is not None)
                 if not known and now_ms - fill_ms < COPY_FILL_UNKNOWN_OID_GRACE_MS:
                     deferred += 1  # its send row is not written yet: the next read owns it by order id
+                    deferred_cursor_ms = min(deferred_cursor_ms or fill_ms, fill_ms)
                     continue
                 ready.append((raw_copy, copy_id, oid, fill_ms))
             # one lock acquisition per batch of new fills (each would otherwise queue behind the send workers
@@ -14465,7 +14505,7 @@ class LiveCopyCore:
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
-            next_cursor = copy_resume_ms or poll_end_ms
+            next_cursor = min(copy_resume_ms or poll_end_ms, deferred_cursor_ms or poll_end_ms)
             refresh_interval_ms = int(float(os.getenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "5")) * 1000)
             last_snapshot_refresh_ms = int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0))
             snapshot_ms = 0
@@ -14590,11 +14630,7 @@ class LiveCopyCore:
             if isinstance(state_for_age, dict) else 0,
         ))
         # Per-wallet leader poll cursor: avoids re-fetching the full 24h window every cycle.
-        _leader_poll_cursors: Dict[str, int] = {}
-        if isinstance(state_for_age, dict):
-            _raw_cursor = state_for_age.get("last_leader_poll_cursor_ms")
-            if isinstance(_raw_cursor, dict):
-                _leader_poll_cursors = {str(k): int(fnum(v, 0)) for k, v in _raw_cursor.items()}
+        _leader_poll_cursors: Dict[str, int] = read_leader_poll_cursors(state_for_age)
         _block = ""  # evaluated in full, then published once: the hot path never sees a half-run gate set
         started = time.monotonic()
         global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
@@ -14733,8 +14769,7 @@ class LiveCopyCore:
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = (_cursor - LEADER_POLL_OVERLAP_MS if _cursor > 0
-                              else max(0, self.cfg.enabled_at_ms(w) - POLL_OVERLAP_MS))
+                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS)
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
@@ -14833,25 +14868,7 @@ class LiveCopyCore:
                 for _w, _cursor in list(_cursor_updates.items()):
                     _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
                 try:
-                  with RUNTIME_STATE_LOCK:
-                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    if not isinstance(_cs, dict):
-                        _cs = {}
-                    _ec = _cs.get("last_leader_poll_cursor_ms")
-                    if not isinstance(_ec, dict):
-                        _ec = {}
-                    _active_cursor_wallets = {str(w).lower() for w in self.poll_wallets()}
-                    _ec = {
-                        str(w).lower(): v
-                        for w, v in _ec.items()
-                        if str(w).lower() in _active_cursor_wallets
-                    }
-                    if _cursor_updates:
-                        _ec.update(_cursor_updates)
-                    _cs["last_leader_poll_cursor_ms"] = _ec
-                    _cs["last_leader_poll_status"] = poll_status
-                    _cs["last_leader_poll_status_ms"] = now
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
+                    persist_leader_poll_cursors(CORE_RUNTIME_STATE_FILE, _cursor_updates, self.poll_wallets(), poll_status, now)
                 except Exception as _ce:
                     log_error("leader_poll_cursor", _ce)
                 summary.poll_loop_status = poll_status
