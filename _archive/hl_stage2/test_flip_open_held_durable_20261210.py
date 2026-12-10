@@ -65,7 +65,7 @@ def make_holder(path, truth_reason="", sender_ok=True):
                                _persisted_exchange_positions=lambda: ({}, truth_reason)),
         _append_send_terminal=lambda *a, **k: terminals.append(a),
         _start_held_entry_thread=lambda: None,
-        _TRUTH_HOLD_PREFIXES=M._TRUTH_HOLD_PREFIXES, _TRUTH_UNREADABLE_MARKERS=M._TRUTH_UNREADABLE_MARKERS,
+        _TRUTH_UNREADABLE_MARKERS=M._TRUTH_UNREADABLE_MARKERS,
     )
     for name in ("_hold_built_entry", "_hold_flip_open_leg", "_is_unreadable_truth_open", "_persist_held_entries", "_persist_held_entries_strict",
                  "_load_held_entries", "_retry_held_entries", "_flip_open_ready", "_alert_flip_open_held",

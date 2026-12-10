@@ -14118,7 +14118,6 @@ class LiveCopyCore:
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
-    _TRUTH_HOLD_PREFIXES = ("UNRECOGNISED_HOLD",)  # exact reason codes that hold a fill; no loose substring match
 
     def _hold_built_entry(self, fill: LeaderFill, intent: "Intent", reason: str) -> None:
         """A flip's entry held by the alias gate after its owned close went out. The fill is already confirmed, so a
@@ -14146,9 +14145,8 @@ class LiveCopyCore:
     def _is_unreadable_truth_open(self, intent: "Intent") -> bool:
         """Side-effect-free test: an opening leg refused only because exchange truth could not be read."""
         reason = str(getattr(intent, "reason", "") or "")
-        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
         return (intent.decision == "SEND_BLOCKED_RISK"
-                and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
+                and any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS)
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
     def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0, close_intent_id: str = "") -> bool:
@@ -14373,8 +14371,7 @@ class LiveCopyCore:
         reason = str(getattr(intent, "reason", "") or "")
         key = self._guard_key(fill)
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
-        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
-        if (intent.decision != "SEND_BLOCKED_RISK" or not (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
+        if (intent.decision != "SEND_BLOCKED_RISK" or not any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS)
                 or classify_send_lifecycle(intent) not in {"ENTRY", "ADD"}):
             firsts.pop(key, None)  # decided (sent or a real block): nothing left to track
             return False

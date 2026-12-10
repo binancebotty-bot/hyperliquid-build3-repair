@@ -80,7 +80,7 @@ def make_holder(path, led, builder, truth_reason="", sender_ok=True):
             _persisted_exchange_positions=lambda: ({}, truth_reason)),  # exchange truth lives on the sender, as in production
         _append_send_terminal=lambda *a, **k: None,
         _start_held_entry_thread=lambda: None,
-        _TRUTH_HOLD_PREFIXES=M._TRUTH_HOLD_PREFIXES, _TRUTH_UNREADABLE_MARKERS=M._TRUTH_UNREADABLE_MARKERS,
+        _TRUTH_UNREADABLE_MARKERS=M._TRUTH_UNREADABLE_MARKERS,
     )
     holder._guard_key = M._guard_key  # a static method: no binding
     for name in ("_hold_built_entry", "_hold_flip_open_leg", "_is_unreadable_truth_open", "_persist_held_entries",

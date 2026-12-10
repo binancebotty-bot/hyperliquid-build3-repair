@@ -542,7 +542,7 @@ def test_health_005_unrecognised_entry_hold_does_not_consume_fill(tmp_path):
     intent = replace(
         core.intent_builder.build(fill),
         decision="SEND_BLOCKED_RISK",
-        reason="UNRECOGNISED_HOLD: follower truth pending",
+        reason="follower positions unavailable: truth pending",  # was UNRECOGNISED_HOLD (prefix removed, UNREC group)
     )
     second_fill = replace(fill, leader_fill_id="health-005-other-leader", leader_wallet="0x" + "b" * 40)
     second_intent = replace(intent, fill=second_fill)
