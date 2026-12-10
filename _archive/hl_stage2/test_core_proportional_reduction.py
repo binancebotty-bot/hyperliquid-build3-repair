@@ -22,7 +22,10 @@ class ProportionalReductionRegression(unittest.TestCase):
         ledger = c.ManualLedger()
         sleeve = ledger.sleeve(W, "BTC")
         sleeve.update({"signed_size": follower_position, "direction": "LONG" if follower_position > 0 else "SHORT", "position_id": "p", "opened_by_intent_id": "i"})
-        return c.IntentBuilder(cfg, ledger)
+        builder = c.IntentBuilder(cfg, ledger)
+        # Follower account truth is readable (the read-health hold needs it); exposure caps are not under test here.
+        builder.follower_exposure = lambda: {"ok": True, "total_usd": 0.0, "by_coin": {}}
+        return builder
 
     def intent(self, builder, leader_start, leader_size):
         fill = c.LeaderFill("f", W, "BTC", "SELL", 100.0, leader_size, c.utc_now_ms(), "TEST", 0,

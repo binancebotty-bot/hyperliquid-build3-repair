@@ -52,7 +52,11 @@ def world(sleeve_signed):
         led._recompute_net()
     except Exception:
         pass
-    return led, c.IntentBuilder(c.ConfigManager(), led)
+    builder = c.IntentBuilder(c.ConfigManager(), led)
+    # Follower account truth is readable and flat in this world (the sender stub supplies exchange truth). Without it the
+    # read-health hold blocks every opening intent with COPY_ACCOUNT_NOT_CONFIGURED, which is not the case under test.
+    builder.follower_exposure = lambda: {"ok": True, "total_usd": 0.0, "by_coin": {}}
+    return led, builder
 
 
 def open_fill(ts=None, source="REPLAY"):
