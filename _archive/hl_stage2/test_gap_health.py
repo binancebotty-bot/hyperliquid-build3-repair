@@ -730,6 +730,33 @@ def test_health_011_replay_releases_a_hold_only_after_successful_dispatch(tmp_pa
     assert released, "a successful dispatch must release the hold"
 
 
+def test_health_013_missing_stamp_blocks_entry_but_never_a_close(tmp_path, monkeypatch):
+    """No copy-poll stamp and no core stamp at all: ENTRY/ADD is blocked as COPY_POLL_STALE before sizing; a reduce or
+    exit is still allowed (closes are never blocked by truth)."""
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    for f in (engine.COPY_POLL_STATE_FILE, engine.CORE_RUNTIME_STATE_FILE, engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE):
+        if f.exists():
+            f.unlink()
+    core = _new_core()
+    core.intent_builder.ledger.sleeve(wallet, "BTC")["signed_size"] = 1.0
+    monkeypatch.setattr(core.intent_builder, "_order_value_px", lambda fill: fill.price)
+    monkeypatch.setattr(core.intent_builder.cfg, "is_symbol_allowed", lambda coin: (True, ""))
+    monkeypatch.setattr(core.intent_builder.cfg, "liquidity_block", lambda coin: (True, ""))
+    try:
+        entry = core.intent_builder.build(engine.LeaderFill(
+            "health-013-entry", wallet, "ETH", "BUY", 100.0, 1.0, engine.utc_now_ms(), "WS_CAPTURED"), "")
+        exit_ = core.intent_builder.build(engine.LeaderFill(
+            "health-013-exit", wallet, "BTC", "SELL", 100.0, 1.0, engine.utc_now_ms(), "WS_CAPTURED",
+            raw={"startPosition": 1.0}), "")
+    finally:
+        core.stop()
+
+    assert entry.decision == "SEND_BLOCKED_RISK", entry.decision
+    assert entry.reason == "COPY_POLL_STALE", entry.reason
+    assert exit_.decision == "EXIT_ALLOWED", exit_.decision
+
 def test_health_012_stale_opening_leg_does_not_suppress_flip_close(tmp_path):
     """Closes are sacred: a stale-truth opening leg of a flip holds only that leg; its close leg is sized and recorded."""
     _setup_engine_paths(tmp_path)
@@ -742,7 +769,9 @@ def test_health_012_stale_opening_leg_does_not_suppress_flip_close(tmp_path):
     try:
         _ok, why, _intent = core._process_leader_fill(fill, entry_block_reason="COPY_POLL_STALE")
         close_recorded = any(i.fill.leader_fill_id.endswith(":close") for i in core.intents_by_id.values())
-        open_held = any(k for k in core._deferred if str(k).find(":open") >= 0 or "health-012-flip:open" in str(k))
+        held_entries = core.__dict__.get("_held_entries", {}) or {}
+        open_held = (any(":open" in str(k) for k in core._deferred)
+                     or any(str(i.fill.leader_fill_id).endswith(":open") for (_f, i, _r) in held_entries.values()))
     finally:
         core.stop()
 
