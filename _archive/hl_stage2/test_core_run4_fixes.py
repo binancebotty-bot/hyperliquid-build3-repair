@@ -369,7 +369,10 @@ def main() -> None:
     status_of.update(orig=1.125, left=0.625)
     fake.calls.clear()
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=1.5, d="Close Long")))
-    check("P3_PART_FILLED_STANDING_CLOSE_NOT_CLOSED_TWICE", fake.calls and abs(fake.calls[0]["size"] - 1.0) < 1e-9,
+    # 10 Dec: two unseen fills of 0.5 each are protected by reservations (the IOC's own part fill, and the standing
+    # remainder's proved fill). 1.5 sold of a 1.5 sleeve leaves 0.5 to close. The old 1.0 expectation came from the bug
+    # where the proved remainder fill was discarded (the reservation was popped), so it counted only one fill.
+    check("P3_PART_FILLED_STANDING_CLOSE_NOT_CLOSED_TWICE", fake.calls and abs(fake.calls[0]["size"] - 0.5) < 1e-9,
           str(fake.calls))
     c.OPEN_ORDERS_FETCHER = lambda payload: (_ for _ in ()).throw(RuntimeError("status unreadable"))
     led = ledger("p3c", a_btc=2.0)

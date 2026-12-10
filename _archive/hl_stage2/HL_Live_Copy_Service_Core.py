@@ -7797,7 +7797,10 @@ class SenderGateway:
                     except TypeError:
                         self.truth_refresh()
                 left = abs(fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0))
-                left -= max(0.0, filled - self._owned_fill_size(oid))
+                # Single subtraction (10 Dec review): a proved fill held by the reservation is already capped out of the next
+                # close's reserve, so it is not subtracted from the sleeve here as well.
+                reserved_by_row = bool(_rid and self.ledger is not None and fills_proven and _rid in self.ledger._close_reserved())
+                left -= 0.0 if reserved_by_row else max(0.0, filled - self._owned_fill_size(oid))
             except Exception as exc:
                 log_error("standing_close_refresh", exc)
                 left = wire_size - filled
