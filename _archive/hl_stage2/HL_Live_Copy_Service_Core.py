@@ -1763,14 +1763,18 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
     lock = _lock_for(path)
     with prof("file_lock_wait"):
         _t0 = time.monotonic()
-        wait_s = _CLOSE_PREPARE_LOCK_WAIT_SEC if getattr(_LOCK_BOUND_CTX, "close", False) else max(0.01, _ORDINARY_LOCK_WAIT_SEC)
+        # A close is never dropped on a short lock timeout (closes never blocked): it gets the full ordinary window and
+        # one retry window, each logged, before a loud TimeoutError. The 0.3 s fail-closed bound is retired.
+        wait_s = max(0.01, _ORDINARY_LOCK_WAIT_SEC)
         if 0 < _LOCK_DIAG_SEC < wait_s:
             if not lock.acquire(timeout=_LOCK_DIAG_SEC):
                 _note_lock_contention(path, time.monotonic() - _t0)  # logged once past the threshold; the wait continues
                 if not lock.acquire(timeout=max(0.01, wait_s - (time.monotonic() - _t0))):
-                    raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
+                    if not (getattr(_LOCK_BOUND_CTX, "close", False) and lock.acquire(timeout=wait_s)):
+                        raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
         elif not lock.acquire(timeout=wait_s):
-            raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
+            if not (getattr(_LOCK_BOUND_CTX, "close", False) and lock.acquire(timeout=wait_s)):
+                raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
     try:
         try:
             ensure_csv_header(path, fieldnames)
@@ -10538,7 +10542,16 @@ class SenderGateway:
         sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0)
         owned = SenderGateway._fill_proven_owned_strict(self, intent)
         if owned is None:
-            return None  # unknown ownership: keep the pending balance and the caller's block
+            # unknown ownership: keep the pending balance for retry on the next cycle, and say so loudly every time
+            try:
+                self.audit.append_reconciliation(
+                    "CLOSE_OWNERSHIP_UNKNOWN_RETRY", "CLOSE_OWNERSHIP_UNKNOWN", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, coin=key, action="RETRY_NEXT_CYCLE",
+                    terminal_state="CLOSE_OWNERSHIP_UNKNOWN", engine_can_send="False",
+                    notes=f"sleeve size {abs(sleeve)}: fills unreadable, ownership unproven; retrying, never sized beyond the sleeve cap")
+            except Exception as exc:
+                log_error("close_ownership_unknown_alert", exc)
+            return None
         if abs(sleeve) <= POSITION_EPSILON and owned <= POSITION_EPSILON:
             self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing
             return None

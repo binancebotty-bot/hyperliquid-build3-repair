@@ -358,8 +358,9 @@ def test_aud007_send_attempt_restart_reader_skips_partial_quoted_utf8_tail(tmp_p
     ]
 
 
-def test_aud005_slow_fsync_lock_wait_is_bounded_and_fails_closed(monkeypatch, tmp_path):
-    """AUD-005: a close prepare cannot wait without bound behind another append's fsync."""
+def test_aud005_close_prepare_is_not_dropped_behind_a_slow_fsync(monkeypatch, tmp_path):
+    """AUD-005 (revised 12-10 closes-never-blocked ruling): a close prepare is never dropped on the short lock bound.
+    It waits through a slow fsync that clears inside the ordinary window, and its row lands."""
     path = tmp_path / "bounded-audit.csv"
     fsync_started = threading.Event()
     release_fsync = threading.Event()
@@ -372,15 +373,14 @@ def test_aud005_slow_fsync_lock_wait_is_bounded_and_fails_closed(monkeypatch, tm
     first = threading.Thread(target=lambda: core.append_csv(path, ["id"], {"id": "slow"}), daemon=True)
     first.start()
     assert fsync_started.wait(timeout=1)
-    started = time.monotonic()
+    threading.Timer(0.6, release_fsync.set).start()  # the slow fsync clears after the old 0.3 s bound
     try:
-        with pytest.raises(TimeoutError, match="audit append lock"):
-            with core.close_prepare_lock_bound():  # the close-prepare path is the bounded one (ruling 12-10)
-                core.append_csv(path, ["id"], {"id": "close"})
-        assert time.monotonic() - started < 0.5
+        with core.close_prepare_lock_bound():
+            core.append_csv(path, ["id"], {"id": "close"})  # must not raise
     finally:
         release_fsync.set()
         first.join(timeout=2)
+    assert "close" in path.read_text(encoding="utf-8")
 
 
 def test_set004_expired_unresolved_close_reservation_still_caps_same_sleeve(monkeypatch, tmp_path):
