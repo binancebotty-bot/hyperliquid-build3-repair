@@ -5342,10 +5342,9 @@ class IntentBuilder:
             return
         if LEADER_NETWORK != FOLLOWER_NETWORK:
             jobs.append(lambda: leader_mid(fill.coin))
-        # The removed coin-ownership veto no longer needs account exposure on every fill.
-        # Preserve exposure prefetch when either configured exposure cap consumes it.
-        if (is_valid_wallet(normalise_wallet(USER_WALLET)) and
-                (self.cfg.max_total_exposure() > 0 or self.cfg.max_asset_directional_exposure() > 0)):
+        # Account truth is read on every fill, not only when an exposure cap is set: the exchange-required check
+        # (entries held while truth is unreadable, REPLAY_DEFERRED) depends on this read. Outage test 11 regression.
+        if is_valid_wallet(normalise_wallet(USER_WALLET)):
             jobs.append(self._prefetch_exposure)
 
         def guarded(job):
@@ -5662,6 +5661,14 @@ class IntentBuilder:
             current += fnum((resting.get("by_wallet_usd") or {}).get(normalise_wallet(wallet)), 0.0)
             if current + order_notional > max_wallet:
                 return "SEND_BLOCKED_RISK", "max wallet exposure exceeded"
+        # Exchange-required check: an entry or add is HELD (retried, never sent blind) while follower account truth is
+        # unreadable. This is a read-health hold only. Foreign inventory on the coin never vetoes (ruling below).
+        if (lifecycle in {"ENTRY", "ADD"} and self.cfg.auto_send_enabled
+                and not bval(os.getenv("HL_LIVE_MOCK_SEND"), False)):
+            _exp = self.follower_exposure()
+            if not _exp.get("ok"):
+                return "SEND_BLOCKED_RISK", (f"FOLLOWER_POSITIONS_UNAVAILABLE ({_exp.get('status')}); "
+                                             "entry held until the follower account is readable")
         # External inventory cannot veto a leader's entry. Only actual matched
         # copy fills are booked into the leader's sleeve.
         # total / per-asset caps use follower EXCHANGE truth (all DEX scopes), not the local ledger
@@ -13569,9 +13576,9 @@ class LiveCopyCore:
                         "ALERT", "BLOCKED_LEADER_FILL",
                         leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
                         intent_id=intent.intent_id, coin=coin, action="LEADER_ENTRY_OR_ADD_BLOCKED",
-                        reject_category=str(intent.decision), terminal_state="MISSED_ENTRY_" + str(intent.decision),
+                        reject_category=str(intent.decision), terminal_state="",  # alert only: the ENTRY/ADD terminal row is the one decision
                         severity="CRITICAL", engine_can_send=False,
-                        notes=f"severity=CRITICAL; leader fill blocked ({intent.decision}: {intent.reason}); counted as missed",
+                        notes=f"severity=CRITICAL; MISSED_ENTRY_{intent.decision}; leader fill blocked ({intent.decision}: {intent.reason}); counted as missed",
                     )
                     _BLOCKED_FILL_ALERTED.add(key)
 

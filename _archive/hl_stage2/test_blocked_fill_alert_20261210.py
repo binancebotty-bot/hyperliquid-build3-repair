@@ -67,8 +67,11 @@ class BlockedFillAlertTests(unittest.TestCase):
 
     def test_blocked_fill_is_counted_as_a_missed_entry(self):
         self._terminal(_fill(), _intent("SEND_BLOCKED_RISK", "max wallet exposure exceeded"))
-        terminal_states = [str(r[2].get("terminal_state", "")) for r in self.audit.rows]
-        self.assertTrue(any(t.startswith("MISSED_ENTRY") for t in terminal_states), terminal_states)
+        # The alert is loud but is not a terminal decision: the missed-entry label rides in notes, so each fill keeps
+        # exactly one terminal row (outage replay invariant).
+        crit = [r for r in self.audit.rows if r[2].get("severity") == "CRITICAL" and "MISSED_ENTRY_" in str(r[2].get("notes", ""))]
+        self.assertEqual(len(crit), 1, [r[2] for r in self.audit.rows])
+        self.assertEqual(str(crit[0][2].get("terminal_state", "")), "")
 
 
 if __name__ == "__main__":
