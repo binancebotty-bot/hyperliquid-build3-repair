@@ -74,6 +74,15 @@ ACCOUNT_WIDE_HAZARDS = {
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+def _seed_fresh_truth(stamp_ms: int, snapshot_id: str = "snap-fresh") -> None:
+    """A complete read: the stamp and the snapshot on disk carry the same identity."""
+    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": snapshot_id})
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {
+        "last_copy_poll_ms": stamp_ms, "last_exchange_snapshot_refresh_ms": stamp_ms,
+        "last_exchange_snapshot_id": snapshot_id,
+    })
+
+
 def _setup_engine_paths(root: Path) -> None:
     """Re-point every engine file global at ``root`` so a test never touches live state."""
     engine.AUDIT_DIR = root / "audit"
@@ -350,10 +359,7 @@ def test_health_002_fresh_follower_truth_does_not_block_sizing(tmp_path, monkeyp
     _write_config([wallet])
     now_ms = engine.utc_now_ms()
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_copy_poll_ms": now_ms - 120000})
-    engine.atomic_write_json(
-        engine.COPY_POLL_STATE_FILE,
-        {"last_copy_poll_ms": now_ms - 120000, "last_exchange_snapshot_refresh_ms": now_ms},
-    )
+    _seed_fresh_truth(now_ms)
     core = _new_core()
     try:
         core.run_cycle(
@@ -647,6 +653,8 @@ def test_health_009_stamp_falls_back_to_core_state_like_cycle_gate(tmp_path, mon
     now_ms = engine.utc_now_ms()
     engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms})
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_exchange_snapshot_refresh_ms": now_ms})
+    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-core"})
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms, "last_exchange_snapshot_id": "snap-core"})
     fresh_via_core = engine._validated_truth_stale_reason()
     engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms})
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_copy_poll_ms": now_ms})
@@ -654,6 +662,93 @@ def test_health_009_stamp_falls_back_to_core_state_like_cycle_gate(tmp_path, mon
 
     assert fresh_via_core == "", f"core-state fallback must count as fresh truth; got {fresh_via_core!r}"
     assert missing_both == "COPY_POLL_STALE", f"missing stamp must fail closed; got {missing_both!r}"
+
+
+def test_health_010_stamp_is_void_once_its_snapshot_is_replaced(tmp_path):
+    """The freshness stamp validates one snapshot only: replacing the snapshot file (a later read, complete or not)
+    voids the stamp, so ENTRY/ADD sizing fails closed until a complete read stamps the new snapshot."""
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    now_ms = engine.utc_now_ms()
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {
+        "last_copy_poll_ms": now_ms, "last_exchange_snapshot_refresh_ms": now_ms, "last_exchange_snapshot_id": "snap-A",
+    })
+    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-A"})
+    matching = engine._validated_truth_stale_reason()
+    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-B", "xyz_read_ok": False})
+    replaced = engine._validated_truth_stale_reason()
+
+    assert matching == "", f"stamp of the file it validates must count as fresh; got {matching!r}"
+    assert replaced == "COPY_POLL_STALE", f"replaced snapshot must void the stamp; got {replaced!r}"
+
+
+def test_health_010b_complete_read_records_the_snapshot_identity(tmp_path, monkeypatch):
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "0")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": 0, "last_exchange_snapshot_refresh_ms": 0})
+    core = _new_core()
+    core.copy_ingestor.poll_copy_account_fills = lambda *args, **kwargs: ([], "COPY_ACCOUNT_POLLED")
+    core.reconciler.fetch_snapshot = lambda: (
+        {"snapshot_id": "snap-C", "positions_by_coin": {}, "xyz_read_ok": True, "spot_usdc_read_ok": True,
+         "account_mode": "standard"},
+        "SNAPSHOT_OK",
+    )
+    core.reconciler.audit_orphan_attribution = lambda _snapshot: None
+    try:
+        core.copy_poll_once()
+        copy_state = engine.load_json(engine.COPY_POLL_STATE_FILE, {})
+    finally:
+        core.stop()
+
+    assert copy_state.get("last_exchange_snapshot_id") == "snap-C", copy_state
+
+
+def test_health_011_replay_releases_a_hold_only_after_successful_dispatch(tmp_path):
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    fill = engine.LeaderFill("health-011-replay", wallet, "BTC", "BUY", 100.0, 1.0,
+                             engine.utc_now_ms(), "WS_CAPTURED")
+    intent = core.intent_builder.build(fill, "COPY_POLL_STALE")
+    key = core._guard_key(fill)
+    try:
+        core._defer_unreadable_truth(fill, intent, [fill.leader_fill_id])
+        core._dispatch_fill = lambda _f: False  # queue refused: the fill was not offered again
+        core._replay_due_held(now=float("inf"))
+        still_held = key in core._deferred
+        core._dispatch_fill = lambda _f: True  # offered again: the hold may go
+        core._replay_due_held(now=float("inf"))
+        released = key not in core._deferred
+    finally:
+        core.stop()
+
+    assert still_held, "a refused dispatch must keep the fill held"
+    assert released, "a successful dispatch must release the hold"
+
+
+def test_health_012_stale_opening_leg_does_not_suppress_flip_close(tmp_path):
+    """Closes are sacred: a stale-truth opening leg of a flip holds only that leg; its close leg is sized and recorded."""
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    core.intent_builder.ledger.sleeve(wallet, "BTC")["signed_size"] = 1.0
+    fill = engine.LeaderFill("health-012-flip", wallet, "BTC", "SELL", 100.0, 3.0,
+                             engine.utc_now_ms(), "WS_CAPTURED", raw={"startPosition": 1.0})
+    try:
+        _ok, why, _intent = core._process_leader_fill(fill, entry_block_reason="COPY_POLL_STALE")
+        close_recorded = any(i.fill.leader_fill_id.endswith(":close") for i in core.intents_by_id.values())
+        open_held = any(k for k in core._deferred if str(k).find(":open") >= 0 or "health-012-flip:open" in str(k))
+    finally:
+        core.stop()
+
+    assert why != "REPLAY_DEFERRED_TRUTH_UNREADABLE", "the whole flip must not be held behind its opening leg"
+    assert close_recorded, "the close leg must be recorded and sent independently of the stale opening leg"
+    assert open_held, "the stale opening leg itself must stay held for replay"
 
 
 # --------------------------------------------------------------------------- #
@@ -676,13 +771,7 @@ def test_health_004_one_bad_wallet_api_response_blocks_only_that_key(
     wallet_b = "0x" + "b" * 40
     _write_config([wallet_a, wallet_b])
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {})
-    engine.atomic_write_json(
-        engine.COPY_POLL_STATE_FILE,
-        {
-            "last_copy_poll_ms": engine.utc_now_ms(),
-            "last_exchange_snapshot_refresh_ms": engine.utc_now_ms(),
-        },
-    )
+    _seed_fresh_truth(engine.utc_now_ms())
 
     class _Ingestor:
         def poll_hyperliquid_fills(self, wallet, start_ms, end_ms=None):

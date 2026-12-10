@@ -1232,6 +1232,11 @@ def _validated_truth_stale_reason() -> str:
     limit_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
     if not stamp or utc_now_ms() - stamp > limit_ms:
         return "COPY_POLL_STALE"
+    stamped_id = str(copy_state.get("last_exchange_snapshot_id") or "") if isinstance(copy_state, dict) else ""
+    disk = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
+    disk_id = str(disk.get("snapshot_id") or "") if isinstance(disk, dict) else ""
+    if not stamped_id or stamped_id != disk_id:  # the stamp belongs to a snapshot that has since been replaced
+        return "COPY_POLL_STALE"
     return ""
 def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0,
                          enabled_at_ms: int = 0) -> int:
@@ -12340,7 +12345,7 @@ class ExchangeReconciler:
                 except Exception as sexc:
                     log_error("fetch_exchange_spot_state", sexc)
                 snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None,
-                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok, "account_mode": account_mode}
+                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok, "account_mode": account_mode, "snapshot_id": os.urandom(8).hex()}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
                 return snapshot, "SNAPSHOT_OK"
         except Exception as exc:
@@ -13872,7 +13877,9 @@ class LiveCopyCore:
             with prof("send_lock:intent_build"):
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
-            if self._defer_unreadable_truth(fill, intent, merged_ids):
+            if len(intents) > 1 and self._defer_unreadable_truth(intent.fill, intent, [intent.fill.leader_fill_id]):
+                intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
+            elif self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
             for _built in intents:
                 self.intents_by_id[_built.intent_id] = _built
@@ -14132,6 +14139,27 @@ class LiveCopyCore:
         if len(alerted) > 5000:
             alerted.intersection_update({k for k, _f in held})
 
+    def _replay_due_held(self, now: Optional[float] = None) -> None:
+        """Offer every due held fill again. A hold is released only after its dispatch is accepted: a refused offer (full
+        queue) or an error leaves the fill held for the next round, never dropped."""
+        now = time.monotonic() if now is None else now
+        with self._deferred_lock:
+            due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
+        for k, f in due:
+            with self._queued_lock:
+                busy = k in self._queued_keys
+            if busy:
+                continue  # the worker that held it has not released its slot yet: stay held, try next round
+            try:
+                offered = self._dispatch_fill(f)
+            except Exception as exc:
+                log_error("deferred_dispatch", exc)
+                continue
+            if not offered:
+                continue  # refused: stays held
+            with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
+                self._deferred.pop(k, None)
+
     def _deferred_loop(self) -> None:
         """One scheduler for every held fill (not a thread per fill): when due, and the fill's queue slot is free, offer it to
         the workers again. Held fills also keep the leader poll cursor from moving past them (leader_cursor_next)."""
@@ -14139,21 +14167,7 @@ class LiveCopyCore:
             time.sleep(0.5)
             self._alert_held_past_limit()
             self._retry_held_entries()
-            now = time.monotonic()
-            with self._deferred_lock:
-                due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
-            for k, f in due:
-                with self._queued_lock:
-                    busy = k in self._queued_keys
-                if busy:
-                    continue  # the worker that held it has not released its slot yet: stay held, try next round
-                try:
-                    self._dispatch_fill(f)
-                except Exception as exc:
-                    log_error("deferred_dispatch", exc)
-                    continue
-                with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
-                    self._deferred.pop(k, None)
+            self._replay_due_held()
             with self._deferred_lock:
                 if not self._deferred and not self.__dict__.get("_held_entries"):
                     self._deferred_thread = None
@@ -14578,6 +14592,7 @@ class LiveCopyCore:
             refresh_interval_ms = int(float(os.getenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "5")) * 1000)
             last_snapshot_refresh_ms = int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0))
             snapshot_ms = 0
+            snapshot_id = ""
             if refresh_interval_ms <= 0 or utc_now_ms() - last_snapshot_refresh_ms >= refresh_interval_ms:
                 with self._snapshot_lock:
                     snapshot, snap_status = self.reconciler.fetch_snapshot()
@@ -14597,6 +14612,7 @@ class LiveCopyCore:
                     summary.exchange_recon_status = snap_status
                     if snapshot_complete:
                         snapshot_ms = utc_now_ms()
+                        snapshot_id = str(snapshot.get("snapshot_id") or "")
                 elif summary.exchange_recon_status == "SNAPSHOT_SKIPPED":
                     summary.exchange_recon_status = snap_status
             stats = {"at_ms": utc_now_ms(), "hot": hot, "sweep": sweep, "window_ms": poll_end_ms - start_ms,
@@ -14610,6 +14626,7 @@ class LiveCopyCore:
             small = {"last_copy_poll_ms": next_cursor,
                      "pending_copy_fills": retry_copy_fills,
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
+                     "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
@@ -14732,9 +14749,7 @@ class LiveCopyCore:
             # Gate 2: missing or stale scoped follower truth blocks new exposure.
             # It must still run after a WS alert: alert-only gates are cleared below.
             if _block in {"", "WS_FEED_STALE"}:
-                _copy_block_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-                if (not last_follower_truth_ms
-                        or utc_now_ms() - last_follower_truth_ms > _copy_block_ms):
+                if _validated_truth_stale_reason():
                     _block = "COPY_POLL_STALE"
             # Gate 3: previous-cycle integrity shows stale unreconciled filled sends
             if (not _block

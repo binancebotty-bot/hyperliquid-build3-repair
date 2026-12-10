@@ -139,8 +139,10 @@ class SendProvenance(unittest.TestCase):
         self.assertTrue({"_drain_priority", "_plan_batch", "_run_plan"} <= worker_calls)
         plan = self.methods[("LiveCopyCore", "_run_plan")]
         self.assertIn("_process_leader_fill", {n.attr for n in ast.walk(plan) if isinstance(n, ast.Attribute)})
-        deferred = self.methods[("LiveCopyCore", "_deferred_loop")]
+        deferred = self.methods[("LiveCopyCore", "_replay_due_held")]  # the due pass; _deferred_loop calls it
         self.assertIn("_dispatch_fill", {n.attr for n in ast.walk(deferred) if isinstance(n, ast.Attribute)})
+        loop_calls = {n.attr for n in ast.walk(self.methods[("LiveCopyCore", "_deferred_loop")]) if isinstance(n, ast.Attribute)}
+        self.assertIn("_replay_due_held", loop_calls)
         self.assertTrue({"_hot_send_loop", "_lane", "_deferred_loop"} <= targets)
         retry_cycle = self.methods[("LiveCopyCore", "run_cycle")]
         cycle_calls = {n.attr for n in ast.walk(retry_cycle) if isinstance(n, ast.Attribute)}
