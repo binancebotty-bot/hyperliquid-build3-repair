@@ -392,6 +392,19 @@ def main() -> None:
           (len(ws_received_to_send), percentile(ws_received_to_send, 0.50), percentile(ws_received_to_send, 0.95)))
     print("MEASURE:: stage=ws_to_intent n=%d p50_ms=%s p95_ms=%s" %
           (len(ws_to_intent), percentile(ws_to_intent, 0.50), percentile(ws_to_intent, 0.95)))
+    # Keep strict p90 gates unchanged; diagnose each interval on the same 300-fill workload.
+    for start, finish in (("enqueued_ms", "picked_up_ms"),
+                          ("picked_up_ms", "process_started_ms"),
+                          ("process_started_ms", "prewarm_done_ms"),
+                          ("prewarm_done_ms", "lock_acquired_ms"),
+                          ("lock_acquired_ms", "intent_written_ms"),
+                          ("intent_written_ms", "exchange_call_started_ms"),
+                          ("exchange_call_started_ms", "exchange_call_finished_ms")):
+        samples = [int(float(row[finish])) - int(float(row[start])) for row in stage_rows
+                   if row.get(start) not in (None, "") and row.get(finish) not in (None, "")]
+        print("MEASURE:: stage=%s_to_%s n=%d p50_ms=%s p90_ms=%s p95_ms=%s" %
+              (start, finish, len(samples), percentile(samples, 0.50), p90(samples),
+               percentile(samples, 0.95)))
     check("BENCH_STAGE_METRICS_COVER_ALL_FILLS", len(stage_rows) == FILLS,
           f"stage_rows={len(stage_rows)} expected={FILLS}")
     bad = []
