@@ -7684,9 +7684,16 @@ class SenderGateway:
         # The cancel is confirmed: the standing order can no longer fill, so its unbooked reservation is released here.
         # Any fill it already took is handled below against the sleeve, so the next close is not sized around it (10 Dec).
         _rid = str(row.get("reservation_id") or row.get("intent_id") or "")  # the id the standing close reserved under
-        if _rid and self.ledger is not None:
+        try:
+            filled = self._standing_filled_size_strict(oid, fnum(row.get("size")))
+            fills_proven = True
+        except Exception as exc:
+            # No fill proof: the reservation stays held (the background pass resolves it by exchange evidence).
+            log_error("standing_close_fills_unproven", exc)
+            filled = self._standing_filled_size(oid, fnum(row.get("size")))  # conservative sizing, as before
+            fills_proven = False
+        if _rid and self.ledger is not None and fills_proven:
             getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=0.0)
-        filled = self._standing_filled_size(oid, fnum(row.get("size")))
         if filled > 0 and self.ledger is not None:
             # it (part-)filled: never close more than the sleeve holds once that fill is counted, whether or not the
             # ledger has seen it yet (a surplus would close another leader's position on the shared account)
@@ -7874,16 +7881,20 @@ class SenderGateway:
 
     def _recover_held_from_rows(self, sends: List[Dict[str, str]], limit: int, full_history: bool) -> Dict[str, int]:
         # Every distinct (oid, cloid) attempt per intent, not only the latest row: an earlier attempt may still be live.
-        refs: Dict[str, List[Tuple[str, str]]] = {}
+        best: Dict[str, Dict[str, Tuple[Tuple[int, float], str, str]]] = {}
         for row in sends:
             intent_id = str(row.get("intent_id") or "").strip()
             oid = str(row.get("exchange_order_id") or "").strip()
             cloid = str(row.get("cloid") or "").strip()
             if not intent_id or not (oid or cloid):
                 continue
-            pairs = refs.setdefault(intent_id, [])
-            if (oid, cloid) not in pairs:
-                pairs.append((oid, cloid))
+            attempt = str(row.get("attempt_id") or "").strip() or cloid or oid
+            rank = (1 if oid else 0, fnum(row.get("created_at_ms"), 0))  # a terminal row with an OID beats a pending one
+            cur = best.setdefault(intent_id, {}).get(attempt)
+            if cur is None or rank >= cur[0]:
+                best[intent_id][attempt] = (rank, oid, cloid)
+        refs: Dict[str, List[Tuple[str, str]]] = {
+            intent_id: [(oid, cloid) for _, oid, cloid in attempts.values()] for intent_id, attempts in best.items()}
         reservations = self.ledger._close_reserved()
         held = [(intent_id, row) for intent_id, row in reservations.items()
                 if isinstance(row, dict) and row.get("hold")]
@@ -8020,8 +8031,8 @@ class SenderGateway:
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(f"{intent.intent_id}:exit-recovery:{close_size}:{limit_px}:Gtc"),
-                                                  lifecycle=classify_send_lifecycle(intent), intent=intent)
+                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(f"{res_id}:exit-recovery:{close_size}:{limit_px}:Gtc"),
+                                                  lifecycle=classify_send_lifecycle(rec_intent), intent=rec_intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
                 getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
@@ -13920,6 +13931,13 @@ class LiveCopyCore:
         with self._send_lock:
             self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
 
+    def _fill_already_handled(self, fill: LeaderFill) -> bool:
+        """Processed, accepted, or in flight: such a fill must not cancel anything before it is rejected."""
+        fid = str(fill.leader_fill_id)
+        if fid in self.dedupe.processed or self._guard_key(fill) in self._idem_accepted:
+            return True
+        return any(v and str(v[0]) == fid for v in list(getattr(self, "_inflight", {}).values()))
+
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
         # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
@@ -13938,7 +13956,7 @@ class LiveCopyCore:
                 # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
                 # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
                 # Integration review: a stale or already-handled fill is rejected before anything is cancelled.
-                if not stale_snapshot_replay_reason(fill) and fill.leader_fill_id not in self.dedupe.processed:
+                if not stale_snapshot_replay_reason(fill) and not self._fill_already_handled(fill):
                     self._withdraw_and_own_resting_for_leader_fill(fill)
                 try:
                     admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
