@@ -7526,12 +7526,13 @@ class SenderGateway:
         tol = max(POSITION_EPSILON, 1e-9 * max(abs(manual_net), abs(exchange_net)))
         unexplained = (abs(exchange_net) > abs(manual_net) + tol
                        or (abs(exchange_net) > tol and manual_net * exchange_net < 0))
+        # Boss ruling 10 Dec 09:10Z: a coin the follower holds outside the engine (known_external_coins) is never adopted,
+        # closed or blocked on. Our copy goes into our own sleeve only, so the surplus of exchange over the sleeve is the outside
+        # holding and does not count as unexplained. Sign conflicts were refused above.
+        known_external = {canonical_coin_key(x) for x in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
+        external_holding = coin_key in known_external
         if lifecycle in {"ENTRY", "ADD"}:
-            # Boss ruling 10 Dec 09:10Z: a coin the follower holds outside the engine (known_external_coins) is copied
-            # into our own sleeve only; the outside holding does not block a leader entry. Coins the engine already holds stay gated.
-            known_external = {canonical_coin_key(x) for x in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
-            external_only = coin_key in known_external and abs(manual_net) <= POSITION_EPSILON
-            if unexplained and not external_only:
+            if unexplained and not (external_holding and abs(manual_net) <= POSITION_EPSILON):
                 # the engine could open here but never close (closes into an unexplained position are refused
                 # below), so each round trip would leave another position it can't close: no entries either
                 block = self._ownership_gate_block(
@@ -7553,7 +7554,7 @@ class SenderGateway:
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
             # never close into a position the engine's own sleeves don't explain (another bot's or a person's,
             # e.g. the mainnet leftovers): the exchange holding MORE than the sleeves' sum, or the other way
-            if unexplained:
+            if unexplained and not (external_holding and abs(manual_net) > POSITION_EPSILON):
                 block = self._ownership_gate_block(
                     intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
                     f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; not closing into "
