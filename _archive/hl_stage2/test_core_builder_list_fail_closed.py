@@ -225,6 +225,9 @@ scope_c = c.follower_dex_scope()
 check("C1_GATE_CLEARS_AFTER_LIST_LOADS", block_c == "", f"block={block_c!r}")
 check("C2_SCOPE_RESTORED_AFTER_LIST_LOADS", "xyz" in scope_c, f"scope={scope_c!r}")
 
+# the copy-truth gate (COPY_POLL_STALE, fail closed) must be fresh so C3 tests only the builder-list gate: a cycle
+# normally stamps this; this test never runs one.
+c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
 before_c = len(c.send_attempt_rows())
 ok_c, status_c, _intent_c = core._process_leader_fill(fill("bfc-c-1"), None, "")
 after_c = len(c.send_attempt_rows())
