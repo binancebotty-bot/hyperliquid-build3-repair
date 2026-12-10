@@ -224,6 +224,18 @@ class MatrixGapTests(unittest.TestCase):
     def test_user_owned_coin_does_not_veto_leader_entry_or_adopt_external_size(self):
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
         gw, ledger, calls = self._world(((beta, 2, 80),), external=3)
+        # Supply the validated, matching snapshot a real builder consumes.
+        # Do not stub or disable COPY_POLL_STALE to test an unrelated rule.
+        snapshot_id = self._testMethodName + "-snapshot"
+        self.c.atomic_write_json(self.c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {
+            "snapshot_id": snapshot_id,
+            "assetPositions": [{"position": {"coin": "BTC", "szi": "5"}}],
+        })
+        self.c.atomic_write_json(self.c.COPY_POLL_STATE_FILE, {
+            "last_exchange_snapshot_id": snapshot_id,
+            "last_exchange_snapshot_refresh_ms": self.c.utc_now_ms(),
+        })
+        self.assertEqual(self.c._validated_truth_stale_reason(), "")
         seed = self._intent(alpha, "ENTRY", "BUY", net=2)
         builder = self.c.IntentBuilder(gw.cfg, ledger)
         with patch.object(self.c, "follower_mid", return_value=100), \
