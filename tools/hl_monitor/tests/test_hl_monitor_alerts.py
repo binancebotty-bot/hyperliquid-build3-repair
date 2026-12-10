@@ -50,6 +50,21 @@ class LeaderFillsArrivingTest(unittest.TestCase):
         self.assertFalse(hl_monitor.leader_fills_arriving(self.tmp / "absent.jsonl", ROSTER, self.now))
 
 
+class RosterSourceTest(unittest.TestCase):
+    def test_roster_comes_from_engine_live_config_not_monitor_copy(self):
+        tmp = Path(tempfile.mkdtemp())
+        live = {"wallets": {"0xdbcbf37557ec7cf8273faef29bc0866bcfe9d6c1": {}, "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0": {}}}
+        (tmp / "live_config.json").write_text(json.dumps(live), encoding="utf-8")
+        stale_monitor_list = ["0x010461c14e146ac35fe42271bdc1134ee31c703a"]
+        roster = hl_monitor.roster_from_live_config(tmp, stale_monitor_list)
+        self.assertEqual(sorted(roster), sorted(live["wallets"].keys()))
+
+    def test_roster_falls_back_to_monitor_list_when_live_config_missing(self):
+        tmp = Path(tempfile.mkdtemp())
+        fallback = ["0x010461c14e146ac35fe42271bdc1134ee31c703a"]
+        self.assertEqual(hl_monitor.roster_from_live_config(tmp, fallback), fallback)
+
+
 class TelegramFailureLoggingTest(unittest.TestCase):
     def test_http_error_logs_status_and_description_without_token(self):
         config = {"push_env": {"bot_token": "T_ENV", "chat_id": "C_ENV"}}

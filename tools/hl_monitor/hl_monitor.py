@@ -151,6 +151,18 @@ def file_age(path, now):
         return None
 
 
+def roster_from_live_config(audit_dir, fallback=None):
+    """The engine's live_config.json wallet map is the source of truth; the monitor's own list is only a fallback."""
+    try:
+        with (Path(audit_dir) / "live_config.json").open("r", encoding="utf-8") as stream:
+            wallets = json.load(stream).get("wallets")
+    except (OSError, ValueError, AttributeError):
+        wallets = None
+    if isinstance(wallets, dict) and wallets:
+        return [str(addr).strip().lower() for addr in wallets.keys() if str(addr).strip()]
+    return list(fallback or [])
+
+
 # Rows the engine writes on every poll or process cycle. They keep fill_trace.jsonl fresh
 # without recording any leader fill, so they must not count as "fills arriving".
 FILL_TRACE_HEARTBEAT_KINDS = frozenset({"proc_start", "proc_end", "poll_dispatched"})
@@ -864,7 +876,8 @@ def monitor_cycle(state):
     send_age = file_age(audit_dir / "append_only" / "send_attempts.csv", now)
     ws_fresh = ws_age is not None and ws_age < 180
     send_fresh = send_age is not None and send_age < 15 * 60
-    fills_fresh = leader_fills_arriving(audit_dir / "fill_trace.jsonl", config.get("restore_wallets"), now)
+    roster = roster_from_live_config(audit_dir, config.get("restore_wallets"))
+    fills_fresh = leader_fills_arriving(audit_dir / "fill_trace.jsonl", roster, now)
     if not ws_fresh:
         alerts.append("live_ws_health.json is missing or older than 180 seconds")
     # A quiet send_attempts.csv is normal when nothing is being copied. It is only a
