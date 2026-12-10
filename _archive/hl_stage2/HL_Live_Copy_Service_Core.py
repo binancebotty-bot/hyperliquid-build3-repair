@@ -755,7 +755,7 @@ class TimedLock:
 LEADER_POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_LEADER_POLL_OVERLAP_MS", "30000"))
 POLL_WINDOW_MS = int(os.getenv("HL_LIVE_POLL_WINDOW_MS", str(24 * 60 * 60 * 1000)))
 POLL_MAX_PAGES_PER_WALLET = int(os.getenv("HL_LIVE_POLL_MAX_PAGES_PER_WALLET", "40"))
-MAX_WALLETS = int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10"))
+MAX_WALLETS = min(10, int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10")))  # hard cap: env cannot raise it
 POSITION_EPSILON = float(os.getenv("HL_LIVE_POSITION_EPSILON", "1e-9"))
 STALE_REPLAY_GRACE_MS = int(os.getenv("HL_LIVE_STALE_REPLAY_GRACE_MS", "5000"))
 
@@ -5300,7 +5300,10 @@ class IntentBuilder:
             return
         if LEADER_NETWORK != FOLLOWER_NETWORK:
             jobs.append(lambda: leader_mid(fill.coin))
-        if is_valid_wallet(normalise_wallet(USER_WALLET)):
+        # The removed coin-ownership veto no longer needs account exposure on every fill.
+        # Preserve exposure prefetch when either configured exposure cap consumes it.
+        if (is_valid_wallet(normalise_wallet(USER_WALLET)) and
+                (self.cfg.max_total_exposure() > 0 or self.cfg.max_asset_directional_exposure() > 0)):
             jobs.append(self._prefetch_exposure)
 
         def guarded(job):
@@ -5617,11 +5620,8 @@ class IntentBuilder:
             current += fnum((resting.get("by_wallet_usd") or {}).get(normalise_wallet(wallet)), 0.0)
             if current + order_notional > max_wallet:
                 return "SEND_BLOCKED_RISK", "max wallet exposure exceeded"
-        if self.cfg.auto_send_enabled and not bval(os.getenv("HL_LIVE_MOCK_SEND"), False):
-            # ENG-016: never net into inventory this engine does not own (checked whenever real orders are armed)
-            unowned = self._unowned_inventory_block(fill)
-            if unowned:
-                return "SEND_BLOCKED_RISK", unowned
+        # External inventory cannot veto a leader's entry. Only actual matched
+        # copy fills are booked into the leader's sleeve.
         # total / per-asset caps use follower EXCHANGE truth (all DEX scopes), not the local ledger
         exposure_block = self._exposure_cap_block(fill, order_notional, value_px)
         if exposure_block:
@@ -9317,7 +9317,10 @@ class SenderGateway:
         missed: Optional[Dict[str, Any]] = None
         if lifecycle in {"ENTRY", "ADD"} and bval(os.getenv("HL_LIVE_MISSED_ENTRY_RULE"), True):
             market_px = follower_px if LEADER_NETWORK == FOLLOWER_NETWORK else leader_mid(intent.fill.coin, use_cached=True)
-            missed = missed_entry_decision(intent.copy_side, fnum(intent.fill.price, 0.0), market_px, follower_px, bps)
+            # The header tolerance governs admission; marketable_bps only prices the IOC.
+            # No legacy marketable_bps fallback: a missing header reads as 0 via the accessor, never as a price rule.
+            tolerance_bps = self.cfg.max_close_adverse_diff_pct() * 100.0
+            missed = missed_entry_decision(intent.copy_side, fnum(intent.fill.price, 0.0), market_px, follower_px, tolerance_bps)
             if not missed.get("ok"):
                 detail = (f"no fresh {LEADER_NETWORK} price for {intent.fill.coin} to compare with the leader's price "
                           f"{intent.fill.price}; intent_id={intent.intent_id}")
@@ -9330,7 +9333,7 @@ class SenderGateway:
             # Boss: a trade at the same price, better, or within tolerance executes at once however late it is;
             # only one beyond tolerance rests a limit at the leader's price (the 30 s stale cutoff is withdrawn)
             if missed["take"]:  # same, better or within tolerance: never pay beyond leader price + tolerance
-                base_px = min(follower_px, missed["desired_px"]) if intent.copy_side == "BUY" else max(follower_px, missed["desired_px"])
+                base_px = follower_px  # marketable at the current price, capped by header tolerance below
             else:  # moved too far: no chase, rest a limit at the leader's price
                 base_px, mult = missed["desired_px"], 1.0
         rest_now = missed is not None and not missed["take"]
@@ -9378,7 +9381,7 @@ class SenderGateway:
                     try:
                         if self.ledger:
                             sleeve = self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin))
-                            entry_price = fnum(sleeve.get("entry_price"), 0.0)
+                            entry_price = fnum(sleeve.get("avg_entry_px"), 0.0)
                             if entry_price > 0:
                                 # SELL close = closing long: profitable if mid > entry
                                 # BUY close = closing short: profitable if mid < entry
