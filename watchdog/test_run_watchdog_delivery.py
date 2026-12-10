@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -158,6 +159,69 @@ def test_main_refuses_runner_while_another_windows_process_holds_lock(tmp_path):
     finally:
         child.terminate()
         child.wait(timeout=10)
+
+
+def test_windows_process_lock_holds_through_reconciliation_rotation(tmp_path):
+    if os.name != "nt":
+        import pytest
+        pytest.skip("Windows byte-range lock proof")
+    audit, env_file = _audit(tmp_path, rows=(
+        {"intent_id": "intent-a", "terminal_state": "SDK_UNAVAILABLE"},
+    ))
+    ready = tmp_path / "holder.ready"
+    module_dir = Path(run_watchdog.__file__).parent
+    holder_code = (
+        "import datetime as dt, os, sys, time; from pathlib import Path; "
+        f"sys.path.insert(0, {str(module_dir)!r}); "
+        "from run_watchdog import _acquire_instance_lock, write_once; "
+        f"audit=Path({str(audit)!r}); env_file=Path({str(env_file)!r}); "
+        "lock=_acquire_instance_lock(audit); "
+        "assert lock is not None, 'holder could not acquire lock'; "
+        "now=dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc); "
+        "sent=[]; sender=lambda message: sent.append(message) or True; "
+        "write_once(audit, now, env_file, sender); "
+        "recon=audit/'append_only'/'reconciliation.csv'; "
+        "os.replace(recon, recon.with_name('reconciliation.20261209.1.csv')); "
+        "recon.write_text('intent_id,terminal_state,action,ts\\n', encoding='utf-8'); "
+        "write_once(audit, now, env_file, sender); "
+        "faults=__import__('json').loads((audit/'watchdog_notifications.json').read_text())['confirmed_faults']; "
+        "assert len(sent)==1, f'rotation redelivered a confirmed alert: {len(sent)}'; "
+        "assert any(f.startswith('send row intent-a ') for f in faults), faults; "
+        f"Path({str(ready)!r}).write_text('READY', encoding='utf-8'); time.sleep(30)"
+    )
+    env = os.environ.copy()
+    env["HL_LIVE_CONFIG_FILE"] = r"C:\Users\wigmore\lanes\_tmp\cfg\alert3.json"
+    env["PYTHONPATH"] = str(module_dir)
+    no_window = subprocess.CREATE_NO_WINDOW
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code], env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        creationflags=no_window,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and holder.poll() is None and not ready.exists():
+            time.sleep(0.01)
+        assert ready.exists(), f"holder failed before rotation (exit={holder.poll()})"
+        assert (audit / "append_only" / "reconciliation.20261209.1.csv").exists()
+
+        contender_code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(module_dir)!r}); "
+            "import run_watchdog; "
+            f"sys.exit(run_watchdog.main(['run_watchdog.py', {str(audit)!r}, {str(env_file)!r}]))"
+        )
+        contender = subprocess.run(
+            [sys.executable, "-c", contender_code], env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10, creationflags=no_window,
+        )
+        assert contender.returncode == 3
+        assert "already running" in contender.stderr
+        faults = json.loads((audit / "watchdog_notifications.json").read_text(encoding="utf-8"))["confirmed_faults"]
+        assert any(fault.startswith("send row intent-a ") for fault in faults)
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
 
 
 def test_main_without_sender_keeps_fault_unconfirmed(tmp_path, monkeypatch):
