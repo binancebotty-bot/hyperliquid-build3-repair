@@ -12,19 +12,23 @@ import launcher_pin
 STUB_SDK = types.SimpleNamespace(__file__=r"C:\stub\site-packages\hyperliquid\exchange.py")
 
 
+def schtasks(csv_stdout, action=r"C:\Users\wigmore\hyperliquid-testnet-83863ed1\start_engine_ui.ps1", returncode=0):
+    """Fake schtasks: CSV query answers with csv_stdout, LIST (/v) query answers with the action."""
+    def run(args, **kwargs):
+        if "LIST" in args:
+            return types.SimpleNamespace(returncode=returncode, stdout=f"Task To Run:  {action}\n", stderr="")
+        return types.SimpleNamespace(returncode=returncode, stdout=csv_stdout, stderr="")
+    return run
+
+
 class LauncherPinTests(unittest.TestCase):
     """Runs on any OS: the Windows tree, file hashes and SDK imports are stubbed."""
 
     def stubs(self, present=True, data_present=True, core_sha=None, sdk=True):
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.dict(os.environ, {"HL_SCHEDULER_TASK": "hl_engine"}))
-        stack.enter_context(
-            mock.patch.object(
-                launcher_pin.subprocess,
-                "run",
-                return_value=types.SimpleNamespace(returncode=0, stdout='"hl_engine","N/A","Ready"\n', stderr=""),
-            )
-        )
+        stack.enter_context(mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks('"hl_engine","N/A","Ready"\n')))
+        stack.enter_context(mock.patch.object(launcher_pin, "durable_launcher_problem", return_value=None))
         stack.enter_context(mock.patch.object(launcher_pin, "_file_exists", return_value=present))
         stack.enter_context(mock.patch.object(launcher_pin, "_dir_exists", return_value=data_present))
         stack.enter_context(
@@ -124,7 +128,7 @@ class LauncherPinTests(unittest.TestCase):
     def test_scheduler_defaults_to_live_guard_task_when_env_unset(self):
         completed = types.SimpleNamespace(returncode=0, stdout='"HL_Copy_Engine_UI_Guard","N/A","Ready"\n', stderr="")
         with mock.patch.dict(os.environ, {}, clear=True), \
-             mock.patch.object(launcher_pin.subprocess, "run", return_value=completed) as run:
+             mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks(completed.stdout, returncode=completed.returncode)) as run:
             evidence = launcher_pin.scheduler_evidence()
         self.assertEqual(evidence["task"], "HL_Copy_Engine_UI_Guard")
         self.assertEqual(run.call_args.args[0][3], "HL_Copy_Engine_UI_Guard")
@@ -154,14 +158,14 @@ class LauncherPinTests(unittest.TestCase):
 
     def test_scheduler_evidence_queries_schtasks_and_records_state(self):
         completed = types.SimpleNamespace(returncode=0, stdout='"hl_engine","N/A","Running"\n', stderr="")
-        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed) as run:
+        with mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks(completed.stdout, returncode=completed.returncode)) as run:
             evidence = launcher_pin.scheduler_evidence("hl_engine")
         self.assertEqual(evidence, {"task": "hl_engine", "status": "FOUND", "state": "Running"})
         self.assertEqual(run.call_args.args[0][:3], ["schtasks", "/query", "/tn"])
 
     def test_scheduler_disabled_task_is_unproven_and_refuses(self):
         completed = types.SimpleNamespace(returncode=0, stdout='"HL_Copy_Engine_UI_Guard","N/A","Disabled"\n', stderr="")
-        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+        with mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks(completed.stdout, returncode=completed.returncode)):
             evidence = launcher_pin.scheduler_evidence("HL_Copy_Engine_UI_Guard")
         self.assertEqual(evidence["status"], "UNPROVEN")
         self.assertIn("Disabled", evidence["reason"])
@@ -169,13 +173,43 @@ class LauncherPinTests(unittest.TestCase):
     def test_scheduler_ready_and_running_tasks_are_found(self):
         for state in ("Ready", "Running"):
             completed = types.SimpleNamespace(returncode=0, stdout=f'"t","N/A","{state}"\n', stderr="")
-            with self.subTest(state=state), mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+            with self.subTest(state=state), mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks(completed.stdout, returncode=completed.returncode)):
                 self.assertEqual(launcher_pin.scheduler_evidence("t")["status"], "FOUND")
 
     def test_scheduler_unfound_task_is_unproven(self):
         completed = types.SimpleNamespace(returncode=1, stdout="", stderr="ERROR: not found")
-        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+        with mock.patch.object(launcher_pin.subprocess, "run", side_effect=schtasks(completed.stdout, returncode=completed.returncode)):
             self.assertEqual(launcher_pin.scheduler_evidence("missing")["status"], "UNPROVEN")
+
+    def test_scheduler_action_must_point_at_pinned_launcher(self):
+        completed = types.SimpleNamespace(returncode=0, stdout='"HL_Copy_Engine_UI_Guard","N/A","Ready"\n', stderr="")
+        wrong = schtasks(completed.stdout, action=r"C:\\old\\start_engine_ui.ps1")
+        with mock.patch.object(launcher_pin.subprocess, "run", side_effect=wrong):
+            evidence = launcher_pin.scheduler_evidence("HL_Copy_Engine_UI_Guard")
+        self.assertEqual(evidence["status"], "UNPROVEN")
+        self.assertIn("does not point at pinned launcher", evidence["reason"])
+
+    def test_durable_launcher_refuses_until_hash_is_pinned(self):
+        with mock.patch.object(launcher_pin, "load_launcher_config", return_value={"durable_launcher": {"path": "x", "sha256": None}}):
+            self.assertIn("not pinned", launcher_pin.durable_launcher_problem())
+
+    def test_durable_launcher_hash_mismatch_refuses(self):
+        cfg = {"durable_launcher": {"path": "x.ps1", "sha256": "a" * 64}}
+        with mock.patch.object(launcher_pin, "load_launcher_config", return_value=cfg), \
+             mock.patch.object(launcher_pin, "_file_exists", return_value=True), \
+             mock.patch.object(launcher_pin, "_sha256_file", return_value="b" * 64):
+            self.assertIn("durable launcher hash mismatch", launcher_pin.durable_launcher_problem())
+
+    def test_durable_launcher_matching_hash_passes(self):
+        cfg = {"durable_launcher": {"path": "x.ps1", "sha256": "a" * 64}}
+        with mock.patch.object(launcher_pin, "load_launcher_config", return_value=cfg), \
+             mock.patch.object(launcher_pin, "_file_exists", return_value=True), \
+             mock.patch.object(launcher_pin, "_sha256_file", return_value="a" * 64):
+            self.assertIsNone(launcher_pin.durable_launcher_problem())
+
+    def test_live_config_pinned_under_core_dir_not_audit_dir(self):
+        self.assertEqual(launcher_pin.PINNED_LIVE_CONFIG, launcher_pin.PINNED_CORE_DIR / "live_config.json")
+        self.assertNotEqual(launcher_pin.PINNED_LIVE_CONFIG.parent, launcher_pin.PINNED_AUDIT_DIR)
 
 
 if __name__ == "__main__":

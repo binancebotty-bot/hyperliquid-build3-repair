@@ -13,6 +13,10 @@ TMP = Path(tempfile.mkdtemp(prefix="relexc_"))
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(TMP), "HL_LIVE_ENV_FILE": "/nonexistent", "HL_LIVE_WS_ENABLED": "0",
                    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet", "HL_LIVE_LIQ_PARITY": "0"})
 import HL_Live_Copy_Service_Core as c
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fills_fixture import install_sleeve_owned  # test double: sleeve treated as fill-proven (see fills_fixture.py)
+install_sleeve_owned(c)
 
 W, COIN, MID, PARKED = "0x06ee56c1682ee8a6b504a0ebef23ec27766449e0", "ARB", 0.10628, 83.82043065
 NOW = 1796800000000
