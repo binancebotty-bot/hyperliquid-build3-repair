@@ -10382,13 +10382,14 @@ class SenderGateway:
         size = abs(fnum(requested, 0.0))
         if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
             return None
-        if self._pending_close_eligible(intent, size, hold_only=True) is None:
+        eligible_cap = self._pending_close_eligible(intent, size, hold_only=True)
+        if eligible_cap is None:
             return None
         try:
-            sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0)
             before = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+            # Store the eligibility cap (this leader's sleeve AND fill-proven ownership), never the raw sleeve.
             self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms(),
-                                   cap=abs(sleeve))
+                                   cap=abs(eligible_cap))
         except Exception as exc:  # fail closed: a close that could not be held is not sent
             log_error("pending_close_add", exc)
             return None
@@ -14648,7 +14649,6 @@ class LiveCopyCore:
     def start_copy_poll_thread(self, interval_sec: float) -> None:
         """Loop mode: the copy poll gets its own thread, so the leader polls, the cycle's integrity rebuild and its
         state write never hold up ownership of the engine's own fills (run 5: up to ~90 s under load)."""
-        self._load_held_entries()  # held flip entries from before a restart are re-held, not dropped
         if getattr(self, "_copy_thread", None) is not None:
             return
         interval = max(0.25, float(interval_sec))
@@ -17021,6 +17021,7 @@ def main() -> None:
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
         core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
+        core._load_held_entries()  # held flip entries from before a restart are re-held in EVERY mode, not dropped
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
         try:
