@@ -260,3 +260,26 @@ def test_unreadable_fills_retry_is_bounded_and_stops_cancelling():
     assert gw.retry_pending_withdrawal("standing", "wallet|BTC") == []
     assert cancels == []
     assert "wallet|BTC" in gw._standing_closes
+
+
+def test_cancelled_standing_close_releases_its_remainder_reservation():
+    """Regression (run4 P3): the standing close of a transferred remainder reserves under <intent>:remainder. Once the
+    cancel is confirmed and its fills are read, that reservation must be released, or the next close is refused."""
+    gw, ledger = _ioc_reservation("standing_release")
+    assert ledger.transfer_close_remainder("ioc", "ioc:remainder", 0.6, 1.0) == 0.6
+    ledger.settle_close("ioc:remainder", hold=True)
+    c.STANDING_CLOSES_FILE = TMP / "standing_release" / "standing.json"
+    gw._standing_closes = {"wallet|BTC": {"oid": "777", "size": 0.6, "side": "SELL", "coin": "BTC", "wallet": "0xw",
+                                          "intent_id": "ioc", "reservation_id": "ioc:remainder",
+                                          "netted_size": 0.6}}
+    gw.audit = SimpleNamespace(append_reconciliation=lambda *a, **k: None)
+    gw._resting_lock = __import__("threading").Lock()
+    gw._cancel_order = lambda exchange, sdk_coin, o: {"response": {"data": {"statuses": ["success"]}}}
+    gw._exchange_client_for_coin = lambda coin: (object(), "BTC")
+    c._XNET = FakeXnet(lambda payloads: [{"ok": True, "data": {"order": {"order": {
+        "status": "canceled", "origSz": "0.6", "sz": "0.6"}}}} for _ in payloads])
+    row = {**dict(gw._standing_closes["wallet|BTC"]), "sleeve_id": "wallet|BTC"}
+    gw._withdraw_standing_closes([row], None)
+    assert "ioc:remainder" not in ledger._close_reserved()
+    # the IOC's filled, unbooked 0.4 stays protected under its own id until booked: 1.0 - 0.4 is what is left
+    assert ledger.reserve_close("wallet|BTC", "next-close", 1.0, 1.0) == 0.6
