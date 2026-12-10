@@ -6,10 +6,12 @@ import os, sys, json, tempfile, pathlib, subprocess
 def _run() -> int:
     audit = pathlib.Path(tempfile.mkdtemp(prefix="known_external_"))
     os.environ["HL_LIVE_AUDIT_DIR"] = str(audit)
+    os.environ["HL_LIVE_CONFIG_FILE"] = str(audit / "live_config.json")  # never write the repo-local config
     os.environ.setdefault("HL_FOLLOWER_NETWORK", "testnet")
     os.environ.setdefault("HL_LEADER_NETWORK", "mainnet")
     here = pathlib.Path(__file__).resolve().parent
     sys.path.insert(0, str(here))
+    import _test_isolation  # noqa: F401
     import HL_Live_Copy_Service_Core as m
     (audit / "exchange_account_snapshot.json").write_text(json.dumps({
         "ok": True, "fetched_at_ms": m.utc_now_ms(), "positions_by_coin": {"XYZ:PLTR": 0.078, "XYZ:ORCL": 0.058}}), encoding="utf-8")
