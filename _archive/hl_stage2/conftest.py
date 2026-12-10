@@ -19,7 +19,6 @@ collect_ignore = [
     "test_core_intent_outside_lock.py",
     "test_core_liq_isolated.py",
     "test_core_liq_projection.py",
-    "test_core_local_first.py",
     "test_core_memory_bounds.py",
     "test_core_no_headroom_dependency.py",
     "test_core_stuck_guard_alarm.py",
