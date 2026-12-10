@@ -1,0 +1,35 @@
+MEASURE:: workers=64
+MEASURE:: burst=300 fills, workers=64, read=900 ms, order=1000 ms, scale=1.00
+MEASURE:: sent=300 (reached the exchange), blocked locally=0
+MEASURE:: queue wait p90 = 1 ms (PR2 target 500; gates only with HL_BENCH_STRICT=1)
+MEASURE:: fill-to-ack p90 = 1915 ms (PR2 target 2000; gates only with HL_BENCH_STRICT=1)
+MEASURE:: sent fills with an info read between intent and order = 4/300 ['bench-049', 'bench-148', 'bench-198', 'bench-248']
+MEASURE:: queued fills waited>300ms = 0, late = 0
+MEASURE:: early-warm hits (warmed before pickup) = 0, POOL_MISS = 0 of 300 fills (cap 30)
+RESULT::BENCH_EARLY_WARM_STARTS_ON_ARRIVAL_WHEN_POOL_FREE_NOT_APPLICABLE
+RESULT::BENCH_ALL_FILLS_REACHED_A_LOCAL_OUTCOME_PASS
+RESULT::BENCH_ALL_FILLS_REACHED_FAKE_EXCHANGE_PASS
+RESULT::BENCH_ZERO_FILLS_BLOCKED_LOCALLY_PASS
+RESULT::BENCH_QUEUE_WAIT_P90_WITHIN_LIMIT_PASS
+RESULT::BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT_PASS
+MEASURE:: REQUIRED = 4 [('bench-049', 2005), ('bench-148', 2022), ('bench-198', 2032), ('bench-248', 2015)]
+MEASURE:: STALE = 0 []
+MEASURE:: AVOIDABLE = 0 []
+MEASURE:: NO_MID_READ = 0 []
+RESULT::BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER_PASS
+RESULT::BENCH_ZERO_INFO_RULE_ALLOWS_REQUIRED_ONLY_PASS
+INFO:: offending reads by mid cache age: REQUIRED=4 STALE=0 AVOIDABLE=0 NO_MID_READ=0
+MEASURE:: stage=ws_received_to_send n=300 p50_ms=116 p95_ms=913
+MEASURE:: stage=ws_to_intent n=300 p50_ms=51 p95_ms=902
+MEASURE:: stage=enqueued_ms_to_picked_up_ms n=300 p50_ms=0 p90_ms=0 p95_ms=1
+MEASURE:: stage=picked_up_ms_to_process_started_ms n=300 p50_ms=4 p90_ms=5 p95_ms=6
+MEASURE:: stage=process_started_ms_to_prewarm_done_ms n=300 p50_ms=1 p90_ms=770 p95_ms=881
+MEASURE:: stage=prewarm_done_ms_to_lock_acquired_ms n=300 p50_ms=0 p90_ms=17 p95_ms=20
+MEASURE:: stage=lock_acquired_ms_to_intent_written_ms n=300 p50_ms=8 p90_ms=80 p95_ms=90
+MEASURE:: stage=intent_written_ms_to_exchange_call_started_ms n=300 p50_ms=19 p90_ms=56 p95_ms=79
+MEASURE:: stage=exchange_call_started_ms_to_exchange_call_finished_ms n=300 p50_ms=1000 p90_ms=1001 p95_ms=1001
+MEASURE:: stage=fake_exchange_call_start_to_finish n=300 p50_ms=1000.3059 p90_ms=1000.5014 p95_ms=1000.5248 source=monotonic_ns
+RESULT::BENCH_EXCHANGE_CALL_TIMING_COVERS_ALL_FILLS_PASS
+RESULT::BENCH_STAGE_METRICS_COVER_ALL_FILLS_PASS
+RESULT::BENCH_STAGE_STAMPS_PRESENT_AND_ORDERED_PASS
+TOTAL=10 FAILED=0

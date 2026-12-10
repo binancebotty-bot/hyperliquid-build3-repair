@@ -6037,9 +6037,12 @@ class SenderGateway:
         if started_key:
             timing[started_key] = utc_now_ms()
         timing["_physical_order_called"] = True
+        timing.pop("exchange_call_finished_ms", None)  # per attempt: never carry a finish stamp from an earlier attempt
         try:
             response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+            timing["exchange_call_finished_ms"] = utc_now_ms()  # physical boundary, before the terminal audit row
         except Exception as exc:
+            timing["exchange_call_finished_ms"] = utc_now_ms()  # exception path: also at the physical boundary
             if not durable_attempt:
                 raise
             if is_close and self.ledger is not None:
@@ -9624,7 +9627,7 @@ class SenderGateway:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
                                          cloid=cloid, lifecycle=lifecycle, intent=intent)
-            timing["exchange_call_finished_ms"] = utc_now_ms()
+            timing.setdefault("exchange_call_finished_ms", utc_now_ms())
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
                 if tolerance_rest:
@@ -9841,7 +9844,7 @@ class SenderGateway:
                 **({"notes": netting_note} if netting_note else {}),
             }
         except Exception as exc:
-            timing["exchange_call_finished_ms"] = utc_now_ms()
+            timing.setdefault("exchange_call_finished_ms", utc_now_ms())
             log_error("send_real", exc)
             if isinstance(exc, KeyError):
                 self._learn_sdk_incompatible(intent.fill.coin, resolved, repr(exc))

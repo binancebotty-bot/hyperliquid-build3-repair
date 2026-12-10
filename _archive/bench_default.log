@@ -1,0 +1,33 @@
+MEASURE:: workers=64
+MEASURE:: burst=300 fills, workers=64, read=900 ms, order=1000 ms, scale=1.00
+MEASURE:: sent=300 (reached the exchange), blocked locally=0
+MEASURE:: queue wait p90 = 1 ms (PR2 target 500; gates only with HL_BENCH_STRICT=1)
+MEASURE:: fill-to-ack p90 = 1931 ms (PR2 target 2000; gates only with HL_BENCH_STRICT=1)
+MEASURE:: sent fills with an info read between intent and order = 2/300 ['bench-049', 'bench-248']
+MEASURE:: queued fills waited>300ms = 0, late = 0
+MEASURE:: early-warm hits (warmed before pickup) = 0, POOL_MISS = 0 of 300 fills (cap 30)
+RESULT::BENCH_EARLY_WARM_STARTS_ON_ARRIVAL_WHEN_POOL_FREE_NOT_APPLICABLE
+RESULT::BENCH_ALL_FILLS_REACHED_A_LOCAL_OUTCOME_PASS
+RESULT::BENCH_ALL_FILLS_REACHED_FAKE_EXCHANGE_PASS
+RESULT::BENCH_ZERO_FILLS_BLOCKED_LOCALLY_PASS
+RESULT::BENCH_QUEUE_WAIT_P90_WITHIN_LIMIT_PASS
+RESULT::BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT_PASS
+MEASURE:: REQUIRED = 2 [('bench-049', 2010), ('bench-248', 2015)]
+MEASURE:: STALE = 0 []
+MEASURE:: AVOIDABLE = 0 []
+MEASURE:: NO_MID_READ = 0 []
+RESULT::BENCH_ZERO_INFO_READS_BETWEEN_INTENT_AND_ORDER_PASS
+RESULT::BENCH_ZERO_INFO_RULE_ALLOWS_REQUIRED_ONLY_PASS
+INFO:: offending reads by mid cache age: REQUIRED=2 STALE=0 AVOIDABLE=0 NO_MID_READ=0
+MEASURE:: stage=ws_received_to_send n=300 p50_ms=164 p95_ms=944
+MEASURE:: stage=ws_to_intent n=300 p50_ms=93 p95_ms=908
+MEASURE:: stage=enqueued_ms_to_picked_up_ms n=300 p50_ms=0 p90_ms=0 p95_ms=1
+MEASURE:: stage=picked_up_ms_to_process_started_ms n=300 p50_ms=4 p90_ms=6 p95_ms=9
+MEASURE:: stage=process_started_ms_to_prewarm_done_ms n=300 p50_ms=1 p90_ms=776 p95_ms=896
+MEASURE:: stage=prewarm_done_ms_to_lock_acquired_ms n=300 p50_ms=0 p90_ms=16 p95_ms=20
+MEASURE:: stage=lock_acquired_ms_to_intent_written_ms n=300 p50_ms=11 p90_ms=108 p95_ms=230
+MEASURE:: stage=intent_written_ms_to_exchange_call_started_ms n=300 p50_ms=20 p90_ms=78 p95_ms=94
+MEASURE:: stage=exchange_call_started_ms_to_exchange_call_finished_ms n=0 p50_ms=None p90_ms=None p95_ms=None
+RESULT::BENCH_STAGE_METRICS_COVER_ALL_FILLS_PASS
+RESULT::BENCH_STAGE_STAMPS_PRESENT_AND_ORDERED_PASS
+TOTAL=9 FAILED=0
