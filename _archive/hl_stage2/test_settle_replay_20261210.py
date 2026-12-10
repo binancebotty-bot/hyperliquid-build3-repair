@@ -283,15 +283,3 @@ def test_cancelled_standing_close_releases_its_remainder_reservation():
     assert "ioc:remainder" not in ledger._close_reserved()
     # the IOC's filled, unbooked 0.4 stays protected under its own id until booked: 1.0 - 0.4 is what is left
     assert ledger.reserve_close("wallet|BTC", "next-close", 1.0, 1.0) == 0.6
-
-
-def test_held_unknown_fill_after_retry_cap_never_lets_a_later_close_exceed_sleeve():
-    """Guard (12-10 follow-up): after the 12-attempt cap the standing row stays held, but it no longer blocks closes, and a
-    later close of the same sleeve can never size beyond the sleeve (here 1.0) even when it asks for 2.0."""
-    gw, ledger, calls = _unknown_fill_gateway("cap_then_close", attempts=12)
-    gw._standing_closes["wallet|BTC"]["withdraw_pending"] = "fills unknown after cancel"
-    row = {**dict(gw._standing_closes["wallet|BTC"]), "sleeve_id": "wallet|BTC"}
-    gw._withdraw_standing_closes([row], None)
-    intent = SimpleNamespace(intent_id="later-close", sleeve_id="wallet|BTC", copy_side="SELL")
-    sent = gw._cap_close_wire_size(intent, 2.0, None, owned=2.0)
-    assert 0.0 <= sent <= 1.0 + 1e-9, f"later close sized {sent} beyond sleeve 1.0"

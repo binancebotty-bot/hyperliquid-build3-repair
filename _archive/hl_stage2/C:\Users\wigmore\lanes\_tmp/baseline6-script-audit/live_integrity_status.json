@@ -31,12 +31,12 @@
     "service_created_unledgered_stale_resolved": 0,
     "unmatched_without_terminal_state": 0
   },
-  "created_at": "2026-12-10T02:21:42.228489+00:00",
-  "created_at_ms": 1796869302227,
+  "created_at": "2026-12-10T06:22:44.808341+00:00",
+  "created_at_ms": 1796883764807,
   "hard_copy_invariant": {
     "active_red_rows": [],
     "active_red_rows_all": [],
-    "core_started_at_ms": 0,
+    "core_started_at_ms": 1796869302145,
     "counts": {
       "ACTIVE_RED": 0,
       "COPIED_AND_RECONCILED": 0,

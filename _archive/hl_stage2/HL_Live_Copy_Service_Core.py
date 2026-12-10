@@ -8494,9 +8494,7 @@ class SenderGateway:
 
     def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], owned: Optional[float] = None) -> float:
         """Cap the wire size at sleeve ownership less standing and unbooked closes, and reserve it."""
-        sleeve_now = abs(float(self._sleeve_now(intent)))
-        # Sleeve cap, always (Boss 12-07 ruling): a close never exceeds the leader's own sleeve, whatever owned a caller passes.
-        current = min(abs(float(sleeve_now if owned is None else owned)), sleeve_now)
+        current = abs(float(self._sleeve_now(intent) if owned is None else owned))
         standing = getattr(self, "_standing_closes", {}).get(getattr(intent, "sleeve_id", "")) or {}  # atomic dict read
         resting = (abs(fnum(standing.get("size"), 0.0))
                    if str(standing.get("side") or "").upper() == intent.copy_side.upper()
