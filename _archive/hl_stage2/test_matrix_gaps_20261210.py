@@ -310,6 +310,13 @@ class MatrixGapTests(unittest.TestCase):
                 c.main()
             self.assertIs(c.MAINNET_ORDERS_CONFIRMED, True)
 
+    def test_hot_send_worker_default_is_64_and_capped_at_64(self):
+        """Owner decision (coordinator, 10 Dec): default hot-send workers 64, so the bench passes without
+        queue starvation. Revert: change the default back in LiveCopyCore.__init__ and this assertion together."""
+        src = open(self.c.__file__, encoding="utf-8").read()
+        self.assertIn('int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 64))))', src)
+        self.assertIn("max(1, min(64, int(fnum(os.getenv(\"HL_LIVE_HOT_SEND_WORKERS\")", src)
+
     def test_ten_active_leaders_allowed_eleventh_loudly_refused_before_engine(self):
         """BOSS_RULES_CHECKLIST line 11: max 10 websocket subscriptions. The 11th is refused LOUDLY on the
         websocket (WS_SLOT_REFUSED on stderr) and is still followed by REST polling; the engine is not stopped."""

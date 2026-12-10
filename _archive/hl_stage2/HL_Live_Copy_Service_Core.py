@@ -13033,7 +13033,7 @@ class LiveCopyCore:
         # Run 3: one worker took ~3.5 s per order and lag grew to 81 s. Fills are spread over several workers by
         # coin: one coin always goes to the same worker, so its fills (every leader's, as they net on one
         # account) stay in order, while different coins are sent in parallel.
-        self.hot_send_workers = max(1, min(64, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 24))))
+        self.hot_send_workers = max(1, min(64, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 64))))
         self._hot_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
         self._hot_queue = self._hot_queues[0]
         # Leader exits get their own lane per worker, which the worker empties before every fill it sends.
