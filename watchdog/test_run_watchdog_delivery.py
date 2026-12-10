@@ -13,7 +13,6 @@ import run_watchdog
 
 NOW = dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc)
 _USE_DEFAULT_SENDER = object()
-CHILD_CONFIG_DIR = Path(r"C:\Users\wigmore\lanes\_tmp\cfg\alert5")
 
 
 def _clean_child_env(config_path):
@@ -35,9 +34,10 @@ def _clean_child_env(config_path):
     return env
 
 
-def _child_config(name):
-    CHILD_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    path = CHILD_CONFIG_DIR / f"{name}.json"
+def _child_config(tmp_path, name):
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    path = config_dir / f"{name}.json"
     path.write_text(json.dumps({"test_only": True, "push_env": {}}), encoding="utf-8")
     return path
 
@@ -199,8 +199,8 @@ def test_windows_process_lock_holds_through_reconciliation_rotation(tmp_path):
     holder_calls = tmp_path / "holder.sender-calls"
     network_calls = tmp_path / "network-calls"
     module_dir = Path(run_watchdog.__file__).parent
-    holder_config = _child_config("rotation-holder")
-    contender_config = _child_config("rotation-contender")
+    holder_config = _child_config(tmp_path, "rotation-holder")
+    contender_config = _child_config(tmp_path, "rotation-contender")
     holder_code = (
         "import datetime as dt, os, sys, time; from pathlib import Path; "
         f"sys.path.insert(0, {str(module_dir)!r}); "
