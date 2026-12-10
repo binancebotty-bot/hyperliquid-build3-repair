@@ -215,3 +215,48 @@ def test_standing_sizing_uses_transferred_remainder_without_second_reservation()
     capped = gw._cap_close_wire_size(intent, 1.0, None, owned=1.0)
     assert abs(capped - 0.6) < 1e-9
     assert abs(ledger._close_reserved()["ioc:remainder"]["size"] - 0.6) < 1e-9
+
+
+# --- strict-reader stuck-close guard: bounded retry, visible alert, never release, never block closes ------------
+def _unknown_fill_gateway(name, attempts=0):
+    gw, ledger = _gateway_with_ledger(name)
+    c.STANDING_CLOSES_FILE = TMP / name / "standing.json"
+    gw._standing_closes = {"wallet|BTC": {"oid": "777", "size": 1.0, "side": "SELL", "coin": "BTC",
+                                          "wallet": "0xw", "intent_id": "standing-1", "netted_size": 1.0,
+                                          "fills_unknown_attempts": attempts}}
+    gw._cancel_order = lambda exchange, sdk_coin, o: {"response": {"data": {"statuses": ["success"]}}}
+    gw._exchange_client_for_coin = lambda coin: (object(), "BTC")
+    gw._resting_lock = __import__("threading").Lock()
+    gw._sleeve_now = lambda _intent: 1.0
+    c._XNET = FakeXnet(lambda payloads: [{"ok": False, "data": None} for _ in payloads])
+    calls = []
+    gw.audit = SimpleNamespace(append_reconciliation=lambda *a, **k: calls.append((a, k)))
+    return gw, ledger, calls
+
+
+def test_unreadable_fills_raise_a_visible_critical_alert_after_repeats():
+    gw, ledger, calls = _unknown_fill_gateway("alert_after_repeats")
+    for _ in range(3):
+        row = {**dict(gw._standing_closes["wallet|BTC"]), "sleeve_id": "wallet|BTC"}
+        gw._withdraw_standing_closes([row], None)
+    critical = [k for a, k in calls if k.get("severity") == "CRITICAL"]
+    assert critical, "no CRITICAL alert after repeated unreadable fills"
+    assert critical[-1].get("exchange_order_id") == "777"
+
+
+def test_unreadable_fills_do_not_block_other_closes():
+    gw, ledger, calls = _unknown_fill_gateway("no_block", attempts=1)
+    row = {**dict(gw._standing_closes["wallet|BTC"]), "sleeve_id": "wallet|BTC"}
+    gw._withdraw_standing_closes([row], None)
+    intent = SimpleNamespace(intent_id="next-close", sleeve_id="wallet|BTC", copy_side="SELL")
+    assert gw._cap_close_wire_size(intent, 1.0, None, owned=1.0) == 1.0
+
+
+def test_unreadable_fills_retry_is_bounded_and_stops_cancelling():
+    gw, ledger, calls = _unknown_fill_gateway("bounded", attempts=12)
+    gw._standing_closes["wallet|BTC"]["withdraw_pending"] = "fills unknown after cancel"
+    cancels = []
+    gw._cancel_order = lambda exchange, sdk_coin, o: cancels.append(o) or {"response": {"data": {"statuses": ["success"]}}}
+    assert gw.retry_pending_withdrawal("standing", "wallet|BTC") == []
+    assert cancels == []
+    assert "wallet|BTC" in gw._standing_closes
