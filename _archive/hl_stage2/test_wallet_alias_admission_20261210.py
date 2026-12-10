@@ -25,14 +25,12 @@ def cfg(wallets):
 class WalletAliasAdmissionTest(unittest.TestCase):
     def test_wallet_without_alias_is_admitted_and_followed(self):
         m = cfg({W1: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}})
-        self.assertEqual(m.wallet_admission(W1), "")
-        self.assertIn(W1, m.stream_wallets())
+        self.assertIn(W1, m.stream_wallets())  # admission is gone: the wallet is followed (ADM group removed wallet_admission)
 
     def test_shared_alias_does_not_block_admission(self):
         m = cfg({W1: {"enabled": True, "mode": "ON", "sender_alias": "desk"},
                  W2: {"enabled": True, "mode": "ON", "sender_alias": "desk"}})
-        self.assertEqual(m.wallet_admission(W1), "")
-        self.assertEqual(m.wallet_admission(W2), "")
+        self.assertEqual(set(m.stream_wallets()), {W1, W2})  # both followed; a shared label never blocks
 
     def test_display_alias_is_derived_from_the_address_and_unique(self):
         m = cfg({W1: {"enabled": True, "mode": "ON", "sender_alias": "desk"},

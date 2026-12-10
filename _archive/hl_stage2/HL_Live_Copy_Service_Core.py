@@ -950,14 +950,6 @@ def _leader_flat_proven(fill) -> bool:
     return math.isfinite(value) and abs(value) <= POSITION_EPSILON
 
 
-def _wallet_admission_holds_intent(admission: str, intent: "Intent") -> bool:
-    """An alias failure blocks entries, but cannot hold a reduce against this leader's owned sleeve."""
-    return bool(admission) and not (
-        intent.reduce_only_intended
-        and abs(intent.wallet_position_before) > POSITION_EPSILON
-    )
-
-
 def _order_cap_refusal(lifecycle: str, raw_cap: Any, wire_notional: float) -> str:
     """Refusal reason for an ENTRY/ADD over the order cap, or "" when the send may go on.
     0 (or unset) means the cap is off, as the app default says. A present value that cannot be read as a
@@ -3853,13 +3845,6 @@ class ConfigManager:
             if all(w[2:2 + n] != cand for w in others) and cand not in count:
                 return cand
         return hexpart
-
-    def wallet_admission(self, wallet: str) -> str:
-        wallet = normalise_wallet(wallet)
-        cfg = self.wallet_cfg(wallet)
-        if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
-            return "WALLET_DISABLED"
-        return ""  # the address is the identity; a label never gates a wallet (coordinator 10 Dec 09:25Z)
 
     def copy_mode(self, wallet: str) -> str:
         mode = str(self.wallet_cfg(wallet).get("copy_mode", "fixed")).lower().strip()
@@ -13062,7 +13047,6 @@ class LiveCopyCore:
         self._deferred: Dict[str, Tuple[LeaderFill, float]] = {}  # fills held for unreadable exchange truth: guard key -> (fill, due)
         self._deferred_lock = threading.Lock()
         self._deferred_thread: Optional[threading.Thread] = None
-        self._admission_hold_logged: set[str] = set()
         self.async_dispatch = False  # main() turns this on in loop mode: polled fills go to the workers too
         # R0: pass a live provider, not a snapshot, so a wallet enabled later (or after a restart) is subscribed.
         self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill)
@@ -13955,28 +13939,6 @@ class LiveCopyCore:
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
-        admission = self.cfg.wallet_admission(fill.leader_wallet)
-        self._admission_hold_logged.discard(self._guard_key(fill))
-        if admission:
-            try:
-                admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
-                    fill.leader_wallet, fill.coin, fill.side)
-            except Exception:
-                admission_lifecycle = ""
-            if admission_lifecycle not in {"EXIT", "REDUCE"}:
-                # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
-                # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
-                # Integration review: a stale or already-handled fill is rejected before anything is cancelled.
-                if not stale_snapshot_replay_reason(fill) and not self._fill_already_handled(fill):
-                    self._withdraw_and_own_resting_for_leader_fill(fill)
-                try:
-                    admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
-                        fill.leader_wallet, fill.coin, fill.side)
-                except Exception:
-                    admission_lifecycle = ""
-                if admission_lifecycle not in {"EXIT", "REDUCE"}:
-                    self._hold_wallet_admission(fill, admission)
-                    return False, "WALLET_ADMISSION_HELD", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             # idempotent: a re-offered stale fill writes its deferral row once, not on every replay pass
@@ -14052,9 +14014,6 @@ class LiveCopyCore:
             except Exception:
                 _lc = ""
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
-            if admission and not _is_exit_or_reduce:
-                self._hold_wallet_admission(fill, admission)
-                return False, "WALLET_ADMISSION_HELD", None
             if _is_exit_or_reduce:
                 # Always re-attempt exits across session restarts. Track in processed so the
                 # fill isn't endlessly retried — one attempt per session is enough.
@@ -14107,12 +14066,6 @@ class LiveCopyCore:
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
-            if _wallet_admission_holds_intent(admission, intent):
-                self._hold_wallet_admission(fill, admission)
-                self._hold_built_entry(fill, intent, admission)
-                if not result[0]:
-                    result = (False, "WALLET_ADMISSION_HELD", intent)
-                continue
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
                     self.audit.append_reconciliation(
@@ -14361,8 +14314,6 @@ class LiveCopyCore:
         path = getattr(self, "_send_attempts_path", None) or SEND_ATTEMPTS_CSV
         changed = False
         for intent_id, (fill, intent, _reason) in items:
-            if self.cfg.wallet_admission(fill.leader_wallet):
-                continue
             history = _intent_send_history(intent_id, path)
             if history is None:
                 _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
@@ -14412,25 +14363,6 @@ class LiveCopyCore:
             changed = True
         if changed:
             self._persist_held_entries()
-
-    def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
-        key = self._guard_key(fill)
-        if key not in self._admission_hold_logged:
-            self._admission_hold_logged.add(key)
-            self.audit.append_reconciliation(
-                "FILL_ADMISSION_HELD", "WALLET_ADMISSION_HELD",
-                leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id, coin=fill.coin,
-                action="HOLD_UNTIL_WALLET_ENABLED_AND_ALIAS_RESOLVES", reject_category=reason,
-                terminal_state="WALLET_ADMISSION_HELD", engine_can_send="False",
-                notes=f"fill held without dedupe until this leader is enabled and its explicit sender alias resolves; reason={reason}",
-            )
-        delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
-        with self._deferred_lock:
-            self._deferred[key] = (fill, time.monotonic() + delay)
-            if self._deferred_thread is None or not self._deferred_thread.is_alive():
-                self._deferred_thread = threading.Thread(
-                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
-                self._deferred_thread.start()
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
