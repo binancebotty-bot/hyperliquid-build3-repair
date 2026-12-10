@@ -75,6 +75,10 @@ def main() -> None:
             return {"response": {"data": {"statuses": ["success"]}}}
         gw._cancel_order = cancel
         gw._exchange_client_for_coin = lambda coin: (Exchange(), "BTC")
+        # the withdrawal reads fills through the strict reader (fills unknown = keep registered); the test reads an
+        # exchange that answers, with nothing filled unless a test sets _standing_filled_size itself
+        gw._standing_filled_size = lambda oid, size: 0.0
+        gw._standing_filled_size_strict = lambda oid, size: gw._standing_filled_size(oid, size)
         return gw
 
     def standing_row(oid=OID, placed_ms=None, position_id="POS-A"):
