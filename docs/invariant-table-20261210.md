@@ -84,7 +84,7 @@ Each file run per-file, headless, `HL_LIVE_CONFIG_FILE` set to a temp config, Te
 | Checklist line | Rule | Covered by | Status |
 |---|---|---|---|
 | L5 | Leader close always gets a follower close; never blocked by caps, margin, liquidity filter, cooldown, tolerance or CLO | C5 (tolerance not built), C14 (CLO) | GAP: tolerance block on closes not proven absent; no test asserts a close bypasses tolerance |
-| L5 | Close beats an entry | none in this set | GAP (C2 flip/entry ordering test not mapped) |
+| L5 | Close beats an entry | none in this set | GAP (no test in this set) |
 | L7 | Pure close needs no extra margin; reduce-only part first, remainder as entry | none in this set | GAP |
 | L8 | Refused close rests at leader price, stays red until flat; orphan guard queues close | C6, C12 | PARTIAL: settle tests cover rest/retry, orphan guard not tested here |
 | L9 | Close not reduce-only except exchange-required; sends fill-proven owned size, not clamped to exchange net | C1, C2, C3 | PASS for owned cap; reduce-only-on-wire GAP (C3) |
@@ -101,7 +101,7 @@ Each file run per-file, headless, `HL_LIVE_CONFIG_FILE` set to a temp config, Te
 | L19 | Dust: no engine dust when asset flat on exchange | C10 (owed flat sweep 9) | PARTIAL |
 | L20 | Speed: detection to exchange reply 2 s or less | §10 latency; p90 ~1.9-2.3 s, not re-run | NOT PROVEN |
 | L21 | Replay: every leader fill ends as copied, replayed, limit plus diff, or named skip; idempotent; UNRESOLVED must be 0 | R1, R2, R3, R8 | PARTIAL: UNRESOLVED=0 is not asserted by any test in this set (GAP) |
-| L23 | 429 rate limits never pause entries or flip wallet modes | `test_t1..` 429 fix (C18) not in this set | GAP |
+| L23 | 429 rate limits never pause entries or flip wallet modes | no test in this set | GAP |
 | L24 | Mainnet only on Boss's word | none (policy) | policy, not testable here |
 
 **Lines 5 and 21 in summary:** L5 (closes never blocked by tolerance) is the largest gap and is the tolerance lane. L21 (UNRESOLVED = 0) has no test that asserts the count; that is a new gap.
