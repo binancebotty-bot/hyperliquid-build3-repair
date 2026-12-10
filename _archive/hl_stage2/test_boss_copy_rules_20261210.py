@@ -58,6 +58,9 @@ def world(tmp, wallet_cfg, follower_positions, leader_equity):
     with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as f:
         json.dump({"last_copy_poll_ms": now, "last_exchange_snapshot_refresh_ms": now, "last_exchange_snapshot_id": "snap-rules"}, f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
+    # Each case starts with no close reservations: an unbooked reservation from an earlier case holds capacity (correctly), so
+    # sharing it across cases would be test-world leakage, not behaviour under test.
+    c.atomic_write_json(core.ledger.path.with_name(core.ledger.path.stem + ".close_reservations.json"), {})
     return c, core
 
 
@@ -129,6 +132,28 @@ def main():
     intent = seeded_build(c, led, fill, 100000.0)
     status, calls = send_through_real_path(c, core, intent)
     check("R4_PROPORTIONAL_CLOSE_REDUCES_BY_LEADER_FRACTION", len(calls) == 1 and abs(calls[0]["size"] - 2.0) < 1e-9 and not calls[0]["buy"],
+          f"decision={intent.decision} status={status} calls={calls}")
+
+    # R3 fixed-mode partial close: closes are not sized by the open mode. Leader sells 5 of 10 (fraction 0.5); we hold 4: reduce 2.
+    c, core = world(tmp / "r3", {"copy_mode": "fixed", "fixed_notional": 1000}, 4.0, 100000.0)
+    led = core.ledger
+    led.sleeve(LEADER, "BTC")["signed_size"] = 4.0
+    led._recompute_net(led.data)
+    fill = c.LeaderFill("r3-close", LEADER, "BTC", "SELL", 100.0, 5.0, c.utc_now_ms(), "TEST", 0, {"startPosition": "10"})
+    intent = seeded_build(c, led, fill, 100000.0)
+    status, calls = send_through_real_path(c, core, intent)
+    check("R3_FIXED_MODE_PARTIAL_CLOSE_REDUCES_BY_LEADER_FRACTION_OF_SLEEVE", len(calls) == 1 and abs(calls[0]["size"] - 2.0) < 1e-9 and not calls[0]["buy"],
+          f"decision={intent.decision} status={status} calls={calls}")
+
+    # R3b fixed-mode leader flat: the leader sells all 10; we close our whole sleeve of 4 (not a fixed amount).
+    c, core = world(tmp / "r3b", {"copy_mode": "fixed", "fixed_notional": 1000}, 4.0, 100000.0)
+    led = core.ledger
+    led.sleeve(LEADER, "BTC")["signed_size"] = 4.0
+    led._recompute_net(led.data)
+    fill = c.LeaderFill("r3b-flat", LEADER, "BTC", "SELL", 100.0, 10.0, c.utc_now_ms(), "TEST", 0, {"startPosition": "10"})
+    intent = seeded_build(c, led, fill, 100000.0)
+    status, calls = send_through_real_path(c, core, intent)
+    check("R3B_FIXED_MODE_LEADER_FLAT_CLOSES_WHOLE_SLEEVE", len(calls) == 1 and abs(calls[0]["size"] - 4.0) < 1e-9 and not calls[0]["buy"],
           f"decision={intent.decision} status={status} calls={calls}")
 
     total = len(RESULTS)
