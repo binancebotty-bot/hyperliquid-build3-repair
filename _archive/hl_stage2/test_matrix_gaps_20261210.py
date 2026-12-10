@@ -76,7 +76,6 @@ class MatrixGapTests(unittest.TestCase):
         prefix = self._testMethodName + "-" + str(self.seq)
         c.atomic_write_json(c.LIVE_CONFIG_FILE, {
             "auto_send_enabled": True,
-            "known_external_coins": ["BTC"] if external else [],
             "global_controls": {"send_mode": "ON", "marketable_bps": 5,
                                 "max_close_adverse_diff_pct": 1.0, "min_notional": 1,
                                 "min_24h_notional_usd": 0, "symbol_blocklist": []},
@@ -225,7 +224,14 @@ class MatrixGapTests(unittest.TestCase):
     def test_user_owned_coin_does_not_veto_leader_entry_or_adopt_external_size(self):
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
         gw, ledger, calls = self._world(((beta, 2, 80),), external=3)
-        intent = self._intent(alpha, "ENTRY", "BUY", net=2)
+        seed = self._intent(alpha, "ENTRY", "BUY", net=2)
+        builder = self.c.IntentBuilder(gw.cfg, ledger)
+        with patch.object(self.c, "follower_mid", return_value=100), \
+                patch.object(builder, "follower_exposure",
+                             return_value={"ok": True, "by_coin": {"BTC": {"net": 5}}}):
+            intent = builder.build(seed.fill)
+        self.assertTrue(intent.send_allowed, (intent.decision, intent.reason))
+        self.assertEqual(intent.copy_size, 1)
         result, _ = self._send(gw, intent, 100)
         self._assert_wire(calls, "Ioc", "BUY")
         self.assertTrue(result[0], result)
