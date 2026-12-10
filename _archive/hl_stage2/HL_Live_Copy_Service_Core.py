@@ -7527,7 +7527,11 @@ class SenderGateway:
         unexplained = (abs(exchange_net) > abs(manual_net) + tol
                        or (abs(exchange_net) > tol and manual_net * exchange_net < 0))
         if lifecycle in {"ENTRY", "ADD"}:
-            if unexplained:
+            # Boss ruling 10 Dec 09:10Z: a coin the follower holds outside the engine (known_external_coins) is copied
+            # into our own sleeve only; the outside holding does not block a leader entry. Coins the engine already holds stay gated.
+            known_external = {canonical_coin_key(x) for x in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
+            external_only = coin_key in known_external and abs(manual_net) <= POSITION_EPSILON
+            if unexplained and not external_only:
                 # the engine could open here but never close (closes into an unexplained position are refused
                 # below), so each round trip would leave another position it can't close: no entries either
                 block = self._ownership_gate_block(
