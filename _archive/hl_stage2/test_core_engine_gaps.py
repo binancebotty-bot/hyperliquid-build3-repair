@@ -273,6 +273,14 @@ def main() -> None:
         # W3: reload with 11 wallets must NOT be a wallet-count entry block under the new rule.
         check("W3_RELOAD_OVER_LIMIT_DOES_NOT_BLOCK_ENTRIES", core._entry_sends_blocked_reason != "TOO_MANY_ACTIVE_WALLETS",
               core._entry_sends_blocked_reason)
+        # Review (12-10, MEDIUM): the eleventh wallet must reach the normal send path, not just avoid one reason string.
+        e11 = eleventh[0]
+        led11 = c.ManualLedger(path=tmp / "w3_e11.json")
+        fill11 = c.LeaderFill("w3-e11", e11, "BTC", "BUY", 100.0, 1.0, c.utc_now_ms(), "TEST", 0, {"startPosition": "0"})
+        i11 = c.IntentBuilder(c.ConfigManager(), led11).build(fill11)
+        check("W3_ELEVENTH_WALLET_ENTRY_REACHES_NORMAL_SEND_PATH", i11.decision == "ENTRY_ALLOWED" and i11.send_allowed,
+              f"{i11.decision} {i11.reason}")
+        check("W3_ELEVENTH_WALLET_ENTRY_IS_POLLED_NOT_DROPPED", e11 in set(core.poll_wallets()), str(core.poll_wallets()))
     finally:
         c._follower_dex_names = saved_dex
     config(gc={"max_daily_loss_usd": 50}, all_wallets=wallets(1))

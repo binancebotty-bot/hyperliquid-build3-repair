@@ -7550,7 +7550,19 @@ class SenderGateway:
             return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_AUDIT_PROOF", audit_reason)
         exchange, exchange_reason = self._persisted_exchange_positions()
         if exchange_reason:
-            return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_EXCHANGE_PROOF", exchange_reason)
+            if lifecycle not in {"REDUCE", "EXIT"} and not intent.reduce_only_intended:
+                return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_EXCHANGE_PROOF", exchange_reason)
+            # Review fix (12-10, HIGH; Boss checklist line 9): an unreadable exchange read never blocks a CLOSE. The close is
+            # sized from the owned sleeve below (no sleeve = held there). The unreadable read is alerted, not a hold.
+            exchange = {}
+            try:
+                self.audit.append_reconciliation(
+                    "EXCHANGE_READ", "CLOSE_SENT_EXCHANGE_UNREADABLE", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    severity="CRITICAL", terminal_state="CLOSE_OWNED_SIZE", action="CLOSE_NOT_BLOCKED_BY_UNREADABLE_EXCHANGE",
+                    notes=f"exchange read unreadable ({exchange_reason}); close sized from the owned sleeve, not blocked")
+            except Exception as exc:
+                log_error("close_unreadable_exchange_alert", exc)
         snap = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
         if lifecycle in {"ENTRY", "ADD"} and coin_key.startswith("XYZ:") and not (isinstance(snap, dict) and snap.get("xyz_read_ok") is True):
             # the XYZ read failed, so the account may hold an unseen XYZ position; closes are never blocked here
@@ -9466,9 +9478,16 @@ class SenderGateway:
                     if not profitable:
                         # Outside tolerance AND not profitable: rest GTC at leader price, do not send IOC
                         # Double-rest prevention: check if this sleeve already has a tolerance rest
+                        _rest_undersized, _undersized_row = False, {}
                         with self._resting_lock:
                             existing_rest = self._standing_closes.get(intent.sleeve_id)
-                            if existing_rest and existing_rest.get("oid"):
+                            # Review fix (12-10, HIGH): a standing rest smaller than the sleeve's remaining owned close leaves part
+                            # of this close unsent. Compared, never assumed covered.
+                            _rest_undersized = bool(existing_rest and existing_rest.get("oid") and
+                                                    abs(fnum(existing_rest.get("size"), 0.0)) + POSITION_EPSILON < abs(fnum(intent.copy_size, 0.0)))
+                            if _rest_undersized:
+                                _undersized_row = {**dict(existing_rest), "sleeve_id": intent.sleeve_id}
+                            if existing_rest and existing_rest.get("oid") and not _rest_undersized:
                                 # Already has a resting tolerance close; do not rest again, alert instead
                                 self.audit.append_reconciliation(
                                     "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST",
@@ -9476,7 +9495,7 @@ class SenderGateway:
                                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                                     notes=f"adverse_bps={adverse_bps:.2f}; limit={intent.fill.price}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; duplicate rest prevented; existing oid={existing_rest.get('oid')}")
                                 return False, "TOLERANCE_REST_ALREADY_ACTIVE", {"status": "TOLERANCE_REST_ALREADY_ACTIVE", "exchange_called": False, "write_send_attempt": False, "notes": "duplicate tolerance rest prevented; existing standing close remains active"}
-                            else:
+                            elif not _rest_undersized:
                                 rest_gtc_at_leader = True
                                 tolerance_rest = True
                                 limit_px = intent.fill.price  # leader price
@@ -9488,6 +9507,18 @@ class SenderGateway:
                                     leader_wallet=intent.fill.leader_wallet,
                                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                                     notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; resting GTC at leader price")
+                        if _rest_undersized:
+                            # Withdraw the undersized rest, then requeue this close (held, re-offered at the full owned size).
+                            # It is never sent beside the old rest, and it is never dropped.
+                            self._withdraw_standing_closes([_undersized_row], None)
+                            self.audit.append_reconciliation(
+                                "CLOSE_TOLERANCE", "CLOSE_TOLERANCE_REST_UNDERSIZED", leader_wallet=intent.fill.leader_wallet,
+                                leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                severity="CRITICAL", terminal_state="CLOSE_REQUEUED", action="WITHDRAW_UNDERSIZED_REST_THEN_REQUEUE",
+                                notes=f"standing rest {_undersized_row.get('size')} smaller than owned remainder {abs(intent.copy_size)}; withdrawn, close requeued")
+                            return False, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", {
+                                "status": "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", "exchange_called": False, "write_send_attempt": False,
+                                "notes": "undersized standing rest withdrawn; close requeued for retry at the owned size"}
                     else:
                         # Outside tolerance BUT profitable: alert only, send marketable (IOC)
                         self.audit.append_reconciliation(
