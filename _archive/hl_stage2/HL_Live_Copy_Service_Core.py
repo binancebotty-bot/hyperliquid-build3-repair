@@ -5887,8 +5887,8 @@ class SenderGateway:
         timing["_physical_order_called"] = False
         durable_attempt = intent is not None
         if durable_attempt and timing.get("_prepared_physical_cloid") != cloid:
-            attempt_id = stable_hash(["physical-attempt", intent.intent_id, os.urandom(16).hex()])
-            cloid = "0x" + os.urandom(16).hex()
+            cloid = cloid or generate_cloid(intent.intent_id)  # the deterministic cloid, never a random one
+            attempt_id = str(timing.get("send_attempt_id") or generate_attempt_id(intent.intent_id))
             timing["send_attempt_id"] = attempt_id
             timing["send_cloid"] = cloid
             self._begin_pending_send(intent, tif, "PHYSICAL_" + tif.upper(), limit_px, size, cloid, timing)
@@ -5946,6 +5946,7 @@ class SenderGateway:
                     "error": error, "timing": timing}
         try:
             self._append_real_attempt(intent, status, terminal)
+            timing["_terminal_row_written"] = True  # the send_if_allowed caller must not append a second terminal row
         except Exception as audit_exc:
             log_error("physical_send_journal_final", audit_exc)
         timing.pop("_prepared_physical_cloid", None)
@@ -8949,7 +8950,7 @@ class SenderGateway:
                         rec["oid"] = str(result_row.get("oid") or "") if isinstance(result_row, dict) else ""
                         if rec["last_status"] in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
                             self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
-        if result.get("exchange_called"):
+        if result.get("exchange_called") and not (result.get("timing") or {}).get("_terminal_row_written"):
             self._append_real_attempt(intent, send_status, result)
             reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
             if reduced_ms and send_status == "ORDER_FILLED":
@@ -8976,8 +8977,8 @@ class SenderGateway:
         timing = timing if isinstance(timing, dict) else self._base_timing(intent)
         timing.setdefault("send_real_started_ms", utc_now_ms())
         # T1a: one deterministic attempt_id + cloid for this send; the pending row and the final update share them
-        timing.setdefault("send_attempt_id", stable_hash(["attempt", intent.intent_id, os.urandom(16).hex()]))
-        timing.setdefault("send_cloid", "0x" + os.urandom(16).hex())
+        timing.setdefault("send_attempt_id", generate_attempt_id(intent.intent_id))
+        timing.setdefault("send_cloid", generate_cloid(intent.intent_id))
         timing["symbol_resolve_started_ms"] = utc_now_ms()
         resolved = self._resolve_coin(intent.fill.coin)
         timing["symbol_resolve_finished_ms"] = utc_now_ms()

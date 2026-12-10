@@ -340,7 +340,8 @@ def main() -> None:
     cloids_c, oids_c = s._engine_owned_cloids_and_oids()
     sent_cloid_c = fake_c.calls[0]["cloid"] if fake_c.calls else ""
     check("C3_THE_SENT_ORDER_IS_ENGINE_OWNED_BY_ITS_DURABLE_CLOID",
-          bool(sent_cloid_c) and sent_cloid_c in cloids_c and sent_cloid_c != c.generate_cloid(it_c.intent_id),
+          # the cloid is the deterministic per-intent one (T1a, the pending row written before the send), and it is owned.
+          bool(sent_cloid_c) and sent_cloid_c in cloids_c and sent_cloid_c == c.generate_cloid(it_c.intent_id),
           "cloid=%s owned=%s" % (sent_cloid_c, sent_cloid_c in cloids_c))
     st = c.build_live_integrity_status()
     counts = st.get("counts") or {}
