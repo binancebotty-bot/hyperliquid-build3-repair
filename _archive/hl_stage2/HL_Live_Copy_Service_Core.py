@@ -5394,29 +5394,6 @@ class IntentBuilder:
         self._exposure_pending.append((coin, units, value_px))
         return ""
 
-    def blocked_locally(self, fill: LeaderFill, entry_block_reason: str = "") -> bool:
-        """True when this fill will end in a local block before any exchange call: wallet off, CLO entry, symbol
-        not allowed for an entry, no owned sleeve for a leader close, or entries blocked. Uses only local state
-        (the same early tests as _decision / send_if_allowed), so it makes NO network call. Used to skip prewarm
-        for fills that cannot reach the exchange; a wrong "False" costs only the old behaviour, and a wrong
-        "True" only skips a cache warm-up (build() still refetches anything missing or too old)."""
-        try:
-            wallet = fill.leader_wallet
-            if not self.cfg.wallet_enabled(wallet) or self.cfg.wallet_mode(wallet) == "OFF":
-                return True
-            lifecycle, _ = self.ledger.classify_leader_side_for_wallet(wallet, fill.coin, fill.side)
-            if lifecycle in {"ENTRY", "ADD"}:
-                if entry_block_reason or self.cfg.wallet_mode(wallet) == "CLO":
-                    return True
-                if not self.cfg.is_symbol_allowed(fill.coin)[0]:
-                    return True
-                if (abs(self.ledger.wallet_coin_position(wallet, fill.coin)) <= POSITION_EPSILON
-                        and self._is_leader_close_fill(fill)):
-                    return True
-            return False
-        except Exception:
-            return False
-
     def build_all(self, fill: LeaderFill, entry_block_reason: str = "") -> List[Intent]:
         raw = fill.raw or {}
         leader_start = _parse_leader_start(raw.get("startPosition"))
@@ -13182,8 +13159,6 @@ class LiveCopyCore:
             stamps = (fill.raw or {}).get("_stamps") or {}
             if stamps.get("process_started_ms") or utc_now_ms() - int(fnum(stamps.get("enqueued_ms"), utc_now_ms())) > 3000:
                 return  # a worker already took the fill (it does its own prewarm), or the early pool is behind: a stale warm only costs info weight
-            if self.intent_builder.blocked_locally(fill, ""):
-                return
             self._prewarm_with_parity(fill, False)
         except Exception as exc:
             log_error("early_prewarm", exc)
@@ -14075,10 +14050,7 @@ class LiveCopyCore:
         # fill read are network calls, so they are made before the send lock; only the ledger update is under it.
         withdrawn = self.sender.cancel_resting_entries_against(fill)
         withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn) if withdrawn else None
-        # only fills that can reach the exchange pay for the mid/exposure reads (a locally blocked fill keeps only
-        # the cached leader-equity read that sizing needs)
-        local_block = self.intent_builder.blocked_locally(fill, entry_block_reason)
-        self._prewarm_with_parity(fill, local_block)
+        self._prewarm_with_parity(fill, False)
         stamp_fill(fill, "prewarm_done_ms")
         with self._send_lock:
             stamp_fill(fill, "lock_acquired_ms")
