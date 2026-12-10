@@ -73,7 +73,9 @@ def main():
     c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(exposure)
     c.LEADER_FETCHER = c.EXPOSURE_FETCHER
     wallets = {
-        w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12, enabled_at_ms=c.utc_now_ms() - 12 * DAY)
+        # enabled_at_ms set = a newly enabled wallet, which must resolve its explicit sender_alias (admission gate, 10 Dec)
+        w: dict(enabled=True, mode="ON", copy_mode="fixed", fixed_notional=12, enabled_at_ms=c.utc_now_ms() - 12 * DAY,
+                sender_alias=("alias-a" if w == LEADER_A else "alias-b"))
         for w in (LEADER_A, LEADER_B)
     }
     c.atomic_write_json(
@@ -124,6 +126,10 @@ def main():
     st["last_leader_poll_cursor_ms"] = {}  # CR-REPLAY: no cursor, backstop starts at now-24h
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
 
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.sender._pre_send_ownership_gate = lambda intent: (
         True,

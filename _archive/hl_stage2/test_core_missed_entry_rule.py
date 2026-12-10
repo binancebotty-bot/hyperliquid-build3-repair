@@ -96,7 +96,7 @@ def main() -> None:
         def __init__(self, replies=None):
             self.calls, self.cancels, self.replies = [], [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -143,6 +143,11 @@ def main() -> None:
             c.HLAccount, c.HLExchange = saved
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
         return ok, status, res, fake, gw, intent
+
+    # a live cycle always has a fresh validated follower stamp: the entry gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
 
     # ---- M2: one network ---------------------------------------------------------------------------
     saved_leader = c.LEADER_NETWORK
@@ -359,7 +364,10 @@ def main() -> None:
           starts and abs(starts[-1] - (now - 3 * 86400000 - c.LEADER_POLL_OVERLAP_MS)) < 60000, f"{starts} now={now}")
     c._drain_status_write_workers()
     state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
-    state["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 9 * 86400000}
+    # 10 Dec (any-age ruling): a 9-day-old cursor is replayed, no 7-day clamp. The old M7 check that demanded a
+    # LEADER_HISTORY_GAP row for it is RETIRED: the replay itself is the proof, asserted below.
+    cur9 = c.utc_now_ms() - 9 * 86400000
+    state["last_leader_poll_cursor_ms"] = {LEADER: cur9}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
     # the leader poll is paced (30 s while the feed is open): the previous cycle just polled, so this cycle is only due if
     # the pace is reset. Without the reset the cycle skips the poll and no gap row is written, depending on the feed state.
@@ -367,9 +375,8 @@ def main() -> None:
     c._drain_status_write_workers()
     core.run_cycle(use_source_csv=False, poll_live=True)
     c._drain_status_write_workers()
-    rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r.get("status") == "LEADER_HISTORY_GAP"]
-    check("M7_GAP_BEYOND_7_DAYS_REPORTED", rows and rows[-1]["event"] == "SEND_TERMINAL"
-          and "MANUAL_REVIEW" in rows[-1]["action"], str(rows[-1:])[:200])
+    check("M7_GAP_BEYOND_7_DAYS_REPLAYED_AT_ANY_AGE", starts and abs(starts[-1] - (cur9 - c.LEADER_POLL_OVERLAP_MS)) < 60000,
+          f"starts={starts[-1:]} expected={cur9 - c.LEADER_POLL_OVERLAP_MS}")
 
     pages = {"n": 0}
 
@@ -442,7 +449,7 @@ def main() -> None:
 
     # R4 an exception while placing a resting limit: look it up, never send a second one
     class RaisingGtc(FakeExchange):
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             raise TimeoutError("read timed out")
     open_orders = {"rows": []}
@@ -537,7 +544,7 @@ def main() -> None:
 
         # A2 the leader's close is handled by another thread while our entry is in flight and then fills
         class RacingExchange(FakeExchange):
-            def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
                 s = fill("SELL")   # what the other thread records when it handles the leader's close
                 gw8._leader_side_seen_ms[(c.normalise_wallet(LEADER), c.canonical_coin_key("BTC"), "SELL")] = s.timestamp_ms
                 return FakeExchange.order(self, coin, is_buy, size, px, tif, reduce_only)
@@ -592,6 +599,10 @@ def main() -> None:
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_copy_poll_ms"] = last
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+    # the copy cursor is read from the copy thread's small state file first (run 5); set it there too (10 Dec)
+    cps = c.load_json(c.COPY_POLL_STATE_FILE, {}) or {}
+    cps["last_copy_poll_ms"] = last
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, cps)
     starts7 = []
     core.copy_ingestor.poll_copy_account_fills = lambda w, s0, s1, **k: starts7.append(s0) or ([], "COPY_ACCOUNT_POLL_PARTIAL")
     res = core._own_fills_of_withdrawn_limits([{"oid": "601", "coin": "BTC", "placed_ms": last - 5 * 86400000}])

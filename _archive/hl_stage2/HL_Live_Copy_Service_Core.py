@@ -1233,11 +1233,15 @@ def _validated_truth_stale_reason() -> str:
     if not stamp or utc_now_ms() - stamp > limit_ms:
         return "COPY_POLL_STALE"
     return ""
-def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0) -> int:
+def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0,
+                         enabled_at_ms: int = 0) -> int:
     """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
-    age, so there is no catch-up clamp. A cursor of 0 (never polled) backfills the window instead."""
+    age, so there is no catch-up clamp. With no cursor (never polled, or cleared), a wallet with an enable record
+    replays from its enable time (fills before enabling are never copied); a wallet without one backfills the window."""
     if cursor_ms > 0:
         return max(0, int(cursor_ms) - int(overlap_ms))
+    if int(enabled_at_ms or 0) > 0:
+        return max(0, int(enabled_at_ms) - int(first_overlap_ms))
     return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
 
 
@@ -13702,21 +13706,28 @@ class LiveCopyCore:
                 return False, "WALLET_ADMISSION_HELD", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            self.audit.append_reconciliation(
-                "REPLAY_DEFERRED", stale_reason,
-                leader_wallet=fill.leader_wallet,
-                leader_fill_id=fill.leader_fill_id,
-                coin=fill.coin,
-                action="DEFERRED_TO_CURSOR_POLL",
-                reject_category=stale_reason,
-                terminal_state=stale_reason,
-                notes=(
-                    f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
-                    f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
-                    f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
-                    "blocked before intent build and exchange.order"
-                ),
-            )
+            # idempotent: a re-offered stale fill writes its deferral row once, not on every replay pass
+            _defer_seen = self.__dict__.setdefault("_stale_defer_rows_written", set())
+            _defer_key = (fill.leader_fill_id, stale_reason)
+            if _defer_key not in _defer_seen:
+                if len(_defer_seen) > 100000:
+                    _defer_seen.clear()
+                _defer_seen.add(_defer_key)
+                self.audit.append_reconciliation(
+                    "REPLAY_DEFERRED", stale_reason,
+                    leader_wallet=fill.leader_wallet,
+                    leader_fill_id=fill.leader_fill_id,
+                    coin=fill.coin,
+                    action="DEFERRED_TO_CURSOR_POLL",
+                    reject_category=stale_reason,
+                    terminal_state=stale_reason,
+                    notes=(
+                        f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
+                        f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
+                        f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
+                        "blocked before intent build and exchange.order"
+                    ),
+                )
             return False, stale_reason, None
         # Pre-enable silence is the single rule in dedupe.pre_enable (checked above): enabled_at_ms, engine start as fallback.
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
@@ -14759,7 +14770,8 @@ class LiveCopyCore:
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS)
+                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS,
+                                                       self.cfg.enabled_at_ms(w))
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
                             'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,

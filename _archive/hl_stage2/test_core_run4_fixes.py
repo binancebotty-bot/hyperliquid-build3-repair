@@ -96,7 +96,7 @@ def main() -> None:
         def __init__(self, replies=None):
             self.calls, self.replies = [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -160,6 +160,10 @@ def main() -> None:
           f"{m.size} {m.price} {m.raw}")
 
     config(copy_mode="proportional")
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core._hot_queues = [queue.Queue() for _ in range(core.hot_send_workers)]   # not drained: look at what is queued
     core.dedupe.live_start_ms = 1   # fixture: these fills are live-period fills (timestamps are minutes old), not pre-start history
@@ -310,7 +314,7 @@ def main() -> None:
             super().__init__(replies)
             self.cancels, self.cancel_reply = [], cancel_reply
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             if tif["limit"]["tif"] == "Gtc" and not self.replies:   # a fresh order id per standing close
                 self.calls.append({"px": px, "tif": "Gtc", "buy": is_buy, "size": size, "reduce_only": reduce_only})
                 next_oid[0] += 1
@@ -406,7 +410,7 @@ def main() -> None:
     c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     led = ledger("p7", a_btc=2.0)
     class FlipOffExchange(FakeExchange):
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             response = super().order(coin, is_buy, size, px, tif, reduce_only)
             config(send=False, marketable_bps=20)  # turn the switch off after the first IOC, before its retry
             return response
