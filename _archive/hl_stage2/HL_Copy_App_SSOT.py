@@ -7154,12 +7154,12 @@ def api_state() -> JSONResponse:
     metadata instead of row counts so it remains fast as datasets grow.
     """
     live_config = _load_live_copy_config()
-    wallet_gate = load_json(WALLET_GATE_FILE, {})
+    # the copying wallets come from the live config the engine reads (enabled and not OFF), not the retired wallet_gate.json
     gate_on = []
-    if isinstance(wallet_gate, dict):
-        for wallet, cfg in wallet_gate.items():
-            if isinstance(cfg, dict) and str(cfg.get("mode") or "").upper() == "ON":
-                gate_on.append(str(wallet).lower())
+    wallets_cfg = live_config.get("wallets") if isinstance(live_config.get("wallets"), dict) else {}
+    for wallet, cfg in wallets_cfg.items():
+        if isinstance(cfg, dict) and bool(cfg.get("enabled", True)) and str(cfg.get("mode") or "ON").upper() != "OFF":
+            gate_on.append(str(wallet).lower())
     def _file_meta(path: Path) -> Dict[str, Any]:
         try:
             if not path.exists():
