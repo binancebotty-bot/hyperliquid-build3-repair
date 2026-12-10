@@ -40,6 +40,9 @@ c.follower_mid = lambda coin: MIDS.get(coin, 0.0)
 class Crash(BaseException):
     """Simulated process death between the marker write and the send."""
 
+# Harness (12-10): holds and releases need FILL-PROVEN ownership (merged rule 0e189829). The incident fills are not in this
+# fixture, so prove each coin owned as its sleeve (NET), which is what those fills proved on the incident.
+c.SenderGateway._fill_proven_owned_strict = lambda self, intent: abs(NET.get(str(intent.fill.coin), 0.0))
 def seed_ledger(led):
     """The real ledger state for the incident: one leader sleeve per coin, and the coin net, all SHORT."""
     for coin, v in NET.items():
@@ -49,26 +52,35 @@ def seed_ledger(led):
         led.data.setdefault("by_coin_net", {})[coin] = {"signed_size": v}
     led._save()
 
+import itertools as _it
+_LEDGER_SEQ = _it.count()
+_CUR = {}
 def fresh_world():
     for p in (MARKER, c.PENDING_CLOSE_FILE):
         if p.exists():
             p.unlink()
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {k: {"signed_size": v} for k, v in NET.items()}})
-    led = c.ManualLedger(path=tmp / "led_e2e.json")
+    # Harness (12-10): each scenario starts from the incident state. A ledger shared across scenarios carries the
+    # fills of the previous one, so the position reads already closed and nothing is (correctly) sent.
+    _CUR["ledger"] = tmp / ("led_e2e_%d.json" % next(_LEDGER_SEQ))
+    led = c.ManualLedger(path=_CUR["ledger"])
     seed_ledger(led)
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     g.pending_close.clear_all()
     for coin, amt, ts in ROWS:
         g.pending_close.add(LEADER, coin, "BUY", amt, ts)
     orders = []
-    def place(exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, timing=None, started_key="", cloid=None, lifecycle="ENTRY"):
+    def place(exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, timing=None, started_key="", cloid=None, lifecycle="ENTRY", intent=None):  # intent: the production _place_order passes it (harness, 12-10)
         filled = min(size, FILL_CAP.get(sdk_coin, size))
         orders.append({"coin": sdk_coin, "is_buy": is_buy, "size": size, "filled": filled, "reduce_only": reduce_only,
                        "tif": tif, "limit_px": limit_px, "lifecycle": lifecycle})
         return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
             {"filled": {"totalSz": str(filled), "avgPx": str(limit_px), "oid": len(orders)}}]}}}
     g._place_order = place
-    g._get_exchange_client = lambda *a, **k: object()
+    class _Recorder:  # orders go through place() (_place_order); this object only has to accept the cloid keyword
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            raise AssertionError("order placed around _place_order")
+    g._get_exchange_client = lambda *a, **k: _Recorder()
     g._resolve_coin = lambda coin: {"ok": True, "sdk_coin": coin, "raw_coin": coin, "min_order_value_usd": 10.0,
                                     "min_size": 0.0, "sz_decimals": 2, "price_max_decimals": 6,
                                     "sdk_order_compatible": True, "perp_dexs": [], "status": "OK"}
@@ -118,7 +130,7 @@ else:
     crashed = False
 check("CRASH_HAPPENED_BEFORE_ANY_ORDER", crashed and len(orders) == 0, (crashed, len(orders)))
 # restart: a new gateway over the same persisted files, no re-seeding
-led = c.ManualLedger(path=tmp / "led_e2e.json")
+led = c.ManualLedger(path=_CUR["ledger"])  # the same ledger as the crashed scenario, restarted
 g3 = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
 restart_orders = []
 g3._place_order = lambda exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, *a, **k: (

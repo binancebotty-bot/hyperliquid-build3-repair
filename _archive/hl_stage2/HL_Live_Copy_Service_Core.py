@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import contextlib
 import copy
 import csv
 import errno
@@ -768,6 +769,23 @@ def _lock_for(path: Path) -> "threading.RLock":
 
 _LOCK_DIAG_SEC = float(os.getenv("HL_LIVE_LOCK_DIAG_SEC", "0.15"))  # an audit append that waits longer than this logs who held the lock (0 = off)
 _LOCK_DIAG = {"last": 0.0, "n": 0}
+# Audit-append lock wait, path-specific (ruling 12-10). A close prepare waits at most _CLOSE_PREPARE_LOCK_WAIT_SEC and fails
+# closed (AUD-005: closes never wait long). Every other audit row waits up to HL_LIVE_AUDIT_LOCK_WAIT_SEC (default 2 s) so a row
+# is never lost behind another writer. Contention is logged once past the diagnostic threshold, then the wait continues.
+_CLOSE_PREPARE_LOCK_WAIT_SEC = 0.3
+_ORDINARY_LOCK_WAIT_SEC = float(os.getenv("HL_LIVE_AUDIT_LOCK_WAIT_SEC", "2.0"))
+_LOCK_BOUND_CTX = threading.local()
+
+
+@contextlib.contextmanager
+def close_prepare_lock_bound(enabled: bool = True):
+    """Within this block, audit appends on this thread use the close-prepare bound (fail closed, AUD-005)."""
+    prev = getattr(_LOCK_BOUND_CTX, "close", False)
+    _LOCK_BOUND_CTX.close = bool(enabled)
+    try:
+        yield
+    finally:
+        _LOCK_BOUND_CTX.close = prev
 
 
 def _note_lock_contention(path: Path, waited_sec: float) -> None:
@@ -1743,10 +1761,14 @@ def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
     lock = _lock_for(path)
     with prof("file_lock_wait"):
         _t0 = time.monotonic()
-        lock_timeout = max(0.01, _LOCK_DIAG_SEC or 0.15)
-        if not lock.acquire(timeout=lock_timeout):
-            _note_lock_contention(path, time.monotonic() - _t0)
-            raise TimeoutError(f"audit append lock timed out for {path.name} after {lock_timeout:.3f}s")
+        wait_s = _CLOSE_PREPARE_LOCK_WAIT_SEC if getattr(_LOCK_BOUND_CTX, "close", False) else max(0.01, _ORDINARY_LOCK_WAIT_SEC)
+        if 0 < _LOCK_DIAG_SEC < wait_s:
+            if not lock.acquire(timeout=_LOCK_DIAG_SEC):
+                _note_lock_contention(path, time.monotonic() - _t0)  # logged once past the threshold; the wait continues
+                if not lock.acquire(timeout=max(0.01, wait_s - (time.monotonic() - _t0))):
+                    raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
+        elif not lock.acquire(timeout=wait_s):
+            raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
     try:
         try:
             ensure_csv_header(path, fieldnames)
@@ -5945,6 +5967,9 @@ class SenderGateway:
         durable_attempt = intent is not None
         if durable_attempt and timing.get("_prepared_physical_cloid") != cloid:
             cloid = cloid or generate_cloid(intent.intent_id)  # the deterministic cloid, never a random one
+            if cloid != generate_cloid(intent.intent_id) and timing.get("send_cloid") != cloid:
+                # a new physical order is a new attempt: its id derives from its own cloid, never the prior attempt's id
+                timing["send_attempt_id"] = stable_hash(["attempt", intent.intent_id, cloid])
             attempt_id = str(timing.get("send_attempt_id") or generate_attempt_id(intent.intent_id))
             timing["send_attempt_id"] = attempt_id
             timing["send_cloid"] = cloid
@@ -6230,6 +6255,12 @@ class SenderGateway:
         return None
 
     def _begin_pending_send(self, intent: Intent, tif: str, order_type: str, limit_px: float, wire_size: float,
+                            cloid: str, timing: Dict[str, Any]) -> str:
+        """Close prepares use the close-prepare audit-lock bound (AUD-005); entries and adds keep the ordinary wait."""
+        with close_prepare_lock_bound(classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
+            return self._begin_pending_send_body(intent, tif, order_type, limit_px, wire_size, cloid, timing)
+
+    def _begin_pending_send_body(self, intent: Intent, tif: str, order_type: str, limit_px: float, wire_size: float,
                             cloid: str, timing: Dict[str, Any]) -> str:
         """T1a: write the send_attempts row (status pending_send, with the cloid) BEFORE the exchange call, so a
         crash after the exchange accepted the order still leaves one row naming the order. Returns its attempt_id."""
@@ -7944,11 +7975,20 @@ class SenderGateway:
                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                     action="NO_STANDING_CLOSE", terminal_state="STANDING_CLOSE_NOT_PLACED", engine_can_send="False", notes=_skip)
                 return False
+            if _sz > 0 and _min_n is not None and not _min_n(_sz):
+                # Below the minimum notional: a standing order would be refused or dust. The owed balance already holds
+                # it (never dropped); nothing is placed. Closes are never blocked, they wait for the next sweep.
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "STANDING_CLOSE_HELD_BELOW_MIN", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="HOLD_OWED_BELOW_MIN", terminal_state="STANDING_CLOSE_HELD_BELOW_MIN", engine_can_send="False",
+                    notes=f"standing remainder {_sz} at {limit_px} is below the minimum notional; owed balance kept")
+                return False
             close_size = _sz
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(intent.intent_id),
+                                                  limit_px, "Gtc", _ro, cloid=generate_cloid(f"{intent.intent_id}:exit-recovery:{close_size}:{limit_px}:Gtc"),
                                                   lifecycle=classify_send_lifecycle(intent), intent=intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
@@ -8089,7 +8129,7 @@ class SenderGateway:
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
-                                                  cloid=generate_cloid(intent.intent_id), lifecycle=lifecycle, intent=intent)
+                                                  cloid=generate_cloid(f"{intent.intent_id}:add-recovery:{wire_size}:{leader_px}:{tif}"), lifecycle=lifecycle, intent=intent)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -9670,8 +9710,11 @@ class SenderGateway:
                     retry_safe, retry_unsafe = self._pre_exchange_asset_safety(intent, resolved, retry_px, wire_size)
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
+                        # ORD-001: a changed-price retry is a new order with its own durable identity, derived from the
+                        # retry price. Reusing the first attempt's cloid made the two attempts indistinguishable on the send rows.
+                        retry_cloid = generate_cloid(f"{intent.intent_id}:ioc-retry:{retry_px}")
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False, cloid=cloid, lifecycle=lifecycle,
+                                                           retry_px, "Ioc", False, cloid=retry_cloid, lifecycle=lifecycle,
                                                            intent=intent)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
@@ -9696,9 +9739,11 @@ class SenderGateway:
                 if rest_safe and rest_px > 0 and self.resting_entry_for(intent.fill.leader_wallet, intent.fill.coin,
                                                                         intent.copy_side) is None:
                     gtc_px = rest_px
+                    # ORD-001: the resting GTC is a new physical order at a new price, so it gets its own durable cloid.
+                    rest_cloid = generate_cloid(f"{intent.intent_id}:rest-gtc:{rest_px}")
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
                                                       "Gtc", False, timing, "missed_entry_limit_started_ms",
-                                                      cloid=cloid, lifecycle=lifecycle, intent=intent)
+                                                      cloid=rest_cloid, lifecycle=lifecycle, intent=intent)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -9759,6 +9804,11 @@ class SenderGateway:
                 filled = self._filled_size(response)
                 self._settle_owed_drain(intent, timing, filled)
                 left = self._floor_wire_size(round(wire_size - filled, 10), sz_dec) if filled > 0 else 0.0
+                # Cap the standing remainder at what this intent OWES. A minimum-notional uplift makes the wire larger than
+                # the owed close; the uplift is only to clear the minimum on the first attempt, so its unfilled part is
+                # not re-sent as an extra close (12-10: ARB 94.57 wire vs 83.82 owed sent 34.57 more after a 60 fill).
+                if left > 0 and abs(intent.copy_size) > POSITION_EPSILON:
+                    left = min(left, self._floor_wire_size(round(max(0.0, abs(intent.copy_size) - filled), 10), sz_dec))
                 if left > 0:
                     recovery_live = self._queue_exit_recovery_if_needed(
                         exchange, sdk_coin, intent, limit_px, wire_size, response,

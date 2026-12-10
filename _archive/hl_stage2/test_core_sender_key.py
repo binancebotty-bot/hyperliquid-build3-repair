@@ -64,7 +64,11 @@ def main() -> None:
     import HL_Live_Copy_Service_Core as c
     # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
     import json as _json, time as _time
-    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
+    _d = c.load_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})  # the stamp must name the on-disk snapshot (head d6fbd626)
+    _sid = str(_d.get("snapshot_id") or "harness-seed") if isinstance(_d, dict) else "harness-seed"
+    if not (isinstance(_d, dict) and _d.get("snapshot_id")):
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {**(_d if isinstance(_d, dict) else {}), "snapshot_id": _sid})
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": _sid}))
     c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix="gl_")) / "engine-global.lock"  # test-only: isolate from the live machine-wide engine lock
     import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     import HL_Copy_App_SSOT as ui

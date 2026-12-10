@@ -92,6 +92,16 @@ def make_gateway():
     return gateway
 
 
+# Harness (12-10): holds and releases need FILL-PROVEN ownership (merged rule 0e189829). This fixture has no fills file;
+# prove ownership as the leader sleeve, which is what the recorded fills proved.
+c.SenderGateway._fill_proven_owned_strict = lambda self, intent: abs(fnum_sleeve(self, intent))
+def fnum_sleeve(self, intent):
+    try:
+        return float(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size", 0.0) or 0.0)
+    except Exception:
+        return 0.0
+
+
 def assert_release_refusal_then_repair(monkeypatch, reason, *, key, account, exchange):
     RELEASE_MARKER.unlink(missing_ok=True)
     gateway = make_gateway()

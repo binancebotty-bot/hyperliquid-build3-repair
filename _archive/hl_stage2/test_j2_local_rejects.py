@@ -95,7 +95,8 @@ class FakeExchange:
         self.cancels = []
         self.replies = list(replies or [])
 
-    def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+    def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+        # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
         EXCHANGE_CALLS.append({
             "coin": coin, "is_buy": is_buy, "size": size, "px": px,
             "tif": (tif.get("limit") or {}).get("tif"), "reduce_only": reduce_only

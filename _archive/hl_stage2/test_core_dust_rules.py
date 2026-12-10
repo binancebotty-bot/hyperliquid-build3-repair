@@ -17,12 +17,18 @@ A = "0x" + "a" * 40
 c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"}, "wallets": {A: {"enabled": True, "mode": "ON"}}})
 MIN = c.DEFAULT_MIN_NOTIONAL
 resolved = {"ok": True, "sdk_coin": "BTC", "raw_coin": "BTC", "min_order_value_usd": MIN}
+# Harness (12-10): pending-close holds need FILL-PROVEN ownership (merged rule, 0e189829). This fixture has no fills
+# file, so ownership would read UNKNOWN and the block would stand. Prove it as the fills would: our owned size = the sleeve.
+def _proven_owned(self, intent):
+    return abs(getattr(self, "_test_proven", 0.0))
+c.SenderGateway._fill_proven_owned_strict = _proven_owned
 def gw(exchange_net):
     led = c.ManualLedger(path=tmp / "led.json")
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     led.coin_net = lambda k: exchange_net
     led.sleeve = lambda w, k: {"signed_size": exchange_net}  # our sleeve holds the same net (one leader on the coin)
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": exchange_net}}})
+    g._test_proven = abs(exchange_net)
     return g
 def intent(lifecycle, side, size):
     fill = c.LeaderFill("f", A, "BTC", side, 100.0, size, c.utc_now_ms(), "T")
