@@ -92,7 +92,7 @@ class SettlementGatesReadiness(unittest.TestCase):
     def test_close_sent_but_not_settled_keeps_open_held(self):
         led, builder = world(-1.0)  # the sleeve is still SHORT: the close has not been booked
         h, calls, _alerts = make_holder(TMP / "unsettled.json", led, builder)
-        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1)
+        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()
         self.assertEqual(calls, [], "held flip open sent before the close settled")
         self.assertIn("res-open-intent", h._held_entries)
@@ -100,14 +100,26 @@ class SettlementGatesReadiness(unittest.TestCase):
     def test_settled_close_is_ready(self):
         led, builder = world(0.0)  # the close was booked: the pre-flip SHORT side is gone
         h, calls, _alerts = make_holder(TMP / "settled.json", led, builder)
-        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1)
+        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()
         self.assertEqual(len(calls), 1, "settled close did not release the held flip open")
+
+    def test_sleeve_crossed_but_own_close_still_reserved_keeps_open_held(self):
+        """Per-intent proof: the sleeve has crossed, but the flip's own close is still reserved (unbooked). Held."""
+        led, builder = world(0.0)
+        led.reserve_close("sleeve-x", "close-intent", 1.0, 1.0)
+        try:
+            h, calls, _alerts = make_holder(TMP / "reserved.json", led, builder)
+            h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
+            h._retry_held_entries()
+            self.assertEqual(calls, [], "flip open released while its own close is still reserved")
+        finally:
+            led.settle_close("close-intent", final_size=0.0)  # shared world file: leave no reservation behind
 
     def test_unknown_pre_flip_side_fails_closed(self):
         led, builder = world(0.0)
         h, calls, _alerts = make_holder(TMP / "unknown_side.json", led, builder)
-        h._hold_flip_open_leg(blocked_open_intent(open_fill()), 0)  # no pre-flip side recorded
+        h._hold_flip_open_leg(blocked_open_intent(open_fill()), 0, "close-intent")  # no pre-flip side recorded
         h._retry_held_entries()
         self.assertEqual(calls, [], "settlement assumed without a recorded pre-flip side")
 
@@ -116,7 +128,7 @@ class StaleZeroSizeIsResized(unittest.TestCase):
     def test_send_uses_live_size_not_the_recorded_zero(self):
         led, builder = world(0.0)
         h, calls, _alerts = make_holder(TMP / "resize.json", led, builder)
-        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1)
+        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()
         self.assertEqual(len(calls), 1)
         self.assertGreater(calls[0].copy_size, 0.0, "a zero recorded size was sent")
@@ -127,7 +139,7 @@ class StaleZeroSizeIsResized(unittest.TestCase):
         led, _builder = world(0.0)
         zero = SimpleNamespace(build=lambda fill, reason="": blocked_open_intent(fill))
         h, calls, _alerts = make_holder(TMP / "zero_fresh.json", led, zero)
-        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1)
+        h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()
         self.assertEqual(calls, [], "a zero fresh size was sent")
         self.assertIn("res-open-intent", h._held_entries)

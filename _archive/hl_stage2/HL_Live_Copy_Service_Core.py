@@ -8621,28 +8621,6 @@ class SenderGateway:
         except Exception as exc:
             log_error("owe_close_excess", exc)
 
-    def _with_owed_drain(self, intent: Intent, ex_net: float, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
-        """A close inside the readable net also sends the owed part of the same leader's earlier close, never past the net
-        (so never past flat, never crossing zero) and never more than is owed. Recorded in timing for settlement."""
-        try:
-            self._owed_stuck_check()
-            entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
-            if not entry or entry.get("side") != intent.copy_side:
-                return new_size
-            if entry.get("sleeve_after") is None or abs(self._sleeve_now(intent) - float(entry["sleeve_after"])) > POSITION_EPSILON:
-                return new_size  # the owed part belongs to an earlier position: held until flat clears it, never drained
-            room = abs(ex_net)
-            total = self._floor_wire_size(round(min(new_size + float(entry["owed"]), room), 10), sz_dec)
-            drain = round(total - new_size, 10)
-            if drain <= POSITION_EPSILON or total > room + 1e-12:
-                return new_size
-            if isinstance(timing, dict):
-                timing["owed_drain"] = drain
-            return total
-        except Exception as exc:
-            log_error("owed_drain", exc)
-            return new_size
-
     def _sleeve_now(self, intent: Intent) -> float:
         """Our ledger sleeve for this leader and coin (signed)."""
         if self.ledger is None:
@@ -14151,7 +14129,7 @@ class LiveCopyCore:
             if len(intents) > 1 and self._is_unreadable_truth_open(intent):
                 _pre = _parse_leader_start((fill.raw or {}).get("startPosition"))
                 _pre_sign = 1 if _pre > 0 else (-1 if _pre < 0 else 0)  # the leader's side before the flip
-                if not self._hold_flip_open_leg(intent, _pre_sign):  # durable BEFORE the close is sent and before the fill is confirmed
+                if not self._hold_flip_open_leg(intent, _pre_sign, intents[0].intent_id):  # durable BEFORE the close is sent and before the fill is confirmed
                     self._release_failed_flip_hold(fill.leader_fill_id, merged_ids, fill)
                     return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
                 intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
@@ -14259,7 +14237,7 @@ class LiveCopyCore:
                 and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
-    def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0) -> bool:
+    def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0, close_intent_id: str = "") -> bool:
         """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
         Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
         open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
@@ -14267,6 +14245,7 @@ class LiveCopyCore:
         Returns True only when the held record is confirmed on disk. On a failed write the in-memory entry is removed and
         a CRITICAL row is raised, so the caller sends nothing (fail closed)."""
         forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};pre_flip_sign={int(pre_sign)};"
+                                       f"flip_close={close_intent_id};"
                                        + str(intent.notes or ""))
         held = self.__dict__.setdefault("_held_entries", {})
         with self._deferred_lock:
@@ -14311,6 +14290,20 @@ class LiveCopyCore:
                 except ValueError:
                     pre = 0
         if pre not in (1, -1):
+            return False
+        # Proof per closing intent: the flip's own close must have left the reservation book (booked or released). A
+        # sleeve that happens to have crossed the sign is not enough on its own.
+        close_id = ""
+        for part in str(intent.notes or "").split(";"):
+            if part.startswith("flip_close="):
+                close_id = part.split("=", 1)[1]
+        if not close_id:
+            return False
+        try:
+            if close_id in self.ledger._close_reserved():
+                return False
+        except Exception as exc:
+            log_error("flip_close_settled_reservations", exc)
             return False
         sleeve = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)
         return sleeve * pre <= POSITION_EPSILON
