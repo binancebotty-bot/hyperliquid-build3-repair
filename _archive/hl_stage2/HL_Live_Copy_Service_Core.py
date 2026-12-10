@@ -8980,20 +8980,6 @@ class SenderGateway:
             return None
         return hit[1]
 
-    def _one_sided_book_block(self, intent: Intent) -> str:
-        """Non-empty reason when an ENTRY/ADD must not be sent because the coin's book has no bids or no asks.
-        Never applied to closes/exits (callers only ask for ENTRY/ADD). An unreadable book is not treated as
-        one-sided: the normal send path decides. HL_LIVE_ONE_SIDED_BOOK_GUARD=0 disables."""
-        if not bval(os.getenv("HL_LIVE_ONE_SIDED_BOOK_GUARD"), True):
-            return ""
-        sides = self._cached_book_sides(intent.fill.coin)  # cache only: prewarm refreshes it before the intent
-        if sides is None:
-            return ""  # no fresh book on record: allowed, as c0fa1d1f does for a failed fetch
-        bids, asks = sides
-        if bids > 0 and asks > 0:
-            return ""
-        return f"coin={intent.fill.coin} book is one-sided (bids={bids}, asks={asks})"
-
     def _close_fault_rows(self, coin: str = "") -> List[Dict[str, Any]]:
         """Standing closes resting longer than HL_LIVE_CLOSE_FAULT_SEC (default 120; 0 disables), optionally for one coin."""
         limit_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_FAULT_SEC"), 120.0)) * 1000)
@@ -9115,12 +9101,6 @@ class SenderGateway:
                     "terminal_state": "ADD_BLOCKED_CLOSE_FAULT", "reject_category": "CLOSE_FAULT",
                     "operator_action": "NO_SEND_CLOSE_FAULT", "write_reconciliation": True, "notes": fault})
                 return False, "ADD_BLOCKED_CLOSE_FAULT"
-            one_sided = self._one_sided_book_block(intent)
-            if one_sided:
-                self._append_local_block_reconciliation(intent, "ENTRY_BLOCKED_ONE_SIDED_BOOK", {
-                    "terminal_state": "ENTRY_BLOCKED_ONE_SIDED_BOOK", "reject_category": "ONE_SIDED_BOOK",
-                    "operator_action": "NO_SEND_ONE_SIDED_BOOK", "write_reconciliation": True, "notes": one_sided})
-                return False, "ENTRY_BLOCKED_ONE_SIDED_BOOK"
         timing = self._base_timing(intent)
         timing["ownership_gate_started_ms"] = utc_now_ms()
         gate_ok, gate_block = self._pre_send_ownership_gate(intent)
@@ -13697,7 +13677,7 @@ class LiveCopyCore:
                     f"side={fill.side}; copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
-        elif send_status in {"ADD_HELD_PENDING_CLOSE", "ADD_BLOCKED_CLOSE_FAULT", "ENTRY_BLOCKED_ONE_SIDED_BOOK"}:
+        elif send_status in {"ADD_HELD_PENDING_CLOSE", "ADD_BLOCKED_CLOSE_FAULT"}:
             return  # the sender wrote the hold and any overdue critical review row atomically
         elif send_status == "INTENT_NOT_SEND_ALLOWED" and not str(intent.decision or "").startswith("SEND_BLOCKED"):
             # A fill blocked before send_if_allowed (wallet OFF/CLO, symbol unavailable, etc.)

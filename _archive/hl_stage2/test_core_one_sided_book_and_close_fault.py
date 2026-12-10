@@ -55,15 +55,15 @@ class Base(unittest.TestCase):
 
 
 class OneSidedBookTest(Base):
-    def test_no_bids_blocks_entry_and_logs_reason(self):
-        s, rows = self.sender(book=(0, 5))
-        self.assertEqual(self.send(s, make_intent(lifecycle="ENTRY")), (False, "ENTRY_BLOCKED_ONE_SIDED_BOOK"))
-        self.assertIn("bids=0", rows[0][2]["notes"])
+    # G3 (Boss rule 10 Dec, simple product): a one-sided book is not an entry gate. The price check that matters is the
+    # tolerance against the leader price; an empty side sends like any other entry. Previously these asserted a block.
+    def test_no_bids_entry_is_sent_not_blocked(self):
+        s, _rows = self.sender(book=(0, 5))
+        self.assertEqual(self.send(s, make_intent(lifecycle="ENTRY")), (True, "MOCK_ORDER_SENT"))
 
-    def test_no_asks_blocks_add(self):
-        s, rows = self.sender(book=(5, 0))
-        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0)), (False, "ENTRY_BLOCKED_ONE_SIDED_BOOK"))
-        self.assertIn("asks=0", rows[0][2]["notes"])
+    def test_no_asks_add_is_sent_not_blocked(self):
+        s, _rows = self.sender(book=(5, 0))
+        self.assertEqual(self.send(s, make_intent(lifecycle="ADD", before=-3.0)), (True, "MOCK_ORDER_SENT"))
 
     def test_two_sided_book_sends(self):
         s, _ = self.sender(book=(3, 4))
@@ -76,16 +76,6 @@ class OneSidedBookTest(Base):
     def test_unreadable_book_is_not_treated_as_one_sided(self):
         s, _ = self.sender(book=None)
         self.assertEqual(self.send(s, make_intent()), (True, "MOCK_ORDER_SENT"))
-
-    def test_negative_control_without_guard_one_sided_entry_is_sent(self):
-        s, _ = self.sender(book=(0, 5))
-        s._one_sided_book_block = lambda _i: ""
-        self.assertEqual(self.send(s, make_intent()), (True, "MOCK_ORDER_SENT"))
-
-    def test_guard_can_be_disabled_by_env(self):
-        s, _ = self.sender(book=(0, 5))
-        with patch.dict(os.environ, {"HL_LIVE_ONE_SIDED_BOOK_GUARD": "0", "HL_LIVE_MOCK_SEND": "1"}):
-            self.assertEqual(s.send_if_allowed(make_intent()), (True, "MOCK_ORDER_SENT"))
 
     def test_refresh_book_counts_levels(self):
         s, _ = self.sender()
