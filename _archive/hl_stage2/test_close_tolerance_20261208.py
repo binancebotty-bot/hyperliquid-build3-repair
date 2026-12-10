@@ -30,6 +30,7 @@ import HL_Live_Copy_Service_Core as c
 
 LEADER = "0x" + "a" * 40
 CALLS = []
+_LEDGER_SEQ = 0
 ENTRY_PX = 100.0
 FOLLOWER_MID = 90.0
 
@@ -60,7 +61,9 @@ def configure(tolerance_pct):
 
 def gateway(tolerance_pct=1.0, held=1.0, entry=ENTRY_PX):
     configure(tolerance_pct)
-    led = c.ManualLedger(path=_TMP / ("ledger-%d.json" % len(CALLS)))
+    global _LEDGER_SEQ
+    _LEDGER_SEQ += 1
+    led = c.ManualLedger(path=_TMP / ("ledger-%d.json" % _LEDGER_SEQ))
     sleeve = led.sleeve(LEADER, "BTC")
     sleeve["signed_size"] = held
     # Explicit entry basis enables the profitable-close case.

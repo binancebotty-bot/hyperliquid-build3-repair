@@ -7247,7 +7247,15 @@ class SenderGateway:
                 "rests until filled or the leader reduces/closes; reconcile on the exchange if needed")
         if ok and status == "ORDER_RESTING":
             self._register_resting_entry(intent, sdk_coin, oid, px, size, why)
+            if not missed.get("take"):  # Boss 12-08 tolerance ruling: open outside tolerance rests at leader price + alert
+                self.audit.append_reconciliation(
+                    "MISSED_ENTRY_TOLERANCE", "OPEN_OUTSIDE_TOLERANCE_REST_AT_LEADER",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"adverse_bps={missed.get('adverse_bps', 0.0):.2f}; limit={px}; leader_px={missed.get('leader_px')}; "
+                          f"market_px={missed.get('market_px')}; oid={oid}; {why}")
         return ok, status, {
+
             "exchange_response": response, "oid": oid, "limit_px": px, "wire_size": size,
             "copy_notional": abs(size * px), "exchange_called": True, "error": error, "timing": timing,
             "reject_category": "" if ok else classify_reject_category(error, response),
