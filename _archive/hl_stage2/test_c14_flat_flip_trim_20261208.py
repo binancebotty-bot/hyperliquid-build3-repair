@@ -12,6 +12,9 @@ TMP = Path(tempfile.mkdtemp(prefix="c14b_"))
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(TMP), "HL_LIVE_ENV_FILE": "/nonexistent", "HL_LIVE_WS_ENABLED": "0",
                    "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet"})
 import HL_Live_Copy_Service_Core as c
+# Harness (12-10): ENTRY/ADD sizing needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE blocks sizing).
+import json as _json, time as _time
+c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}))
 
 W = "0x" + "a" * 40
 COIN = "BTC"
