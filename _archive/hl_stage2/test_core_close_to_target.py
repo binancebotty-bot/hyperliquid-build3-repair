@@ -128,11 +128,13 @@ del OWED[:]
 r = plan("SELL", 12, 12, 0.0, min_ok=OK)
 check("READABLE_FLAT_NET_STILL_SENDS_OWNED_SIZE_AT_EDGE", r == (False, 12.0, "") and OWED == [], str(r))
 
-# Exact negative proof: an opposing sleeve can make the account net flat while this leader still owns 10.
+# Flat-net ruling (12-10 18:02Z): exchange and whole-coin ledger both flat means nothing is sent, and an alert is raised.
+# The 12-07 expectation (send the owned 10 when an opposing sleeve nets the account flat) is retired. The core cannot tell
+# this apart from an opposing sleeve, because it only sees the whole-coin net, so both cases are expected to refuse here.
 flat_net_clears = []
 r = plan("SELL", 10, 0, 0.0, min_ok=OK, clear_calls=flat_net_clears)
-check("AGGREGATE_FLAT_DOES_NOT_VETO_OWNED_CLOSE_OR_CLEAR_OWED",
-      r == (False, 10.0, "") and flat_net_clears == [],
+check("AGGREGATE_FLAT_NET_SENDS_NOTHING_AND_ALERTS_OR_CLEAR_OWED",
+      r == (False, 0.0, r[2]) and "nothing to close" in r[2] and "alerted" in r[2] and flat_net_clears == [],
       f"result={r}, owed_clear_calls={flat_net_clears}")
 
 failed = [n for n, ok in R if not ok]
