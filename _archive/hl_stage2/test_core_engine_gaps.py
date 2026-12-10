@@ -134,6 +134,7 @@ def main() -> None:
 
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), c.ManualLedger(path=tmp / "rec.json"))
     gw.ledger.sleeve(LEADER, "BTC")["signed_size"] = 2.0
+    gw.ledger._recompute_net(gw.ledger.data)  # the coin net must match the sleeve, as the ledger writes it (ruling: flat-ledger check reads it)
     used = []
     real_place = gw._place_order
     _rets = []

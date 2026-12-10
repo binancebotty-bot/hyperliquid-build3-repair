@@ -127,6 +127,34 @@ class StandingCloseSizeIsChecked(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertEqual(fake.cancels, [])
 
+
+    def test_failed_withdraw_keeps_close_pending_and_never_reports_requeue(self):
+        # F2 (coordinator review 12-10): if the cancel of the undersized rest fails, the rest is still live. The close must stay
+        # pending with an alert, and must not be reported as a requeue (which would be a silent success).
+        class FailingCancel(FakeExchange):
+            def cancel(self, coin, oid):
+                self.cancels.append((coin, str(oid)))
+                return {"status": "err", "response": "cancel refused"}
+        intent = self._close_intent(1.0)
+        fake = FailingCancel()
+        gw = self._gateway(fake)
+        gw._standing_closes[intent.sleeve_id] = {
+            "oid": "777", "coin": "BTC", "sdk_coin": "BTC", "size": 0.4, "side": "SELL",
+            "intent_id": "old-rest", "leader_fill_id": "old", "position_id": "", "limit_px": 100.0, "sz_dec": 3,
+            "placed_ms": c.utc_now_ms(), "reduce_only": True, "sleeve_signed": 1.0, "wallet": LEADER,
+            "led_net": 1.0, "sleeve_tol": 0.0}
+        os.environ["HL_LIVE_HL_PRIVATE_KEY"] = "0x" + "1" * 64
+        saved = c.HLAccount, c.HLExchange
+        c.HLAccount, c.HLExchange = object, object
+        try:
+            ok, status, res = gw._send_real(intent)
+        finally:
+            c.HLAccount, c.HLExchange = saved
+            os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+        self.assertFalse(ok)
+        self.assertEqual(fake.calls, [], "a new close was placed while the undersized rest could not be cancelled")
+        self.assertNotEqual(status, c.CLOSE_REQUEUE_UNDERSIZED_STATUS, "a failed cancel was reported as a requeue")
+        self.assertIn(intent.sleeve_id, gw._standing_closes, "the undersized rest left the registry though the cancel failed")
 
 if __name__ == "__main__":
     unittest.main()

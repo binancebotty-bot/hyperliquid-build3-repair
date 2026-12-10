@@ -38,6 +38,13 @@ class MalformedFillIsLoud(unittest.TestCase):
         self.assertIsNone(c.LeaderFillIngestor.parse_fill(W, good_raw(sz="0"), "POLL"))
         self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1)
 
+    def test_invalid_wallet_fill_is_recorded_not_dropped(self):
+        # F1 (coordinator review 12-10): an invalid wallet used to return None before any record, so the fill vanished silently.
+        raw = good_raw()
+        raw.pop("user", None)
+        self.assertIsNone(c.LeaderFillIngestor.parse_fill("0xnotawallet", raw, "POLL"))
+        self.assertEqual(len(c._MALFORMED_LEADER_FILLS), 1, "invalid-wallet fill was dropped without a CRITICAL record")
+
     def test_malformed_fill_forces_integrity_red(self):
         c.LeaderFillIngestor.parse_fill(W, good_raw(coin=""), "POLL")
         st = c.build_live_integrity_status()

@@ -227,6 +227,8 @@ _MALFORMED_LEADER_FILLS: set = set()
 # A close held because a standing rest was undersized. It is requeued and re-offered (never dropped), and it is a distinct
 # status so it never feeds the audit-outage counter (that counter is for SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED only).
 CLOSE_REQUEUE_UNDERSIZED_STATUS = "SEND_NOT_ATTEMPTED_CLOSE_REQUEUE_UNDERSIZED_REST"
+# The undersized rest could not be cancelled: the close stays pending (held, re-offered), alerted, never reported as a requeue.
+CLOSE_CANCEL_PENDING_STATUS = "SEND_NOT_ATTEMPTED_CLOSE_CANCEL_PENDING_REST_LIVE"
 
 
 def _record_malformed_leader_fill(wallet: Any, raw: Any, source: Any, reason: str) -> None:
@@ -8523,7 +8525,8 @@ class SenderGateway:
         control alike) applies to the LEADER side: only leader closes are followed, never entries or adds. It does not
         limit the follower account, so every sleeve can close out even when that raises the follower's exposure (Boss,
         12 Oct). Reduce-only only where the exchange requires it (a dust close of the whole account position, or a trimmed
-        order under the minimum) and where the size cannot be worked out (account unreadable, HL_LIVE_CLOSE_TO_TARGET off).
+        order under the minimum) and where HL_LIVE_CLOSE_TO_TARGET is off. An unreadable account sends the owned size NOT reduce-only
+        (checklist line 9), and a close with nothing held in the coin (ledger flat) sends nothing.
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
         timing = timing if timing is not None else {}
         if not self._is_close_intent(intent):
@@ -9536,6 +9539,21 @@ class SenderGateway:
                             # Withdraw the undersized rest, then requeue this close (held, re-offered at the full owned size).
                             # It is never sent beside the old rest, and it is never dropped.
                             self._withdraw_standing_closes([_undersized_row], None)
+                            with self._resting_lock:
+                                _live_rest = self._standing_closes.get(intent.sleeve_id)
+                                _cancel_failed = (_live_rest is not None and str(_live_rest.get("oid")) == str(_undersized_row.get("oid"))
+                                                  and not _live_rest.get("cancel_confirmed"))
+                            if _cancel_failed:
+                                # F2 (review 12-10): the cancel failed, so the undersized rest is still live. Nothing is requeued as
+                                # done: the close stays pending with a CRITICAL alert and is re-offered after the rest is gone.
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_TOLERANCE_REST_CANCEL_FAILED", leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    severity="CRITICAL", terminal_state="CLOSE_PENDING", action="HOLD_CLOSE_CANCEL_FAILED",
+                                    notes=f"undersized standing rest {_undersized_row.get('size')} could not be cancelled; close held pending, nothing sent")
+                                return False, CLOSE_CANCEL_PENDING_STATUS, {
+                                    "status": CLOSE_CANCEL_PENDING_STATUS, "exchange_called": False, "write_send_attempt": False,
+                                    "notes": "undersized standing rest cancel failed; close held pending"}
                             self.audit.append_reconciliation(
                                 "CLOSE_TOLERANCE", "CLOSE_TOLERANCE_REST_UNDERSIZED", leader_wallet=intent.fill.leader_wallet,
                                 leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
@@ -11355,6 +11373,8 @@ class LeaderFillIngestor:
         try:
             w = normalise_wallet(raw.get("user") or raw.get("wallet") or wallet)
             if not is_valid_wallet(w):
+                # F1 (review 12-10): a fill with no valid wallet is a durable CRITICAL skip, never a silent drop.
+                _record_malformed_leader_fill(wallet, raw, source, "invalid leader wallet")
                 return None
             coin = str(raw.get("coin") or "").upper().strip()
             if not coin:
@@ -14283,7 +14303,7 @@ class LiveCopyCore:
         """A1 requeue (10 Dec): an EXIT/REDUCE the pre-send audit could not record is never dropped. It goes on the existing
         held-entry path (durable, restart-safe) and is re-offered through the normal close gates, so it is sent at most
         once and stays capped at the sleeve. Returns True when held."""
-        if send_status not in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS} or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+        if send_status not in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS, CLOSE_CANCEL_PENDING_STATUS} or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
             return False
         self._hold_built_entry(fill, intent, "CLOSE_AUDIT_WRITE_FAILED")
         return True
@@ -14497,7 +14517,7 @@ class LiveCopyCore:
                 if not sent and flip_open:
                     self._alert_flip_open_held(intent_id, fill, f"send refused ({status}); kept held")
                     continue  # a held flip open is never terminal-dropped
-                if not sent and status in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS} and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
+                if not sent and status in {self._CLOSE_AUDIT_HOLD, CLOSE_REQUEUE_UNDERSIZED_STATUS, CLOSE_CANCEL_PENDING_STATUS} and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
                     continue  # A1 requeue: a close the audit still refuses stays held; it is never terminal-dropped
                 if not sent:
                     try:
