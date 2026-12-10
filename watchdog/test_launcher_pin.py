@@ -159,7 +159,20 @@ class LauncherPinTests(unittest.TestCase):
         self.assertEqual(evidence, {"task": "hl_engine", "status": "FOUND", "state": "Running"})
         self.assertEqual(run.call_args.args[0][:3], ["schtasks", "/query", "/tn"])
 
-    def test_scheduler_evidence_unfound_task_is_unproven(self):
+    def test_scheduler_disabled_task_is_unproven_and_refuses(self):
+        completed = types.SimpleNamespace(returncode=0, stdout='"HL_Copy_Engine_UI_Guard","N/A","Disabled"\n', stderr="")
+        with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+            evidence = launcher_pin.scheduler_evidence("HL_Copy_Engine_UI_Guard")
+        self.assertEqual(evidence["status"], "UNPROVEN")
+        self.assertIn("Disabled", evidence["reason"])
+
+    def test_scheduler_ready_and_running_tasks_are_found(self):
+        for state in ("Ready", "Running"):
+            completed = types.SimpleNamespace(returncode=0, stdout=f'"t","N/A","{state}"\n', stderr="")
+            with self.subTest(state=state), mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
+                self.assertEqual(launcher_pin.scheduler_evidence("t")["status"], "FOUND")
+
+    def test_scheduler_unfound_task_is_unproven(self):
         completed = types.SimpleNamespace(returncode=1, stdout="", stderr="ERROR: not found")
         with mock.patch.object(launcher_pin.subprocess, "run", return_value=completed):
             self.assertEqual(launcher_pin.scheduler_evidence("missing")["status"], "UNPROVEN")

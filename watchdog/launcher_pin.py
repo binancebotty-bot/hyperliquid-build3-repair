@@ -24,6 +24,7 @@ PINNED_ENV_FILE = Path(r"C:\Users\wigmore\hl-prod-base\.env.testnet")  # path on
 PINNED_LIVE_CONFIG = PINNED_CORE_DIR / "live_config.json"
 SCHEDULER_TASK_ENV = "HL_SCHEDULER_TASK"
 DEFAULT_SCHEDULER_TASK = "HL_Copy_Engine_UI_Guard"
+ACTIVE_SCHEDULER_STATES = ("Ready", "Running")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 REQUIRED_SDK_MODULES = ("eth_account", "hyperliquid.exchange")
 
@@ -85,6 +86,8 @@ def scheduler_evidence(task_name=None):
         return {"task": task_name, "status": "UNPROVEN", "reason": "scheduler task not found"}
     fields = next(csv.reader(io.StringIO(lines[0])))
     state = fields[2] if len(fields) > 2 else "unknown"
+    if state not in ACTIVE_SCHEDULER_STATES:
+        return {"task": task_name, "status": "UNPROVEN", "reason": f"scheduler task state is {state}, not Ready or Running"}
     return {"task": task_name, "status": "FOUND", "state": state}
 
 

@@ -38,7 +38,6 @@ $env:HL_FOLLOWER_NETWORK = 'testnet'
 $env:HL_LIVE_AUDIT_DIR = $AuditDir
 $env:HL_LIVE_ENV_FILE = $EnvFile
 $env:HL_LIVE_CONFIG_FILE = $LiveConfig
-$env:HL_LIVE_CONVERGE_THREAD = '0'
 
 # Hand off to the existing durable chain on the PC; it sets secrets and wallet env itself.
 & $DurableLauncher

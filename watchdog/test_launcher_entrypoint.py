@@ -15,6 +15,7 @@ class LauncherEntrypointTests(unittest.TestCase):
         self.assertIn("HL_FOLLOWER_NETWORK must be testnet", script)
         self.assertIn("$env:HL_LIVE_AUDIT_DIR = $AuditDir", script)
         self.assertIn("$env:HL_LIVE_ENV_FILE = $EnvFile", script)
+        self.assertNotIn("CONVERGE", script)
         self.assertIn("hl-prod-base", script)
         self.assertIn("$DurableLauncher = ", script)
         self.assertLess(script.index("& $Python $PinCheck"), script.index("& $DurableLauncher"))
