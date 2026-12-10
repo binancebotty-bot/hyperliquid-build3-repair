@@ -71,10 +71,9 @@ class XyzEntryFailClosedTest(unittest.TestCase):
         self.assertNotEqual(res.get("status"), "XYZ_READ_UNVERIFIED_ENTRY_BLOCKED")
 
     def test_read_ok_behaviour_unchanged(self):
-        # read succeeded: the XYZ entry is not blocked by the new rule; the existing unexplained-position rule applies
+        # G1 (Boss 10 Dec 09:14Z): outside holdings are irrelevant; the unexplained-position gate is removed, so the entry passes
         ok, res = self.gate(self.stranded_snapshot(True), make_intent("XYZ:PLTR", "ENTRY"))
-        self.assertFalse(ok)
-        self.assertEqual(res["status"], "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION")
+        self.assertTrue(ok, res)
 
 
 if __name__ == "__main__":

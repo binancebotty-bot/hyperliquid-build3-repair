@@ -7516,33 +7516,15 @@ class SenderGateway:
         exchange_net = fnum(exchange.get(coin_key), 0.0)
         manual_net = self.ledger.coin_net(coin_key) if self.ledger else 0.0
         sleeves = self._manual_sleeves_for_coin(coin_key)
-        live_sleeves = [(w, s) for w, s in sleeves if abs(fnum(s.get("signed_size"), 0.0)) > POSITION_EPSILON]
 
         # ENTRY/ADD creates or increases this wallet's own sleeve and is matched
         # by the resulting exchange order id. Shared-symbol ambiguity is a close
         # ownership problem, not an entry permission problem. Blocking entries
         # here caused valid copy-required leader entries to be missed whenever
         # another wallet already had the same coin open.
-        tol = max(POSITION_EPSILON, 1e-9 * max(abs(manual_net), abs(exchange_net)))
-        unexplained = (abs(exchange_net) > abs(manual_net) + tol
-                       or (abs(exchange_net) > tol and manual_net * exchange_net < 0))
-        # Boss ruling 10 Dec 09:10Z: a coin the follower holds outside the engine (known_external_coins) is never adopted,
-        # closed or blocked on. Our copy goes into our own sleeve only, so the surplus of exchange over the sleeve is the outside
-        # holding and does not count as unexplained. Sign conflicts were refused above.
-        known_external = {canonical_coin_key(x) for x in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
-        external_holding = coin_key in known_external
+        # Boss 10 Dec 09:14Z: the engine knows only its own sleeves. Coins held outside the engine are irrelevant: no
+        # unexplained-position gate and no known_external_coins exemption, for entries or closes.
         if lifecycle in {"ENTRY", "ADD"}:
-            if unexplained and not (external_holding and abs(manual_net) <= POSITION_EPSILON):
-                # the engine could open here but never close (closes into an unexplained position are refused
-                # below), so each round trip would leave another position it can't close: no entries either
-                block = self._ownership_gate_block(
-                    intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
-                    f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; no new entries "
-                    "in this coin until it is reconciled on the exchange",
-                    manual_net, exchange_net,
-                )
-                block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
-                return False, block
             return True, {}
 
         if abs(manual_net) > POSITION_EPSILON and abs(exchange_net) > POSITION_EPSILON and manual_net * exchange_net < 0:
@@ -7552,21 +7534,7 @@ class SenderGateway:
                 manual_net, exchange_net,
             )
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
-            # never close into a position the engine's own sleeves don't explain (another bot's or a person's,
-            # e.g. the mainnet leftovers): the exchange holding MORE than the sleeves' sum, or the other way
-            if unexplained and not (external_holding and abs(manual_net) > POSITION_EPSILON):
-                block = self._ownership_gate_block(
-                    intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
-                    f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; not closing into "
-                    "a position the engine did not open; reconcile on the exchange",
-                    manual_net, exchange_net,
-                )
-                block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
-                self._hold_close_no_ownership(intent, "exchange position not explained by our sleeves")
-                return False, block
-        if len(live_sleeves) > 1:
-            # For EXIT/REDUCE: ownership is unambiguous — the leader_wallet identifies the
-            # sleeve to close. Fall through to the wallet-sleeve existence check below.
+            # closes are sized from the leader sleeve only (checklist line 9); outside holdings are never considered
             pass
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
             wallet = normalise_wallet(intent.fill.leader_wallet)
