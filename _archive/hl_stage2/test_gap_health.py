@@ -121,6 +121,7 @@ def _write_config(wallets, *, blocklist=None, auto_send=False):
             "wallets": {
                 w: {
                     "enabled": True,
+                    "sender_alias": f"alias-{w}",
                     "mode": "ON",
                     "copy_mode": "fixed",
                     "fixed_notional": 100,

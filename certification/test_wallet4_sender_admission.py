@@ -90,8 +90,12 @@ def test_unadmitted_fill_is_held_before_dedupe():
         _admission_hold_logged=set(),
         _guard_key=lambda _fill: "fill-guard",
         _hold_wallet_admission=lambda _fill, reason: held.append(reason),
-        dedupe=SimpleNamespace(pre_enable=lambda *_args: pytest.fail("unadmitted fill reached dedupe")),
+        _withdraw_and_own_resting_for_leader_fill=lambda _fill: None,  # an entry has no resting leader orders to withdraw here
+        # pre_enable is the cursor-only pre-enable silence check, which runs before admission by design. The fill must not
+        # reach the dedupe/processing step itself, so the processed set must stay untouched.
+        dedupe=SimpleNamespace(pre_enable=lambda *_args: False, processed=set()),
     )
     sent, status, intent = core.LiveCopyCore._process_leader_fill_inner(engine, fill)
     assert (sent, status, intent) == (False, "WALLET_ADMISSION_HELD", None)
     assert held == ["SENDER_ALIAS_UNRESOLVED"]
+    assert "fill-1" not in engine.dedupe.processed

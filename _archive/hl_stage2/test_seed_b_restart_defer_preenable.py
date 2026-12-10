@@ -33,7 +33,7 @@ def check(name, cond, detail=""):
 
 def make_core(c, tmp, enabled_at_ms=0, live_start_ms=0):
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12,
+        A: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-a", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12,
             **({"enabled_at_ms": enabled_at_ms} if enabled_at_ms else {})}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core._hot_stop_event.set()
