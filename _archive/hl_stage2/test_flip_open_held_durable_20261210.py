@@ -57,8 +57,9 @@ def make_holder(path, truth_reason="", sender_ok=True):
         intent_builder=SimpleNamespace(build=lambda fill, reason="": open_intent_sized(fill)),
         cfg=SimpleNamespace(wallet_admission=lambda wallet: None),
         audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append((a, k))),
-        sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY"))),
-        _persisted_exchange_positions=lambda: ({}, truth_reason),
+        # exchange truth lives on the sender, as in production (LiveCopyCore reads it through self.sender)
+        sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY")),
+                               _persisted_exchange_positions=lambda: ({}, truth_reason)),
         _append_send_terminal=lambda *a, **k: terminals.append(a),
         _start_held_entry_thread=lambda: None,
         _TRUTH_HOLD_PREFIXES=M._TRUTH_HOLD_PREFIXES, _TRUTH_UNREADABLE_MARKERS=M._TRUTH_UNREADABLE_MARKERS,
@@ -107,7 +108,10 @@ class FlipOpenHeldDurable(unittest.TestCase):
     def test_ready_fresh_open_is_sent_as_entry_and_clears(self):
         path = TMP / "ready_held.json"
         h, calls, terminals, _alerts = make_holder(path, sender_ok=True)
-        h._hold_flip_open_leg(open_intent(), -1)
+        # F1 (10 Dec): settled needs a durable settlement record for the flip's own close, not just a flat sleeve.
+        h.ledger = SimpleNamespace(wallet_coin_position=lambda w, co: 0.0, _close_reserved=lambda: {},
+                                   _close_settled_records=lambda: {"close-intent": {"booked": 1.0}})
+        h._hold_flip_open_leg(open_intent(), -1, "close-intent")
         h._retry_held_entries()
         self.assertEqual(len(calls), 1, "ready fresh flip open was not sent")
         self.assertEqual(c.classify_send_lifecycle(calls[0]), "ENTRY")
@@ -118,7 +122,7 @@ class FlipOpenHeldDurable(unittest.TestCase):
     def test_split_branch_holds_open_leg_before_close_is_sent(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
         at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
-        hold = src.index("self._hold_flip_open_leg(intent, _pre_sign)", at)
+        hold = src.index("self._hold_flip_open_leg(intent, _pre_sign,", at)
         drop = src.index("intents = intents[:-1]", at)
         send = src.index("for intent in intents:  # send in build order", at)
         self.assertTrue(at < hold < drop < send, "flip open leg is not durably held before the close is sent")
