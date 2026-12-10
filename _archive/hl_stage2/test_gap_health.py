@@ -34,6 +34,7 @@ import os
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -489,6 +490,69 @@ def test_health_002_stale_truth_does_not_block_reduce_or_exit(tmp_path):
     assert exited.decision == "EXIT_ALLOWED", exited.decision
 
 
+def test_health_005_incomplete_snapshot_does_not_stamp_follower_truth_fresh(
+    tmp_path, monkeypatch
+):
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "0")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    old_refresh_ms = engine.utc_now_ms() - 60000
+    engine.atomic_write_json(
+        engine.COPY_POLL_STATE_FILE,
+        {"last_copy_poll_ms": old_refresh_ms, "last_exchange_snapshot_refresh_ms": old_refresh_ms},
+    )
+    core = _new_core()
+    core.copy_ingestor.poll_copy_account_fills = lambda *args, **kwargs: ([], "COPY_ACCOUNT_POLLED")
+    core.reconciler.fetch_snapshot = lambda: (
+        {
+            "positions_by_coin": {},
+            "xyz_read_ok": False,
+            "spot_usdc_read_ok": False,
+            "account_mode": "unknown",
+        },
+        "SNAPSHOT_OK",
+    )
+    core.reconciler.audit_orphan_attribution = lambda _snapshot: None
+    try:
+        core.copy_poll_once()
+        copy_state = engine.load_json(engine.COPY_POLL_STATE_FILE, {})
+    finally:
+        core.stop()
+
+    assert copy_state["last_exchange_snapshot_refresh_ms"] == old_refresh_ms
+
+
+def test_health_005_unrecognised_entry_hold_does_not_consume_fill(tmp_path):
+    _setup_engine_paths(tmp_path)
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    fill = engine.LeaderFill(
+        "health-005-unrecognised-hold", wallet, "BTC", "BUY", 100.0, 1.0,
+        engine.utc_now_ms(), "WS_CAPTURED",
+    )
+    intent = replace(
+        core.intent_builder.build(fill),
+        decision="SEND_BLOCKED_RISK",
+        reason="UNRECOGNISED_HOLD: follower truth pending",
+    )
+    second_fill = replace(fill, leader_fill_id="health-005-other-leader", leader_wallet="0x" + "b" * 40)
+    second_intent = replace(intent, fill=second_fill)
+    try:
+        deferred = core._defer_unreadable_truth(fill, intent, [fill.leader_fill_id])
+        other_deferred = core._defer_unreadable_truth(
+            second_fill, second_intent, [second_fill.leader_fill_id]
+        )
+        held = {core._guard_key(fill), core._guard_key(second_fill)} <= set(core._deferred)
+    finally:
+        core.stop()
+
+    assert deferred is True
+    assert other_deferred is True
+    assert held is True
+
+
 # --------------------------------------------------------------------------- #
 # HEALTH-004 — local failure isolation
 # --------------------------------------------------------------------------- #
@@ -511,7 +575,10 @@ def test_health_004_one_bad_wallet_api_response_blocks_only_that_key(
     engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {})
     engine.atomic_write_json(
         engine.COPY_POLL_STATE_FILE,
-        {"last_copy_poll_ms": engine.utc_now_ms()},
+        {
+            "last_copy_poll_ms": engine.utc_now_ms(),
+            "last_exchange_snapshot_refresh_ms": engine.utc_now_ms(),
+        },
     )
 
     class _Ingestor:

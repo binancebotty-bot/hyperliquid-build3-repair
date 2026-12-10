@@ -12731,7 +12731,7 @@ class LiveCopyCore:
             result = (sent, send_status, intent)
         return result
 
-    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
+    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "hold")
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
@@ -13234,13 +13234,22 @@ class LiveCopyCore:
             if refresh_interval_ms <= 0 or utc_now_ms() - last_snapshot_refresh_ms >= refresh_interval_ms:
                 with self._snapshot_lock:
                     snapshot, snap_status = self.reconciler.fetch_snapshot()
+                snapshot_complete = (
+                    snap_status == "SNAPSHOT_OK"
+                    and isinstance(snapshot, dict)
+                    and isinstance(snapshot.get("positions_by_coin"), dict)
+                    and snapshot.get("xyz_read_ok") is True
+                    and snapshot.get("spot_usdc_read_ok") is True
+                    and snapshot.get("account_mode") not in (None, "", "unknown")
+                )
                 if snapshot:
                     try:
                         self.reconciler.audit_orphan_attribution(snapshot)
                     except Exception as exc:
                         log_error("audit_orphan_attribution", exc)
-                    snapshot_ms = utc_now_ms()
                     summary.exchange_recon_status = snap_status
+                    if snapshot_complete:
+                        snapshot_ms = utc_now_ms()
                 elif summary.exchange_recon_status == "SNAPSHOT_SKIPPED":
                     summary.exchange_recon_status = snap_status
             stats = {"at_ms": utc_now_ms(), "hot": hot, "sweep": sweep, "window_ms": poll_end_ms - start_ms,
