@@ -231,6 +231,31 @@ def main() -> None:
           or any("partial fill" in str(k.get("notes", "")) for k in recon6),
           f"recon={[k.get('terminal_state') for k in recon6]}")
 
+    # ---- R7: a send-path close netted against a pending standing close owes that size if the cancel succeeds --
+    c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
+    cancels7b = []
+    g7 = gateway(cancels7b)
+    lg7 = ledger("r7")
+    g7.ledger = lg7
+    g7.owed = c.OwedCloseQueue(path=tmp / "owed_r7.json")
+    g7._standing_filled_size = lambda oid, size: 0.0
+    probe7b = c.IntentBuilder(c.ConfigManager(), lg7).build(fill("SELL"))
+    if probe7b is None or not getattr(probe7b, "intent_id", ""):
+        check("R7_SETUP_CLOSE_INTENT_BUILT", False, repr(probe7b)[:200])
+    else:
+        sid7 = probe7b.sleeve_id
+        row7 = standing_row(oid="807")
+        row7["withdraw_pending"] = True
+        g7._standing_closes[sid7] = row7
+        wire7, _ = g7._withdraw_standing_close(Exchange(), probe7b, 1.0, 3, {})
+        netted7 = wire7 == 0.0
+        g7.retry_pending_withdrawal("standing", sid7)
+        owed7 = g7.owed.get(LEADER, "BTC") or {}
+        owed_amt7 = float(owed7.get("owed") or 0.0)
+        check("R7_NETTED_CLOSE_REMAINDER_OWED_WHEN_STANDING_CANCEL_SUCCEEDS",
+              netted7 and cancels7b == ["807"] and sid7 not in g7._standing_closes and owed_amt7 >= 1.0 - 1e-9,
+              f"wire={wire7} cancels={cancels7b} left={sid7 in g7._standing_closes} owed={owed_amt7}")
+
     failed = [n for n, ok in RESULTS if not ok]
     print("RESULT::SUMMARY_%d_OF_%d_PASS" % (len(RESULTS) - len(failed), len(RESULTS)))
     sys.exit(1 if failed else 0)

@@ -6298,14 +6298,31 @@ class SenderGateway:
                     filled = self._standing_filled_size(oid, fnum(row.get("size"), 0.0))
                 except Exception as exc:
                     log_error("standing_close_filled_size", exc)
+            netted_now = 0.0
             with self._resting_lock:
                 live = self._standing_closes.get(sleeve_id)
                 if live is not None and str(live.get("oid")) == oid:
                     if gone:
+                        netted_now = fnum(live.get("netted_size"), 0.0)
                         self._standing_closes.pop(sleeve_id, None)
                     else:
                         live.pop("withdrawing", None)
                 atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            if gone and netted_now - filled > POSITION_EPSILON:
+                owed_rest = round(netted_now - filled, 10)
+                try:
+                    queued = self.owed.add(str(row.get("wallet") or ""), str(row.get("coin") or ""),
+                                           str(row.get("side") or "").upper(), owed_rest,
+                                           f"{row.get('intent_id') or oid}:netted-remainder", utc_now_ms(), held=False)
+                except Exception as exc:
+                    queued = False
+                    log_error("standing_close_netted_remainder", exc)
+                if not queued:
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "STANDING_CLOSE_NETTED_REMAINDER_NOT_QUEUED", leader_wallet=str(row.get("wallet") or ""),
+                        intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""), exchange_order_id=oid,
+                        action="MANUAL_REVIEW_OWED_REMAINDER", terminal_state="STANDING_CLOSE_NETTED_REMAINDER_NOT_QUEUED",
+                        severity="CRITICAL", notes=f"sleeve {sleeve_id}: {owed_rest} netted against this close was not owed")
             if not gone:
                 if fill is not None:
                     self._report_preserved_standing_close(sleeve_id, row, fill, f"cancel failed, kept for retry: {error}")
@@ -6834,8 +6851,15 @@ class SenderGateway:
             row = dict(live or {})
             if live and (live.get("withdrawing") or live.get("withdraw_pending")):
                 if str(live.get("side") or "").upper() in {"", intent.copy_side.upper()}:
+                    before = wire_size
                     wire_size = self._floor_wire_size(
                         max(0.0, wire_size - abs(fnum(live.get("size"), wire_size))), sz_dec)
+                    netted = before - wire_size
+                    if netted > POSITION_EPSILON:
+                        # this close was sized net of the standing close; if that cancel later confirms gone unfilled,
+                        # the netted size is owed (see _withdraw_standing_closes), never silently dropped
+                        live["netted_size"] = round(fnum(live.get("netted_size"), 0.0) + netted, 10)
+                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                 return wire_size, None
             if live:
                 live["withdrawing"] = True
