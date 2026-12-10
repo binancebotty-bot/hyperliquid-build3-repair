@@ -4516,6 +4516,16 @@ class ManualLedger:
             self._reserved = raw if isinstance(raw, dict) else {}
         return self._reserved
 
+    def release_close_for_remainder(self, intent_id: str) -> None:
+        """A part-filled IOC close is terminal (an IOC never rests), so its reservation is no longer live on the exchange.
+        Its remainder is re-reserved on its own: the reservation is dropped here so the remainder is not blocked by the
+        size the IOC already took (the remainder re-reserve refuses an intent id it still holds). Only called once the
+        IOC's response is in hand; a live order is never released this way."""
+        with self._lock:
+            res = self._close_reserved()
+            if res.pop(intent_id, None) is not None:
+                atomic_write_json(self._reserve_path, res)
+
     def reserve_close(self, sleeve_id: str, intent_id: str, size: float, available: float) -> float:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
@@ -7541,6 +7551,11 @@ class SenderGateway:
             "EXIT_RECOVERY", outcome, leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
             intent_id=str(row.get("intent_id") or ""), coin=intent.fill.coin, exchange_order_id=oid,
             action="NO_ACTION_STANDING_CLOSE_REPLACED", terminal_state=outcome, notes=note)
+        # The cancel is confirmed: the standing order can no longer fill, so its unbooked reservation is released here.
+        # Any fill it already took is handled below against the sleeve, so the next close is not sized around it (10 Dec).
+        _rid = str(row.get("intent_id") or "")
+        if _rid and self.ledger is not None:
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=0.0)
         filled = self._standing_filled_size(oid, fnum(row.get("size")))
         if filled > 0 and self.ledger is not None:
             # it (part-)filled: never close more than the sleeve holds once that fill is counted, whether or not the
@@ -7775,6 +7790,8 @@ class SenderGateway:
             return False
         if self._exit_recovery_exists(intent):
             return True
+        if remainder is not None:  # the IOC is terminal: its reservation must not block the remainder (10 Dec)
+            getattr(self.ledger, "release_close_for_remainder", lambda *a, **k: None)(intent.intent_id)
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
         owned_position = wallet_pos
@@ -13687,6 +13704,17 @@ class LiveCopyCore:
                 notes=f"{type(exc).__name__}: {str(exc)[:300]}; "
                       + ("the error came after the exchange call may have started: check the exchange" if past_send else "retries exhausted"))
 
+    def _withdraw_and_own_resting_for_leader_fill(self, fill: LeaderFill) -> None:
+        """Withdraw this leader's resting entries that the fill supports no longer, and own the fills they took. Same two
+        steps as the send path (network read first, then the ledger under the send lock); the send path's own call finds
+        nothing left to do afterwards."""
+        withdrawn = self.sender.cancel_resting_entries_against(fill)
+        if not withdrawn:
+            return
+        withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn)
+        with self._send_lock:
+            self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
+
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
         # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
@@ -13702,8 +13730,17 @@ class LiveCopyCore:
             except Exception:
                 admission_lifecycle = ""
             if admission_lifecycle not in {"EXIT", "REDUCE"}:
-                self._hold_wallet_admission(fill, admission)
-                return False, "WALLET_ADMISSION_HELD", None
+                # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
+                # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
+                self._withdraw_and_own_resting_for_leader_fill(fill)
+                try:
+                    admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                        fill.leader_wallet, fill.coin, fill.side)
+                except Exception:
+                    admission_lifecycle = ""
+                if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                    self._hold_wallet_admission(fill, admission)
+                    return False, "WALLET_ADMISSION_HELD", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             # idempotent: a re-offered stale fill writes its deferral row once, not on every replay pass
