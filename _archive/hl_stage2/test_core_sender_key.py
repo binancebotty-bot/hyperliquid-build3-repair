@@ -96,7 +96,8 @@ def main() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "reduce_only": reduce_only})
             return REJECT
 
@@ -129,7 +130,10 @@ def main() -> None:
         check("K3_REJECT_RECORDED_AS_REJECT", not ok and status == "ORDER_REJECTED" and len(fake.calls) == 1, f"{status} {fake.calls}")
         check("K3_NO_IOC_RETRY_OR_LIMIT_AFTER_KEY_REJECT", len(fake.calls) == 1, str(fake.calls))
         check("K3_SENDING_STOPPED", bool(gw.sender_key_invalid) and "does not exist" in gw.sender_key_invalid)
-        gw._append_real_attempt(entry, status, res)
+        # Harness (12-10): _send_real already wrote the terminal row (timing _terminal_row_written); the caller must
+        # append only when it did not, exactly as send_if_allowed does. Appending again duplicated the send row.
+        if not (res.get("timing") or {}).get("_terminal_row_written"):
+            gw._append_real_attempt(entry, status, res)
         sends = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
         check("K3_SEND_ROW_TERMINAL_NOT_REVIEW_REQUIRED", sends[-1]["terminal_state"] == "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK"
               and sends[-1]["status"] == "ORDER_REJECTED", str({k: sends[-1][k] for k in ("status", "terminal_state")}))
