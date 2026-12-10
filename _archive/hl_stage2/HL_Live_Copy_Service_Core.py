@@ -11346,8 +11346,17 @@ class WSManager:
     def wallets_now(self) -> List[str]:
         """The wallets to subscribe right now: the live provider if one was given, else the fixed list."""
         src = getattr(self, "_wallet_source", None)
-        raw = src() if callable(src) else (src or [])
-        return list(raw)[:MAX_WALLETS]
+        raw = list(src() if callable(src) else (src or []))
+        if len(raw) > MAX_WALLETS:
+            # BOSS_RULES_CHECKLIST line 11: an 11th websocket wallet is refused LOUDLY, never copied silently.
+            # It is not stopped: poll_wallets() keeps every active leader on REST polling.
+            refused = tuple(raw[MAX_WALLETS:])
+            self._ws_refused_wallets = refused  # queryable by status/tests, not only the console
+            if getattr(self, "_ws_refused_logged", ()) != refused:
+                self._ws_refused_logged = refused
+                print("WS_SLOT_REFUSED: " + ", ".join(refused) + f" not subscribed on websocket (cap {MAX_WALLETS}); "
+                      "REST polling continues for them", file=sys.stderr)
+        return raw[:MAX_WALLETS]
 
     def start(self) -> None:
         if not self.enabled or websocket is None or self._thread is not None:

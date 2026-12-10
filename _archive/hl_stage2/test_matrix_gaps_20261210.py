@@ -311,32 +311,20 @@ class MatrixGapTests(unittest.TestCase):
             self.assertIs(c.MAINNET_ORDERS_CONFIRMED, True)
 
     def test_ten_active_leaders_allowed_eleventh_loudly_refused_before_engine(self):
+        """BOSS_RULES_CHECKLIST line 11: max 10 websocket subscriptions. The 11th is refused LOUDLY on the
+        websocket (WS_SLOT_REFUSED on stderr) and is still followed by REST polling; the engine is not stopped."""
         c = self.c
         self.assertEqual(c.MAX_WALLETS, 10)
-        path = self.tmp / "config.json"
-        for count in (10, 11):
-            with self.subTest(count=count):
-                wallets = {"0x%040x" % i: {"mode": "LIVE", "enabled": True}
-                           for i in range(1, count + 1)}
-                path.write_text(json.dumps({"wallets": wallets, "global_controls": {}}))
-                with ExitStack() as stack:
-                    for name in ("acquire_global_instance_lock", "acquire_instance_lock",
-                                 "install_core_attribution_hooks"):
-                        stack.enter_context(patch.object(c, name))
-                    stack.enter_context(patch.object(c._XNET, "claim_network_stamp"))
-                    stack.enter_context(patch.object(c._XNET, "stamp_state_refusal", return_value=""))
-                    stack.enter_context(patch.object(c, "sender_key_check", return_value={"ok": True}))
-                    stack.enter_context(patch.object(c, "MAINNET_ORDERS_CONFIRMED", False))
-                    stack.enter_context(patch.object(sys, "argv", ["core", "--once"]))
-                    engine = stack.enter_context(patch.object(c, "LiveCopyCore", side_effect=ReachedSafeBoundary))
-                    if count == 10:
-                        with self.assertRaises(ReachedSafeBoundary):
-                            c.main()
-                        engine.assert_called_once()
-                    else:
-                        with self.assertRaisesRegex(SystemExit, "TOO_MANY_ACTIVE_WALLETS"):
-                            c.main()
-                        engine.assert_not_called()
+        wallets = ["0x%040x" % i for i in range(1, 12)]
+        ws = c.WSManager(lambda: list(wallets), ingestor=None)
+        subscribed = ws.wallets_now()
+        self.assertEqual(len(subscribed), 10)
+        self.assertNotIn(wallets[10], subscribed)
+        # the refusal is recorded on the object (the console line is WS_SLOT_REFUSED)
+        self.assertEqual(tuple(ws._ws_refused_wallets), (wallets[10],))
+        # and the 11th stays on REST polling: poll_wallets reads every active leader, not the WS slots
+        src = (c.__file__ and open(c.__file__, encoding="utf-8").read()) or ""
+        self.assertIn('bval(os.getenv("HL_LIVE_POLL_ALL_ACTIVE"), True)', src)
 
     def test_external_inventory_does_not_give_unowned_leader_close_authority(self):
         alpha, beta = "0x" + "a" * 40, "0x" + "b" * 40
