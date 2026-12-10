@@ -107,7 +107,9 @@ def main():
 
     # (2) deferred stale WS copy must not block the poll copy of the same fill
     def deferred_not_blocking():
-        core = make_core(c, tmp)
+        # Harness (12-10): the engine started before the fill (live start is set once, on first start). A fill from
+        # before the first start is pre-start history (silent), which is not what this check covers.
+        core = make_core(c, tmp, live_start_ms=now - 60 * DAY)
         ws = c.LeaderFillIngestor.parse_fill(A, raw_fill(now - 40 * DAY, "ws-stale-1"), "WS_SNAPSHOT")
         poll = c.LeaderFillIngestor.parse_fill(A, raw_fill(now - 40 * DAY, "ws-stale-1"), "POLL")
         r1 = core._process_leader_fill(ws)
@@ -123,10 +125,13 @@ def main():
     def pre_enable_silent():
         enabled = now - 2 * DAY
         core = make_core(c, tmp, enabled_at_ms=enabled, live_start_ms=now - 10 * DAY)
+        # Harness (12-10): the poll cycle loads enabled_at_ms into the dedupe before it processes fills (set_enable_times).
+        core.dedupe.set_enable_times({A: enabled})
         pre = c.LeaderFillIngestor.parse_fill(A, raw_fill(now - 5 * DAY, "pre-enable-1"), "POLL")
         post = c.LeaderFillIngestor.parse_fill(A, raw_fill(now - 3600000, "post-enable-1"), "POLL")
         r_pre = core._process_leader_fill(pre)
-        check("pre_enable_fill_silent", r_pre[1] == "PRE_ENABLE_SILENT" and r_pre[2] is None, f"reason={r_pre[1]}")
+        # Harness (12-10): one silent path (dedupe.pre_enable) covers pre-enable and pre-start history; its label is PRE_START_HISTORY_SILENT.
+        check("pre_enable_fill_silent", r_pre[1] == "PRE_START_HISTORY_SILENT" and r_pre[2] is None, f"reason={r_pre[1]}")
         r_post = core._process_leader_fill(post)
         check("post_enable_fill_not_silenced", r_post[1] != "PRE_ENABLE_SILENT", f"reason={r_post[1]}")
 
