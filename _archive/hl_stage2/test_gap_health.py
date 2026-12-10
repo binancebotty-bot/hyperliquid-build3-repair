@@ -612,6 +612,50 @@ def test_health_007_stale_truth_checked_at_each_entry_sizing_decision(tmp_path, 
     assert sizing_calls == [], "stale validated stamp must block before copy sizing"
 
 
+def test_health_008_stale_truth_hold_past_limit_is_retried_not_terminal(tmp_path, monkeypatch):
+    """A stale-truth hold still undecided past the limit stays held and is alerted; it is never a terminal block."""
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_DEFER_MAX_SEC", "1")
+    monkeypatch.setenv("HL_LIVE_DEFER_ALERT_SEC", "1")
+    wallet = "0x" + "a" * 40
+    _write_config([wallet])
+    core = _new_core()
+    fill = engine.LeaderFill(
+        "health-008-past-limit", wallet, "BTC", "BUY", 100.0, 1.0,
+        engine.utc_now_ms(), "WS_CAPTURED",
+    )
+    intent = core.intent_builder.build(fill, "COPY_POLL_STALE")
+    try:
+        key = core._guard_key(fill)
+        core.__dict__.setdefault("_defer_first_ms", {})[key] = engine.utc_now_ms() - 60000
+        deferred = core._defer_unreadable_truth(fill, intent, [fill.leader_fill_id])
+        core._alert_held_past_limit()
+        still_held = key in core._deferred
+        alerted = key in core.__dict__.get("_defer_alerted", set())
+    finally:
+        core.stop()
+
+    assert deferred is True, "past-limit stale-truth hold must not fall through to a terminal block"
+    assert still_held is True, "past-limit hold must keep being retried"
+    assert alerted is True, "past-limit hold must raise a visible alert"
+
+
+def test_health_009_stamp_falls_back_to_core_state_like_cycle_gate(tmp_path, monkeypatch):
+    """Per-decision stamp uses the cycle gate's source: copy poll stamp, else core runtime state. Missing both fails closed."""
+    _setup_engine_paths(tmp_path)
+    monkeypatch.setenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000")
+    now_ms = engine.utc_now_ms()
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms})
+    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_exchange_snapshot_refresh_ms": now_ms})
+    fresh_via_core = engine._validated_truth_stale_reason()
+    engine.atomic_write_json(engine.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": now_ms})
+    engine.atomic_write_json(engine.CORE_RUNTIME_STATE_FILE, {"last_copy_poll_ms": now_ms})
+    missing_both = engine._validated_truth_stale_reason()
+
+    assert fresh_via_core == "", f"core-state fallback must count as fresh truth; got {fresh_via_core!r}"
+    assert missing_both == "COPY_POLL_STALE", f"missing stamp must fail closed; got {missing_both!r}"
+
+
 # --------------------------------------------------------------------------- #
 # HEALTH-004 — local failure isolation
 # --------------------------------------------------------------------------- #

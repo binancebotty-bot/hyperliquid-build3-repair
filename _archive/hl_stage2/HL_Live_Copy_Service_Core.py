@@ -1187,15 +1187,22 @@ def send_terminal_state(status: str) -> str:
     return classify_terminal_state(status, "", "UNKNOWN_LIFECYCLE", True)
 
 
+def _defer_max_sec() -> float:
+    """Held fills: 0 (default) = hold until readable, never a terminal block; negative = no hold (tests only)."""
+    return fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)
+
+
 def _validated_truth_stale_reason() -> str:
-    """COPY_POLL_STALE when the validated follower snapshot stamp is older than
-    HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS; "" when fresh. Only the complete-read stamp counts (see copy_poll_once)."""
-    state = load_json(COPY_POLL_STATE_FILE, {})
-    stamp = int(fnum(state.get("last_exchange_snapshot_refresh_ms"), 0)) if isinstance(state, dict) else 0
+    """COPY_POLL_STALE unless the validated follower snapshot stamp is fresh. Same source as the cycle gate: the copy
+    poll stamp, falling back to the core runtime state when that key is absent. Missing or zero fails closed."""
+    copy_state = load_json(COPY_POLL_STATE_FILE, {})
+    core_state = load_json(CORE_RUNTIME_STATE_FILE, {})
+    raw = copy_state.get("last_exchange_snapshot_refresh_ms") if isinstance(copy_state, dict) else None
+    if raw is None and isinstance(core_state, dict):
+        raw = core_state.get("last_exchange_snapshot_refresh_ms")
+    stamp = int(fnum(raw, 0))
     limit_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-    # A missing stamp is already refused once per cycle by the cycle gate (fail closed there); this per-decision check
-    # refuses a stamp that exists and has gone stale since the cycle started.
-    if stamp and utc_now_ms() - stamp > limit_ms:
+    if not stamp or utc_now_ms() - stamp > limit_ms:
         return "COPY_POLL_STALE"
     return ""
 
@@ -12546,7 +12553,8 @@ class LiveCopyCore:
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
         now = utc_now_ms()
         first = firsts.setdefault(key, now)
-        within = now - first <= int(fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) * 1000)
+        _max = _defer_max_sec()
+        within = _max == 0 or (_max > 0 and now - first <= int(_max * 1000))
         past_send = key in self._past_send_keys
         if not past_send and within:  # nothing reached the exchange yet: hold it and offer it again
             with self._idem_lock:
@@ -12766,8 +12774,7 @@ class LiveCopyCore:
         now = utc_now_ms()
         new_fill = key not in firsts
         first = firsts.setdefault(key, now)
-        max_sec = fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)  # 0 = hold until readable (Boss rule 16 Oct: never a terminal block)
-        if max_sec < 0 or (max_sec > 0 and now - first > int(max_sec * 1000)):  # negative = no hold at all (tests)
+        if fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0) < 0:  # negative = no hold at all (tests only); else held until readable (never terminal)
             firsts.pop(key, None)
             return False
         with self._idem_lock:  # release the HEAD only: merged siblings stay marked handled, so a poll re-read cannot
@@ -12778,8 +12785,8 @@ class LiveCopyCore:
                 self.audit.append_reconciliation(
                     "REPLAY_DEFERRED", "REPLAY_DEFERRED_TRUTH_UNREADABLE", leader_wallet=fill.leader_wallet,
                     leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="RETRY_WHEN_READABLE", terminal_state="REPLAY_DEFERRED_TRUTH_UNREADABLE", engine_can_send="False",
-                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s up to "
-                          f"{fnum(os.getenv('HL_LIVE_DEFER_MAX_SEC'), 300.0):g}s")
+                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s until readable; "
+                          f"alert after {fnum(os.getenv('HL_LIVE_DEFER_ALERT_SEC'), 300.0):g}s")
             except Exception as exc:
                 log_error("defer_row", exc)
             self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_TRUTH_UNREADABLE")
@@ -12792,10 +12799,10 @@ class LiveCopyCore:
         return True
 
     def _alert_held_past_limit(self) -> None:
-        """A held fill must be decided within HL_LIVE_DEFER_MAX_SEC (plus a grace for the worker that holds its slot). One still
-        held after that is a visible ALERT row (one per fill) and an error-log line; it stays held and is retried, and the
-        classifier keeps counting it as unresolved (REPLAY_DEFERRED prefix) until a real outcome row exists."""
-        limit_ms = int((fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) + fnum(os.getenv("HL_LIVE_DEFER_ALERT_GRACE_SEC"), 60.0)) * 1000)
+        """A held fill still undecided after HL_LIVE_DEFER_ALERT_SEC is a visible ALERT row (one per fill) and an error-log
+        line. It stays held and keeps being retried, and the classifier keeps counting it as unresolved (REPLAY_DEFERRED
+        prefix) until a real outcome row exists. Holds are never terminal blocks."""
+        limit_ms = int(fnum(os.getenv("HL_LIVE_DEFER_ALERT_SEC"), 300.0) * 1000)
         firsts = self.__dict__.get("_defer_first_ms", {})
         alerted = self.__dict__.setdefault("_defer_alerted", set())
         now = utc_now_ms()
