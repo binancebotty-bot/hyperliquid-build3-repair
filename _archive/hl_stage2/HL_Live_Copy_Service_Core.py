@@ -14225,6 +14225,8 @@ class LiveCopyCore:
             if sent:
                 if summary is not None:
                     summary.leader_sends_attempted += 1
+            elif self._hold_failed_close(fill, intent, send_status):
+                pass  # A1 requeue: a close the audit could not record is held, never dropped; its audit row is already written
             else:
                 try:
                     self._append_send_terminal(fill, intent, send_status)
@@ -14251,6 +14253,17 @@ class LiveCopyCore:
             held[intent.intent_id] = (fill, intent, reason)
         self._persist_held_entries()
         self._start_held_entry_thread()
+
+    _CLOSE_AUDIT_HOLD = "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED"
+
+    def _hold_failed_close(self, fill: LeaderFill, intent: "Intent", send_status: str) -> bool:
+        """A1 requeue (10 Dec): an EXIT/REDUCE the pre-send audit could not record is never dropped. It goes on the existing
+        held-entry path (durable, restart-safe) and is re-offered through the normal close gates, so it is sent at most
+        once and stays capped at the sleeve. Returns True when held."""
+        if send_status != self._CLOSE_AUDIT_HOLD or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return False
+        self._hold_built_entry(fill, intent, "CLOSE_AUDIT_WRITE_FAILED")
+        return True
 
     _FLIP_OPEN_NOTE = "FLIP_OPEN_HELD"
 
@@ -14443,6 +14456,12 @@ class LiveCopyCore:
                     log_error("held_entry_skip_record", exc)
                     continue
             else:
+                is_close = classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}
+                if is_close:
+                    due = self.__dict__.setdefault("_close_hold_due", {})
+                    if time.monotonic() < due.get(intent_id, 0.0):
+                        continue  # paced: one re-offer per retry interval, not every deferred round
+                    due[intent_id] = time.monotonic() + max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_RETRY_INTERVAL_MS"), 5000.0)) / 1000.0
                 flip_open = self._FLIP_OPEN_NOTE in str(intent.notes or "")
                 if flip_open:
                     fresh = self._resize_flip_open(intent)
@@ -14458,6 +14477,8 @@ class LiveCopyCore:
                 if not sent and flip_open:
                     self._alert_flip_open_held(intent_id, fill, f"send refused ({status}); kept held")
                     continue  # a held flip open is never terminal-dropped
+                if not sent and status == self._CLOSE_AUDIT_HOLD and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
+                    continue  # A1 requeue: a close the audit still refuses stays held; it is never terminal-dropped
                 if not sent:
                     try:
                         self._append_send_terminal(fill, intent, status)
