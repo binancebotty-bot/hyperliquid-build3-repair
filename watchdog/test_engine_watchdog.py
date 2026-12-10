@@ -38,8 +38,20 @@ class SendRowCheck(unittest.TestCase):
     def test_sender_not_configured_is_red(self):
         self.assertEqual(len(check_send_rows([{"terminal_state": "SENDER_NOT_CONFIGURED"}])), 1)
 
+    def test_fault_identity_survives_reconciliation_rotation(self):
+        failed = {"terminal_state": "SDK_UNAVAILABLE", "ts": "2026-12-07T09:00:00+00:00"}
+        before_rotation = check_send_rows([failed])[0]
+        after_rotation = check_send_rows([{"terminal_state": "FILLED"}, failed])[0]
+        self.assertEqual(before_rotation, after_rotation)
+
 
 class CloseRetryCheck(unittest.TestCase):
+    def test_fault_identity_survives_reconciliation_rotation(self):
+        failed = {"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(7200)}
+        before_rotation = check_close_retry([failed], NOW)[0]
+        after_rotation = check_close_retry([{"terminal_state": "FILLED"}, failed], NOW)[0]
+        self.assertEqual(before_rotation, after_rotation)
+
     def test_recent_retry_row_is_green(self):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(300)}]
         self.assertEqual(check_close_retry(rows, NOW), [])
@@ -69,7 +81,10 @@ class CloseRetryCheck(unittest.TestCase):
 
     def test_retry_row_without_timestamp_is_unparseable(self):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED"}]
-        self.assertEqual(check_close_retry(rows, NOW), ["close retry row has missing or unparseable ts"])
+        alerts = check_close_retry(rows, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("close retry row has missing or unparseable ts", alerts[0])
+        self.assertIn("row-", alerts[0])
 
     def test_retry_row_older_than_ten_minutes_is_red(self):
         rows = [{"terminal_state": "ENGINE_CLOSE_RETRY_REQUIRED", "ts": iso(601)}]

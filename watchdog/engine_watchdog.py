@@ -3,11 +3,21 @@
 Malformed input never raises: it returns a red alert, so the banner turns red instead of the watchdog dying.
 """
 import datetime as dt
+import hashlib
+import json
 
 SNAPSHOT_MAX_AGE = dt.timedelta(minutes=2)
 CLOSE_RETRY_MAX_AGE = dt.timedelta(minutes=10)
 CLOSE_RETRY_FUTURE_SKEW = dt.timedelta(seconds=5)  # a stamp ahead of now by more than this is a clock fault
 BAD_SEND_STATES = {"SDK_UNAVAILABLE", "SENDER_NOT_CONFIGURED"}
+
+
+def _row_identity(row):
+    intent_id = str(row.get("intent_id") or "").strip() if isinstance(row, dict) else ""
+    if intent_id:
+        return intent_id
+    stable_row = json.dumps(row, sort_keys=True, separators=(",", ":"), default=str)
+    return "row-" + hashlib.sha256(stable_row.encode("utf-8")).hexdigest()[:16]
 
 
 def _parse_utc(value):
@@ -38,10 +48,11 @@ def check_send_rows(rows):
     alerts = []
     for row in rows:
         state = row.get("terminal_state") if isinstance(row, dict) else None
+        identity = _row_identity(row)
         if state is None:
-            alerts.append("send row missing terminal_state")
+            alerts.append(f"send row {identity} missing terminal_state")
         elif state in BAD_SEND_STATES:
-            alerts.append(f"send returned {state}")
+            alerts.append(f"send row {identity} returned {state}")
     return alerts
 
 
@@ -58,6 +69,7 @@ def check_close_retry(rows, now):
     for row in rows:
         if not isinstance(row, dict) or row.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED":
             continue
+        identity = _row_identity(row)
         if str(row.get("intent_id") or "").strip() in consumed:
             continue
         timestamp = row.get("ts")
@@ -68,13 +80,13 @@ def check_close_retry(rows, now):
             try:
                 stamped = _parse_utc(timestamp)
             except (TypeError, ValueError):
-                alerts.append("close retry row has missing or unparseable ts")
+                alerts.append(f"close retry row has missing or unparseable ts ({identity})")
                 continue
         if stamped - now > CLOSE_RETRY_FUTURE_SKEW:
-            alerts.append(f"close retry row timestamp is in the future: {timestamp}")
+            alerts.append(f"close retry {identity} timestamp is in the future: {timestamp}")
             continue
         if now - stamped > CLOSE_RETRY_MAX_AGE:
-            alerts.append(f"unconsumed close retries (fix B pending): row older than 10 minutes since {timestamp}")
+            alerts.append(f"unconsumed close retries (fix B pending): {identity} older than 10 minutes since {timestamp}")
     return alerts
 
 
