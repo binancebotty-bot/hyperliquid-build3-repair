@@ -220,6 +220,8 @@ def main() -> None:
         core.run_scope_sweep()
         core._scope_sweep_ok["ms"] -= 901_000
         check("S6_STALE_SWEEP_FAILS_CLOSED", core._scope_sweep_block().startswith("SCOPE_SWEEP_PENDING"), core._scope_sweep_block())
+        # S7 isolates the sweep gate: the master copy-truth gate (COPY_POLL_STALE, gate 2) must be fresh so it cannot mask it
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": int(time.time() * 1000)})
         core.run_cycle(use_source_csv=False)
         check("S7_CYCLE_PUBLISHES_SCOPE_BLOCK", core._entry_sends_blocked_reason.startswith("SCOPE_SWEEP_PENDING"),
               core._entry_sends_blocked_reason)
@@ -249,8 +251,9 @@ def main() -> None:
     check("U1_UNREADABLE_ACCOUNT_SAYS_UNAVAILABLE", "UNAVAILABLE" in lines and "$" not in lines, lines)
     portfolio["down"] = False
     ui._ACCOUNT_VALUE_CACHE.clear()
-    four = {f"0x{i:040x}": {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 12} for i in range(1, 4)}
-    four["0x" + "e" * 40] = {"enabled": True, "mode": "LIVE", "fixed_notional": 12}   # no copy_mode: engine default
+    # eligible wallets need a sender alias (wallet alias identity rule); without one a wallet is not service-eligible
+    four = {f"0x{i:040x}": {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 12, "sender_alias": f"alias_{i}"} for i in range(1, 4)}
+    four["0x" + "e" * 40] = {"enabled": True, "mode": "LIVE", "fixed_notional": 12, "sender_alias": "alias_e"}   # no copy_mode: engine default
     four["0x" + "f" * 40] = {"enabled": False, "mode": "OFF"}
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": four})
     check("U2_U3_ENGINE_WALLETS_AND_SIZING", ui._engine_wallet_summary() == (4, 0, "4 FIXED"), str(ui._engine_wallet_summary()))

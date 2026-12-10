@@ -122,7 +122,10 @@ def main() -> None:
         c._FOLLOWER_MIDS.update(px={}, ms=0)
         c._LEADER_MIDS.update(px={}, ms=0)
         # entries need a fresh validated copy-poll stamp (fail closed when absent; 6af7e88b): the send fixture writes one
-        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
+        # the stamp must name the snapshot currently on disk (health lane: a replaced snapshot makes the stamp stale)
+        sid = f"t1a-{seq[0]}-{c.utc_now_ms()}"
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": sid})
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(), "last_exchange_snapshot_id": sid})
         led = c.ManualLedger(path=tmp / f"l{seq[0]}.json")
         intent = c.IntentBuilder(c.ConfigManager(), led).build(fill())
         c.atomic_write_json(c.RESTING_ENTRY_ORDERS_FILE, {})

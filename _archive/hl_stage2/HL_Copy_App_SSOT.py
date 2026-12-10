@@ -8606,6 +8606,63 @@ async def set_live_config_mode(req: Request):
         return _live_config_error(type(exc).__name__)
 
 
+# ---- banner red-state writer ----------------------------------------------------------------------------------
+# One writer: the same _build_live_top_status that renders the banner, fed by the same file loaders. The watchdog
+# reads banner_red_state.json and alerts on each red item; a stale file (this writer dead) is itself a red alert.
+BANNER_RED_STATE_FILE = LIVE_COPY_AUDIT_DIR / "banner_red_state.json"
+BANNER_WRITE_INTERVAL_SEC = float(os.getenv("HL_BANNER_WRITE_INTERVAL_SEC", "30"))
+_BANNER_WRITER_STARTED = {"started": False}
+
+
+def _banner_health_from_files() -> Dict[str, Any]:
+    """The banner's health, computed exactly as the live top status computes it from the files on disk."""
+    live_config = _load_live_copy_config()
+    ws_health = _load_live_ws_health()
+    clean_core_status = _load_clean_core_status()
+    integrity_status = _load_live_integrity_status()
+    recent_send_attempts = _load_recent_send_attempts(100)
+    live_fills = _load_recent_live_fills(500)
+    reconciliation_rows, _total = _load_recent_reconciliation_rows(500)
+    top = _build_live_top_status(live_config, ws_health, clean_core_status.get("service_state", {}), integrity_status,
+                                 recent_send_attempts, live_fills, reconciliation_rows)
+    return top.get("health") if isinstance(top.get("health"), dict) else {}
+
+
+def write_banner_red_state() -> Dict[str, Any]:
+    """Write banner_red_state.json atomically (temp file, then replace). red holds the banner's red item, if any."""
+    health = _banner_health_from_files()
+    level = str(health.get("level") or "")
+    text = str(health.get("text") or "")
+    payload = {"written_at_ms": int(time.time() * 1000), "level": level, "text": text,
+               "red": [{"text": text}] if level == "red" else []}
+    atomic_write_json(BANNER_RED_STATE_FILE, payload)
+    return payload
+
+
+def _banner_writer_loop() -> None:
+    while True:
+        try:
+            write_banner_red_state()
+        except Exception as exc:  # a failing writer lets the file go stale, which the watchdog reports as red
+            try:
+                sys.stderr.write(f"[banner_writer_failure] {type(exc).__name__}\n")
+            except Exception:
+                pass
+        time.sleep(BANNER_WRITE_INTERVAL_SEC)
+
+
+def start_banner_writer() -> None:
+    if _BANNER_WRITER_STARTED["started"]:
+        return
+    _BANNER_WRITER_STARTED["started"] = True
+    threading.Thread(target=_banner_writer_loop, name="banner-red-state-writer", daemon=True).start()
+
+
+@app.on_event("startup")
+def _start_banner_writer_on_startup() -> None:
+    start_banner_writer()
+
+
 if __name__ == "__main__":
     if uvicorn is None:
         raise SystemExit("Missing uvicorn. Install with: pip install uvicorn fastapi")
