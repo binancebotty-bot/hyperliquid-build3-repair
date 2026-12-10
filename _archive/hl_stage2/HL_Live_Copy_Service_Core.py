@@ -4514,19 +4514,9 @@ class ManualLedger:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
             res = self._close_reserved()
+            # Fail closed: an unbooked close may still fill on the exchange, so its reservation is never aged out
+            # or dropped on a flat read (pacing lane ruling; the close order is the only proof it is gone).
             expired = False
-            for expired_id, reservation in list(res.items()):
-                if not reservation.get("hold") and int(fnum(reservation.get("ts_ms"), now_ms)) < now_ms - max_age_ms:
-                    res.pop(expired_id)
-                    log_error("close_reservation_expired", RuntimeError(
-                        f"RED: close {expired_id} for {reservation.get('sleeve', '')} unbooked after expiry; released"))
-                    expired = True
-            if available <= POSITION_EPSILON:
-                for stale_id, reservation in list(res.items()):
-                    if (reservation.get("sleeve") == sleeve_id and stale_id != intent_id
-                            and not reservation.get("hold")):
-                        res.pop(stale_id)
-                        expired = True
             if intent_id in res:
                 if expired:
                     atomic_write_json(self._reserve_path, res)
@@ -13693,6 +13683,10 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
+            return False, "PRE_START_HISTORY_SILENT", None
         admission = self.cfg.wallet_admission(fill.leader_wallet)
         self._admission_hold_logged.discard(self._guard_key(fill))
         if admission:
@@ -13704,9 +13698,6 @@ class LiveCopyCore:
             if admission_lifecycle not in {"EXIT", "REDUCE"}:
                 self._hold_wallet_admission(fill, admission)
                 return False, "WALLET_ADMISSION_HELD", None
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
-            self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
-            return False, "PRE_START_HISTORY_SILENT", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             self.audit.append_reconciliation(
@@ -13725,10 +13716,7 @@ class LiveCopyCore:
                 ),
             )
             return False, stale_reason, None
-        # Boss rule: a fill from before its wallet was enabled is silent: no copy, no alert.
-        _enabled_ms = int(fnum(self.cfg.wallet_cfg(fill.leader_wallet).get("enabled_at_ms"), 0))
-        if _enabled_ms > 0 and 0 < fill.timestamp_ms < _enabled_ms:
-            return False, "PRE_ENABLE_SILENT", None
+        # Pre-enable silence is the single rule in dedupe.pre_enable (checked above): enabled_at_ms, engine start as fallback.
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV

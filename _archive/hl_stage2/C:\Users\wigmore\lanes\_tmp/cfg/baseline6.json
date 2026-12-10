@@ -1,0 +1,15 @@
+{
+  "auto_send_enabled": false,
+  "global_controls": {
+    "max_order_notional_usd": 100000,
+    "min_notional": 1
+  },
+  "wallets": {
+    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "copy_mode": "fixed",
+      "enabled": true,
+      "fixed_notional": 10,
+      "mode": "ON"
+    }
+  }
+}
