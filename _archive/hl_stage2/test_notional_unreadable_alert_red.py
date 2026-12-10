@@ -17,6 +17,9 @@ os.environ.update({
     "HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64,
     "HL_LEADER_NETWORK": "testnet",
     "HL_FOLLOWER_NETWORK": "testnet",
+    # Harness (12-10): a fresh audit dir. Unset, the core stamps the repo's shared testnet audit folder at import, and a
+    # network.json left there by another run (leader mainnet) refuses this start with NETWORK_STAMP_MISMATCH.
+    "HL_LIVE_AUDIT_DIR": __import__("tempfile").mkdtemp(prefix="notional_audit_"),
 })
 
 import HL_Live_Copy_Service_Core as core  # noqa: E402
