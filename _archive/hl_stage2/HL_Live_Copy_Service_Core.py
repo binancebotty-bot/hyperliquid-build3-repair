@@ -7527,12 +7527,7 @@ class SenderGateway:
         if lifecycle in {"ENTRY", "ADD"}:
             return True, {}
 
-        if abs(manual_net) > POSITION_EPSILON and abs(exchange_net) > POSITION_EPSILON and manual_net * exchange_net < 0:
-            return False, self._ownership_gate_block(
-                intent, "OWNERSHIP_GATE_SIGN_CONFLICT",
-                "manual ledger and exchange account net have opposite signs",
-                manual_net, exchange_net,
-            )
+        # G6 (checklist lines 5, 9): a close is never blocked by a sign conflict; it is sized from our sleeve only
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
             # closes are sized from the leader sleeve only (checklist line 9); outside holdings are never considered
             pass
