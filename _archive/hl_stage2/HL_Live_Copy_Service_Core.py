@@ -1188,6 +1188,26 @@ def send_terminal_state(status: str) -> str:
     return classify_terminal_state(status, "", "UNKNOWN_LIFECYCLE", True)
 
 
+def _defer_max_sec() -> float:
+    """Held fills: 0 (default) = hold until readable, never a terminal block; negative = no hold (tests only)."""
+    return fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)
+
+
+def _validated_truth_stale_reason() -> str:
+    """COPY_POLL_STALE unless the validated follower snapshot stamp is fresh. Same source as the cycle gate: the copy
+    poll stamp, falling back to the core runtime state when that key is absent. Missing or zero fails closed."""
+    copy_state = load_json(COPY_POLL_STATE_FILE, {})
+    core_state = load_json(CORE_RUNTIME_STATE_FILE, {})
+    raw = copy_state.get("last_exchange_snapshot_refresh_ms") if isinstance(copy_state, dict) else None
+    if raw is None and isinstance(core_state, dict):
+        raw = core_state.get("last_exchange_snapshot_refresh_ms")
+    stamp = int(fnum(raw, 0))
+    limit_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
+    if not stamp or utc_now_ms() - stamp > limit_ms:
+        return "COPY_POLL_STALE"
+    return ""
+
+
 def stale_snapshot_replay_reason(fill: "LeaderFill", core_started_at_ms: int = PROCESS_STARTED_AT_MS) -> str:
     source = str(getattr(fill, "source", "") or "").upper()
     if not any(marker in source for marker in ("SNAPSHOT", "REPLAY", "REBUILD")):
@@ -4941,13 +4961,13 @@ class IntentBuilder:
         except Exception:
             return False
 
-    def build_all(self, fill: LeaderFill) -> List[Intent]:
+    def build_all(self, fill: LeaderFill, entry_block_reason: str = "") -> List[Intent]:
         raw = fill.raw or {}
         leader_start = _parse_leader_start(raw.get("startPosition"))
         signed_delta = self.ledger.signed_delta(fill.side, fill.size)
         if (not math.isfinite(leader_start) or abs(leader_start) <= POSITION_EPSILON
                 or leader_start * signed_delta >= 0 or abs(signed_delta) <= abs(leader_start) + POSITION_EPSILON):
-            return [self.build(fill)]
+            return [self.build(fill, entry_block_reason)]
         close_size = abs(leader_start)
         open_size = abs(signed_delta) - close_size
         close_fill = replace(
@@ -4963,24 +4983,39 @@ class IntentBuilder:
         previous_size = sleeve.get("signed_size", 0.0)
         sleeve["signed_size"] = 0.0
         try:
-            open_intent = self.build(open_fill)
+            open_intent = self.build(open_fill, entry_block_reason)
         finally:
             sleeve["signed_size"] = previous_size
         return [close_intent, open_intent]
 
-    def build(self, fill: LeaderFill) -> Intent:
+    def build(self, fill: LeaderFill, entry_block_reason: str = "") -> Intent:
         wallet = fill.leader_wallet
         coin = fill.coin
         wallet_mode = self.cfg.wallet_mode(wallet)
         copy_mode = self.cfg.copy_mode(wallet)
-        copy_notional = self._copy_notional(wallet, fill)
-        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
-        close_size_fallback = False
-        unproven_start = False
         sleeve_id = self.ledger.sleeve_id(wallet, coin)
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
+        if lifecycle in {"ENTRY", "ADD"} and not entry_block_reason:
+            # Per sizing decision: the cycle gate runs once per cycle, so the validated snapshot stamp is re-checked here
+            # before any ENTRY/ADD sizing (fails closed when the stamp is missing).
+            entry_block_reason = _validated_truth_stale_reason()
+        if entry_block_reason == "COPY_POLL_STALE" and lifecycle in {"ENTRY", "ADD"}:
+            return Intent(
+                intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                wallet_mode=wallet_mode, copy_mode=copy_mode, decision="SEND_BLOCKED_RISK",
+                reason=entry_block_reason, sleeve_id=sleeve_id, position_id="",
+                position_direction_before=direction_before, wallet_position_before=before,
+                coin_net_before=self.ledger.coin_net(coin), reduce_only_intended=False,
+                reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                notes=f"lifecycle={lifecycle};blocked_before_sizing=true",
+            )
+        copy_notional = self._copy_notional(wallet, fill)
+        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
+        close_size_fallback = False
+        unproven_start = False
         if lifecycle == "EXIT":
             raw_start = (fill.raw or {}).get("startPosition")
             if raw_start is None:
@@ -12654,7 +12689,8 @@ class LiveCopyCore:
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
         now = utc_now_ms()
         first = firsts.setdefault(key, now)
-        within = now - first <= int(fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) * 1000)
+        _max = _defer_max_sec()
+        within = _max == 0 or (_max > 0 and now - first <= int(_max * 1000))
         past_send = key in self._past_send_keys
         if not past_send and within:  # nothing reached the exchange yet: hold it and offer it again
             with self._idem_lock:
@@ -12779,7 +12815,7 @@ class LiveCopyCore:
                 return False, "DEDUPED", None
             self.dedupe.processed.update(merged_ids)
             with prof("send_lock:intent_build"):
-                intents = self.intent_builder.build_all(fill)  # build order: flip closes precede replacement entries
+                intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
             if self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
@@ -12856,7 +12892,8 @@ class LiveCopyCore:
             result = (sent, send_status, intent)
         return result
 
-    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
+    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
+    _TRUTH_HOLD_PREFIXES = ("UNRECOGNISED_HOLD",)  # exact reason codes that hold a fill; no loose substring match
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
@@ -12867,15 +12904,15 @@ class LiveCopyCore:
         reason = str(getattr(intent, "reason", "") or "")
         key = self._guard_key(fill)
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
-        if (intent.decision != "SEND_BLOCKED_RISK" or not any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS)
+        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
+        if (intent.decision != "SEND_BLOCKED_RISK" or not (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 or classify_send_lifecycle(intent) not in {"ENTRY", "ADD"}):
             firsts.pop(key, None)  # decided (sent or a real block): nothing left to track
             return False
         now = utc_now_ms()
         new_fill = key not in firsts
         first = firsts.setdefault(key, now)
-        max_sec = fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)  # 0 = hold until readable (Boss rule 16 Oct: never a terminal block)
-        if max_sec < 0 or (max_sec > 0 and now - first > int(max_sec * 1000)):  # negative = no hold at all (tests)
+        if fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0) < 0:  # negative = no hold at all (tests only); else held until readable (never terminal)
             firsts.pop(key, None)
             return False
         with self._idem_lock:  # release the HEAD only: merged siblings stay marked handled, so a poll re-read cannot
@@ -12886,8 +12923,8 @@ class LiveCopyCore:
                 self.audit.append_reconciliation(
                     "REPLAY_DEFERRED", "REPLAY_DEFERRED_TRUTH_UNREADABLE", leader_wallet=fill.leader_wallet,
                     leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="RETRY_WHEN_READABLE", terminal_state="REPLAY_DEFERRED_TRUTH_UNREADABLE", engine_can_send="False",
-                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s up to "
-                          f"{fnum(os.getenv('HL_LIVE_DEFER_MAX_SEC'), 300.0):g}s")
+                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s until readable; "
+                          f"alert after {fnum(os.getenv('HL_LIVE_DEFER_ALERT_SEC'), 300.0):g}s")
             except Exception as exc:
                 log_error("defer_row", exc)
             self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_TRUTH_UNREADABLE")
@@ -12900,10 +12937,10 @@ class LiveCopyCore:
         return True
 
     def _alert_held_past_limit(self) -> None:
-        """A held fill must be decided within HL_LIVE_DEFER_MAX_SEC (plus a grace for the worker that holds its slot). One still
-        held after that is a visible ALERT row (one per fill) and an error-log line; it stays held and is retried, and the
-        classifier keeps counting it as unresolved (REPLAY_DEFERRED prefix) until a real outcome row exists."""
-        limit_ms = int((fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) + fnum(os.getenv("HL_LIVE_DEFER_ALERT_GRACE_SEC"), 60.0)) * 1000)
+        """A held fill still undecided after HL_LIVE_DEFER_ALERT_SEC is a visible ALERT row (one per fill) and an error-log
+        line. It stays held and keeps being retried, and the classifier keeps counting it as unresolved (REPLAY_DEFERRED
+        prefix) until a real outcome row exists. Holds are never terminal blocks."""
+        limit_ms = int(fnum(os.getenv("HL_LIVE_DEFER_ALERT_SEC"), 300.0) * 1000)
         firsts = self.__dict__.get("_defer_first_ms", {})
         alerted = self.__dict__.setdefault("_defer_alerted", set())
         now = utc_now_ms()
@@ -13372,13 +13409,22 @@ class LiveCopyCore:
             if refresh_interval_ms <= 0 or utc_now_ms() - last_snapshot_refresh_ms >= refresh_interval_ms:
                 with self._snapshot_lock:
                     snapshot, snap_status = self.reconciler.fetch_snapshot()
+                snapshot_complete = (
+                    snap_status == "SNAPSHOT_OK"
+                    and isinstance(snapshot, dict)
+                    and isinstance(snapshot.get("positions_by_coin"), dict)
+                    and snapshot.get("xyz_read_ok") is True
+                    and snapshot.get("spot_usdc_read_ok") is True
+                    and snapshot.get("account_mode") not in (None, "", "unknown")
+                )
                 if snapshot:
                     try:
                         self.reconciler.audit_orphan_attribution(snapshot)
                     except Exception as exc:
                         log_error("audit_orphan_attribution", exc)
-                    snapshot_ms = utc_now_ms()
                     summary.exchange_recon_status = snap_status
+                    if snapshot_complete:
+                        snapshot_ms = utc_now_ms()
                 elif summary.exchange_recon_status == "SNAPSHOT_SKIPPED":
                     summary.exchange_recon_status = snap_status
             stats = {"at_ms": utc_now_ms(), "hot": hot, "sweep": sweep, "window_ms": poll_end_ms - start_ms,
@@ -13472,6 +13518,13 @@ class LiveCopyCore:
         state_for_age = load_json(CORE_RUNTIME_STATE_FILE, {})
         last_copy_poll_ms = copy_cursor_ms()
         summary.last_copy_poll_age_ms = max(0, utc_now_ms() - last_copy_poll_ms) if last_copy_poll_ms else 0
+        copy_poll_state = load_json(COPY_POLL_STATE_FILE, {})
+        copy_poll_state = copy_poll_state if isinstance(copy_poll_state, dict) else {}
+        last_follower_truth_ms = int(fnum(
+            copy_poll_state.get("last_exchange_snapshot_refresh_ms"),
+            fnum(state_for_age.get("last_exchange_snapshot_refresh_ms"), 0)
+            if isinstance(state_for_age, dict) else 0,
+        ))
         # Per-wallet leader poll cursor: avoids re-fetching the full 24h window every cycle.
         _leader_poll_cursors: Dict[str, int] = {}
         if isinstance(state_for_age, dict):
@@ -13505,10 +13558,12 @@ class LiveCopyCore:
             if (not _block and bval(os.getenv("HL_LIVE_WS_ENABLED"), False)
                     and ws_health.get("ws_summary", {}).get("worst_health_grade") == "DEGRADED"):
                 _block = "WS_FEED_STALE"
-            # Gate 2: copy poll stale — only fires after at least one successful poll
-            if not _block:
+            # Gate 2: missing or stale scoped follower truth blocks new exposure.
+            # It must still run after a WS alert: alert-only gates are cleared below.
+            if _block in {"", "WS_FEED_STALE"}:
                 _copy_block_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-                if last_copy_poll_ms > 0 and summary.last_copy_poll_age_ms > _copy_block_ms:
+                if (not last_follower_truth_ms
+                        or utc_now_ms() - last_follower_truth_ms > _copy_block_ms):
                     _block = "COPY_POLL_STALE"
             # Gate 3: previous-cycle integrity shows stale unreconciled filled sends
             if (not _block
@@ -13531,10 +13586,10 @@ class LiveCopyCore:
             _builder_block = self._builder_dex_list_block()
             if _builder_block:
                 _block = _builder_block
-            # Boss rule 16 Oct (decision card, testnet): nothing that was not in the two-month engine blocks an entry. A cycle
-            # gate (feed stale, poll stale, unreconciled sends, wallet slots, sweep, unreadable P&L, rejected key) is an ALERT:
-            # one GATE_WOULD_BLOCK row, the entry proceeds. The daily loss LIMIT the operator sets stays a hard stop (old build).
-            if _block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE"} and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True):
+            # Boss rule 16 Oct (decision card, testnet): cycle status gates are alerts, except stale MASTER copy truth
+            # remains an ENTRY/ADD guard. The daily loss limit and unknown builder scope also remain hard stops.
+            if (_block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE", "COPY_POLL_STALE"}
+                    and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True)):
                 self._gate_would_block(_block)
                 _block = ""
             self._entry_sends_blocked_reason = _block

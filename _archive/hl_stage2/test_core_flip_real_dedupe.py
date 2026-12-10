@@ -1,5 +1,8 @@
 import os, tempfile, unittest
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env", "HL_LIVE_SCOPE_SWEEP_THREAD": "0"})
+import json as _json, time as _time  # a live cycle always has a fresh validated follower stamp; seed one (fail-closed gate)
+with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+    _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
 import HL_Live_Copy_Service_Core as c
 from test_core_proportional_reduction import ProportionalReductionRegression, W
 
@@ -13,7 +16,7 @@ class FlipFillWithRealDedupe(unittest.TestCase):
                             {"startPosition": "4", "dir": "Open Short"})
         sent, appended = [], []
         class Builder:
-            def build_all(self, _fill): return builder.build_all(_fill)
+            def build_all(self, _fill, entry_block_reason=""): return builder.build_all(_fill, entry_block_reason)
             def build(self, _fill): return builder.build(_fill)
             def blocked_locally(self, *_args): return ""
         class Audit:

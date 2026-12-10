@@ -1,6 +1,9 @@
 import os, tempfile, unittest
 from pathlib import Path
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env", "HL_LIVE_SCOPE_SWEEP_THREAD": "0"})
+import json as _json, time as _time  # a live cycle always has a fresh validated follower stamp; seed one (fail-closed gate)
+with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+    _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000)}, _f)
 import HL_Live_Copy_Service_Core as c
 from test_core_proportional_reduction import ProportionalReductionRegression, W
 
@@ -13,7 +16,7 @@ def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir d; only I/O boundaries are stubbed."""
     builder = ProportionalReductionRegression().setup_builder(10.0)
     class Builder:
-        def build_all(self, fill): return builder.build_all(fill)
+        def build_all(self, fill, entry_block_reason=""): return builder.build_all(fill, entry_block_reason)
         def build(self, fill): return builder.build(fill)
         def blocked_locally(self, *_a): return ""
     class Audit:
