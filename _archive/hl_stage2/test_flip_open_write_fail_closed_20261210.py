@@ -54,7 +54,7 @@ class FlipOpenWriteFailClosed(unittest.TestCase):
     def test_successful_write_holds_and_returns_true(self):
         path = TMP / "ok_held.json"
         h, rows = make_holder(path)
-        self.assertTrue(h._hold_flip_open_leg(open_intent()))
+        self.assertTrue(h._hold_flip_open_leg(open_intent(), -1))
         self.assertTrue(path.exists())
         self.assertIn("flip-open-wf", h._held_entries)
         self.assertEqual(rows, [])
@@ -69,7 +69,7 @@ class FlipOpenWriteFailClosed(unittest.TestCase):
 
         c.atomic_write_json = boom
         try:
-            ok = h._hold_flip_open_leg(open_intent())
+            ok = h._hold_flip_open_leg(open_intent(), -1)
         finally:
             c.atomic_write_json = real_write
         self.assertFalse(ok, "a flip open whose held record is not on disk reported as held")
@@ -83,7 +83,7 @@ class FlipOpenWriteFailClosed(unittest.TestCase):
     def test_split_branch_returns_before_any_close_when_hold_fails(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
         at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
-        check = src.index("if not self._hold_flip_open_leg(intent):", at)
+        check = src.index("if not self._hold_flip_open_leg(intent, _pre_sign):", at)
         ret = src.index("return False, \"FLIP_OPEN_NOT_DURABLE\", intent", check)
         drop = src.index("intents = intents[:-1]", at)
         send = src.index("for intent in intents:  # send in build order", at)

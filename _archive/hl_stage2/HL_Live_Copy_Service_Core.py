@@ -14049,8 +14049,10 @@ class LiveCopyCore:
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
             if len(intents) > 1 and self._is_unreadable_truth_open(intent):
-                if not self._hold_flip_open_leg(intent):  # durable BEFORE the close is sent and before the fill is confirmed
-                    self.dedupe.release_leader(fill.leader_fill_id)  # the fill stays unconfirmed: replay offers it again
+                _pre = _parse_leader_start((fill.raw or {}).get("startPosition"))
+                _pre_sign = 1 if _pre > 0 else (-1 if _pre < 0 else 0)  # the leader's side before the flip
+                if not self._hold_flip_open_leg(intent, _pre_sign):  # durable BEFORE the close is sent and before the fill is confirmed
+                    self._release_failed_flip_hold(fill.leader_fill_id, merged_ids, fill)
                     return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
                 intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
             elif self._defer_unreadable_truth(fill, intent, merged_ids):
@@ -14157,14 +14159,15 @@ class LiveCopyCore:
                 and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
-    def _hold_flip_open_leg(self, intent: "Intent") -> bool:
+    def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0) -> bool:
         """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
         Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
         open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
         unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.
         Returns True only when the held record is confirmed on disk. On a failed write the in-memory entry is removed and
         a CRITICAL row is raised, so the caller sends nothing (fail closed)."""
-        forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};" + str(intent.notes or ""))
+        forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};pre_flip_sign={int(pre_sign)};"
+                                       + str(intent.notes or ""))
         held = self.__dict__.setdefault("_held_entries", {})
         with self._deferred_lock:
             held[forced.intent_id] = (forced.fill, forced, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")
@@ -14197,12 +14200,47 @@ class LiveCopyCore:
             log_error("held_entries_persist_strict", exc)
             return False
 
+    def _flip_close_settled(self, intent: "Intent") -> bool:
+        """The close of this flip has SETTLED: the ledger has left the leader's pre-flip side. A close that was only sent
+        is not enough. An unknown pre-flip side fails closed."""
+        pre = 0
+        for part in str(intent.notes or "").split(";"):
+            if part.startswith("pre_flip_sign="):
+                try:
+                    pre = int(part.split("=", 1)[1])
+                except ValueError:
+                    pre = 0
+        if pre not in (1, -1):
+            return False
+        sleeve = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)
+        return sleeve * pre <= POSITION_EPSILON
+
     def _flip_open_ready(self, intent: "Intent") -> bool:
-        """Re-offer only when the fill is fresh (not a stale WS snapshot) and exchange truth reads cleanly."""
+        """Re-offer only when the fill is fresh (not a stale WS snapshot), exchange truth reads cleanly, and the close has
+        settled in the ledger."""
         if stale_snapshot_replay_reason(intent.fill):
             return False
         _positions, truth_reason = self._persisted_exchange_positions()
-        return not truth_reason
+        return not truth_reason and self._flip_close_settled(intent)
+
+    def _resize_flip_open(self, intent: "Intent") -> Optional["Intent"]:
+        """Never reuse the zero size recorded when the open was blocked: rebuild it from live truth. A zero or non-entry
+        fresh result keeps the open held (None)."""
+        if not self._flip_open_ready(intent):
+            return None
+        fresh = self.intent_builder.build(intent.fill, "")
+        if fresh.copy_size <= POSITION_EPSILON or not fresh.send_allowed or classify_send_lifecycle(fresh) != "ENTRY":
+            return None
+        return fresh
+
+    def _release_failed_flip_hold(self, parent_fill_id: str, merged_ids: Any, fill: LeaderFill) -> None:
+        """A failed durable write sent nothing: clear the dedupe latch for the parent fill AND every merged leader fill,
+        so replay can offer them again."""
+        for fid in {str(parent_fill_id or "")} | {str(m) for m in (merged_ids or [])}:
+            if fid:
+                self.dedupe.release_leader(fid)
+        with self._idem_lock:
+            self._idem_accepted.discard(self._guard_key(fill))
 
     def _alert_flip_open_held(self, intent_id: str, fill: LeaderFill, why: str) -> None:
         """One visible row per held flip open (not terminal): it stays held and is re-checked every round."""
@@ -14284,10 +14322,11 @@ class LiveCopyCore:
             else:
                 flip_open = self._FLIP_OPEN_NOTE in str(intent.notes or "")
                 if flip_open:
-                    if not self._flip_open_ready(intent):
-                        self._alert_flip_open_held(intent_id, fill, "waiting: truth unreadable or fill stale")
+                    fresh = self._resize_flip_open(intent)
+                    if fresh is None:
+                        self._alert_flip_open_held(intent_id, fill, "waiting: close not settled, truth unreadable, fill stale, or live size zero")
                         continue  # never terminal: stays held in memory and on disk
-                    intent = replace(intent, decision="ENTRY_ALLOWED")  # the held truth-block is cleared by a readable read
+                    intent = fresh  # re-sized from live truth, never the zero recorded at hold time
                 try:
                     sent, status = self.sender.send_if_allowed(intent, "")
                 except Exception as exc:
