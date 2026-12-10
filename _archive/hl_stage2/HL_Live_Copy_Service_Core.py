@@ -7111,11 +7111,12 @@ class SenderGateway:
             log_error("fresh_exchange_net", exc)
             return None
 
-    def _fill_proven_owned(self, intent: Intent) -> float:
-        """Our filled net position for one leader and coin, read from durable copy-account fills."""
+    def _fill_proven_owned_strict(self, intent: Intent) -> Optional[float]:
+        """Fill-proven owned size for one leader and coin from durable copy-account fills. No fills file = no fills were
+        ever recorded = confirmed zero. None = UNKNOWN (the fills file exists but cannot be read): never a proof of zero."""
+        if not LIVE_FILLS_CSV.is_file():
+            return 0.0
         try:
-            if not LIVE_FILLS_CSV.is_file():
-                return abs(self._sleeve_now(intent))
             wallet = str(intent.fill.leader_wallet or "").strip().lower()
             coin = canonical_coin_key(intent.fill.coin)
             signed = 0.0
@@ -7128,7 +7129,17 @@ class SenderGateway:
             close_sign = ManualLedger.signed_delta(intent.copy_side, 1.0)
             return max(0.0, -signed * close_sign)
         except Exception:
+            return None
+
+    def _fill_proven_owned(self, intent: Intent) -> float:
+        """Our filled net position for one leader and coin, read from durable copy-account fills. Sizing only: when the
+        fills are unknown it falls back to our sleeve. Never use this fallback to prove zero (see _fill_proven_owned_strict)."""
+        if not LIVE_FILLS_CSV.is_file():
             return abs(self._sleeve_now(intent))
+        owned = SenderGateway._fill_proven_owned_strict(self, intent)
+        if owned is None:
+            return abs(self._sleeve_now(intent))
+        return owned
 
     def _close_wire_plan(self, intent: Intent, size: float, sz_dec: Optional[int], min_notional_ok: Any = None,
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
@@ -7146,9 +7157,12 @@ class SenderGateway:
             planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
+            # Ownership is checked BEFORE any owed clear. Only a confirmed zero (fills read, nothing owned) may clear owed;
+            # unknown ownership keeps it and sizes on the sleeve fallback.
             fill_owned = abs(SenderGateway._fill_proven_owned(self, intent))
             size = min(abs(size), fill_owned)
-            if fill_owned <= POSITION_EPSILON and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+            proven = SenderGateway._fill_proven_owned_strict(self, intent)
+            if proven is not None and proven <= POSITION_EPSILON and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
                 self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
@@ -7172,7 +7186,9 @@ class SenderGateway:
                 planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if not ledger_may_lag and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
-            self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # this leader's sleeve is flat: its owed part is moot
+            proven = SenderGateway._fill_proven_owned_strict(self, intent)
+            if proven is not None and proven <= POSITION_EPSILON:
+                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing; owed is moot
         if ledger_may_lag:
             # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
@@ -7318,11 +7334,11 @@ class SenderGateway:
                     wallet, coin = key.split("|", 1)
                     sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
                     if abs(sleeve_signed) <= POSITION_EPSILON:
-                        if LIVE_FILLS_CSV.is_file():
-                            ownership_intent = SimpleNamespace(
-                                fill=SimpleNamespace(leader_wallet=wallet, coin=coin), copy_side=entry.get("side", ""))
-                            if SenderGateway._fill_proven_owned(self, ownership_intent) > POSITION_EPSILON:
-                                continue
+                        ownership_intent = SimpleNamespace(
+                            fill=SimpleNamespace(leader_wallet=wallet, coin=coin), copy_side=entry.get("side", ""))
+                        owned = SenderGateway._fill_proven_owned_strict(self, ownership_intent)
+                        if owned is None or owned > POSITION_EPSILON:
+                            continue  # unknown ownership is not confirmed zero; owned fills keep the owed close
                         exchange_net = self._fresh_exchange_net(coin)
                         ledger_net = self.ledger.coin_net(coin)
                         if exchange_net is None or abs(exchange_net - ledger_net) > POSITION_EPSILON:

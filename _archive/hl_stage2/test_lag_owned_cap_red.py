@@ -91,10 +91,8 @@ class LagOwnedCapTests(unittest.TestCase):
     def test_current_ledger_control_keeps_sleeve_path(self):
         self.assertEqual(plan(0.5, ledger_may_lag=False, sleeve=1.0)[1], 0.5)
 
-    def test_flat_sleeve_owed_is_cleared_before_lagging_ledger_lookup(self):
-        wallet, coin = "leader", "PNUT"
-        cleared = []
-        g = SimpleNamespace(
+    def _flat_sleeve_gateway(self, cleared):
+        return SimpleNamespace(
             ledger=LedgerStub(0.0, 5.0),
             owed=SimpleNamespace(clear=lambda w, c: cleared.append((w, c)), get=lambda *_: None),
             _fresh_exchange_net=lambda _coin: 5.0,
@@ -103,22 +101,30 @@ class LagOwnedCapTests(unittest.TestCase):
             _floor_wire_size=core.SenderGateway._floor_wire_size,
         )
 
-        def fill_proven_owned(_self, _intent):
-            self.assertEqual(cleared, [(wallet, coin)])
-            return 1.0
-
+    def _run_lag_plan(self, strict_value, cleared):
+        g = self._flat_sleeve_gateway(cleared)
         g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
-        original = core.SenderGateway._fill_proven_owned
-        core.SenderGateway._fill_proven_owned = fill_proven_owned
+        saved = (core.SenderGateway._fill_proven_owned_strict, core.SenderGateway._fill_proven_owned)
+        def strict(_self, _intent):
+            self.assertEqual(cleared, [], "owed cleared before ownership was checked")
+            return strict_value
+        core.SenderGateway._fill_proven_owned_strict = strict
+        core.SenderGateway._fill_proven_owned = lambda _self, _intent: 1.0 if strict_value is None else strict_value
         try:
-            result = core.SenderGateway._close_wire_plan(
-                g, make_exit_intent(1.0), 1.0, 4, None, ledger_may_lag=True
-            )
+            return core.SenderGateway._close_wire_plan(g, make_exit_intent(1.0), 1.0, 4, None, ledger_may_lag=True)
         finally:
-            core.SenderGateway._fill_proven_owned = original
+            core.SenderGateway._fill_proven_owned_strict, core.SenderGateway._fill_proven_owned = saved
 
+    def test_confirmed_zero_ownership_clears_flat_sleeve_owed_after_check(self):
+        cleared = []
+        self._run_lag_plan(0.0, cleared)
+        self.assertEqual(cleared, [("leader", "PNUT")])
+
+    def test_unknown_ownership_never_clears_owed(self):
+        cleared = []
+        result = self._run_lag_plan(None, cleared)
+        self.assertEqual(cleared, [])
         self.assertEqual(result[1], 1.0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
