@@ -52,12 +52,18 @@ def seed_ledger(led):
         led.data.setdefault("by_coin_net", {})[coin] = {"signed_size": v}
     led._save()
 
+import itertools as _it
+_LEDGER_SEQ = _it.count()
+_CUR = {}
 def fresh_world():
     for p in (MARKER, c.PENDING_CLOSE_FILE):
         if p.exists():
             p.unlink()
     c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {k: {"signed_size": v} for k, v in NET.items()}})
-    led = c.ManualLedger(path=tmp / "led_e2e.json")
+    # Harness (12-10): each scenario starts from the incident state. A ledger shared across scenarios carries the
+    # fills of the previous one, so the position reads already closed and nothing is (correctly) sent.
+    _CUR["ledger"] = tmp / ("led_e2e_%d.json" % next(_LEDGER_SEQ))
+    led = c.ManualLedger(path=_CUR["ledger"])
     seed_ledger(led)
     g = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
     g.pending_close.clear_all()
@@ -124,7 +130,7 @@ else:
     crashed = False
 check("CRASH_HAPPENED_BEFORE_ANY_ORDER", crashed and len(orders) == 0, (crashed, len(orders)))
 # restart: a new gateway over the same persisted files, no re-seeding
-led = c.ManualLedger(path=tmp / "led_e2e.json")
+led = c.ManualLedger(path=_CUR["ledger"])  # the same ledger as the crashed scenario, restarted
 g3 = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
 restart_orders = []
 g3._place_order = lambda exchange, sdk_coin, is_buy, size, limit_px, tif, reduce_only, *a, **k: (

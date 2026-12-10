@@ -7872,6 +7872,15 @@ class SenderGateway:
                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                     action="NO_STANDING_CLOSE", terminal_state="STANDING_CLOSE_NOT_PLACED", engine_can_send="False", notes=_skip)
                 return False
+            if _sz > 0 and _min_n is not None and not _min_n(_sz):
+                # Below the minimum notional: a standing order would be refused or dust. The owed balance already holds
+                # it (never dropped); nothing is placed. Closes are never blocked, they wait for the next sweep.
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "STANDING_CLOSE_HELD_BELOW_MIN", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="HOLD_OWED_BELOW_MIN", terminal_state="STANDING_CLOSE_HELD_BELOW_MIN", engine_can_send="False",
+                    notes=f"standing remainder {_sz} at {limit_px} is below the minimum notional; owed balance kept")
+                return False
             close_size = _sz
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
@@ -9683,6 +9692,11 @@ class SenderGateway:
                 filled = self._filled_size(response)
                 self._settle_owed_drain(intent, timing, filled)
                 left = self._floor_wire_size(round(wire_size - filled, 10), sz_dec) if filled > 0 else 0.0
+                # Cap the standing remainder at what this intent OWES. A minimum-notional uplift makes the wire larger than
+                # the owed close; the uplift is only to clear the minimum on the first attempt, so its unfilled part is
+                # not re-sent as an extra close (12-10: ARB 94.57 wire vs 83.82 owed sent 34.57 more after a 60 fill).
+                if left > 0 and abs(intent.copy_size) > POSITION_EPSILON:
+                    left = min(left, self._floor_wire_size(round(max(0.0, abs(intent.copy_size) - filled), 10), sz_dec))
                 if left > 0:
                     recovery_live = self._queue_exit_recovery_if_needed(
                         exchange, sdk_coin, intent, limit_px, wire_size, response,
