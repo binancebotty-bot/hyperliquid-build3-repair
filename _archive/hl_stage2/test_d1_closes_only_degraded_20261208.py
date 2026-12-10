@@ -32,6 +32,24 @@ class Ex:
         return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "m", "totalSz": str(size)}}]}}}
 
 
+# Local SDK doubles and a fixed follower mid: the order call is the recorder, and nothing reaches a live host.
+class _SDKAccount:
+    @staticmethod
+    def from_key(private_key):
+        return object()
+
+
+class _SDKExchange:
+    def __init__(self, account, **kwargs):
+        self.session = None
+        self.info = None
+
+
+c.HLAccount = _SDKAccount
+c.HLExchange = _SDKExchange
+c.follower_mid = lambda coin: 100.0
+
+
 def world(corrupt=True, send_mode="ON"):
     if corrupt:
         c.LIVE_CONFIG_FILE.write_text("{broken", encoding="utf-8")
