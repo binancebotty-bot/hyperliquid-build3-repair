@@ -1,0 +1,273 @@
+test_audit_lock_exhausted_20261210.py :: 2 passed in 0.41s
+test_audit_outage_one_row_20261210.py :: 2 passed in 0.36s
+test_baseline_reds_review.py :: 11 passed, 5 skipped in 0.45s
+test_bench_ttl_boundary.py :: 5 passed in 0.15s
+test_c14_flat_flip_trim_20261208.py :: no tests ran in 0.35s
+test_c18_429_no_pause.py :: 2 passed in 0.49s
+test_c2_close_before_entry_20261208.py :: 2 passed in 0.38s
+test_c7_exiting_label_red.py :: 2 warnings in 0.45s
+test_catchup_plan.py :: no tests ran in 0.10s
+test_catchup_re3_fixture.py :: no tests ran in 0.12s
+test_claim_owner_token_20261210.py :: 3 passed in 0.46s
+test_close_audit_requeue_20261210.py :: 7 passed in 0.48s
+test_close_boss_rulings.py :: 1 passed in 2.80s
+test_close_held_no_ownership.py :: 1 passed in 0.43s
+test_close_inflight_four_closes.py :: 2 passed in 0.31s
+test_close_inflight_sleeve_cap.py :: 1 passed in 0.30s
+test_close_ioc_retry_mid_fallback_red.py :: no tests ran in 0.50s
+test_close_lag_no_clamp.py :: 1 passed in 0.44s
+test_close_missing_follower_mid.py :: 1 passed in 0.34s
+test_close_ownership_unknown_retry_20261210.py :: 3 passed in 0.35s
+test_close_reservation_lifecycle_20261208.py :: 14 passed in 0.72s
+test_close_reservation_release_20261208.py :: 2 passed in 0.31s
+test_close_retry_consume_fires_red.py :: no tests ran in 0.33s
+test_close_retry_consume_red.py :: no tests ran in 0.32s
+test_close_rows_b4i22_price005_20261208.py :: no tests ran in 0.32s
+test_close_rows_behaviour_20261208.py :: 5 passed in 0.35s
+test_close_sleeve_cap_red.py :: 3 passed in 0.40s
+test_close_through_book_escalate_red.py :: 1 passed in 0.39s
+test_close_tolerance_20261208.py :: 11 passed in 0.40s
+test_close_unproven_start_send_off.py :: no tests ran in 0.11s
+test_close_wire_payload_20261210.py :: 1 passed in 0.39s
+test_copy_fill_retention.py :: 2 passed in 0.55s
+test_core_add_hold_pending_close.py :: 17 passed, 2 subtests passed in 0.54s
+test_core_adl.py :: no tests ran in 0.10s
+test_core_adopt_oid.py :: no tests ran in 0.10s
+test_core_anyage_replay_unresolved_zero.py :: no tests ran in 0.12s
+test_core_append_truncate.py :: 1 passed in 0.43s
+test_core_audit_header_cache.py :: no tests ran in 0.50s
+test_core_batch_parallel.py :: no tests ran in 0.10s
+test_core_builder_list_fail_closed.py :: 2 warnings in 0.57s
+test_core_c01_close_no_mid.py :: 1 passed in 0.36s
+test_core_cap_size_down.py :: no tests ran in 0.36s
+test_core_catchup_collapse.py :: no tests ran in 0.32s
+test_core_catchup_window_rows.py :: no tests ran in 0.10s
+test_core_close_to_target.py :: 1 passed in 0.42s
+test_core_connection_warm.py :: no tests ran in 0.14s
+test_core_copy_cursor_recovery.py :: no tests ran in 0.11s
+test_core_crash_loss_persist_before_ack.py :: 17 passed in 0.40s
+test_core_crash_loss_review_fixes.py :: 4 passed in 3.45s
+test_core_crash_recovery_real_dedupe.py :: 23 passed, 25 subtests passed in 0.40s
+test_core_critical_severity.py :: 1 passed in 0.32s
+test_core_csv_field_limit.py :: no tests ran in 5.95s
+test_core_csv_reader_parity.py :: 2 passed in 0.36s
+test_core_dash_return.py :: 2 passed in 0.46s
+test_core_dex_scope_and_ui_truth.py :: no tests ran in 0.15s
+test_core_disk_full.py :: no tests ran in 0.10s
+test_core_dispatch_guards.py :: no tests ran in 0.16s
+test_core_dust_rules.py :: no tests ran in 0.33s
+test_core_dynamic_lanes.py :: no tests ran in 0.10s
+test_core_engine_gaps.py :: no tests ran in 0.11s
+test_core_exit_replay_restart.py :: 1 passed in 0.33s
+test_core_exposure_fail_cache.py :: no tests ran in 1.05s
+test_core_fill_lag.py :: no tests ran in 0.14s
+test_core_flip_real_dedupe.py :: 21 passed, 25 subtests passed in 0.43s
+test_core_follower_dex_exists.py :: no tests ran in 0.44s
+test_core_gates_alert_only.py :: no tests ran in 2.90s
+test_core_headroom.py :: no tests ran in 0.11s
+test_core_headroom_foreign_ws.py :: no tests ran in 0.21s
+test_core_held_past_limit.py :: no tests ran in 0.44s
+test_core_intent_outside_lock.py :: no tests ran in 0.61s
+test_core_leader_poll_cadence.py :: 2 passed in 0.36s
+test_core_ledger_repair.py :: no tests ran in 0.13s
+test_core_liq_isolated.py :: no tests ran in 0.41s
+test_core_liq_parity.py :: no tests ran in 0.11s
+test_core_liq_projection.py :: no tests ran in 0.40s
+test_core_liquidation.py :: no tests ran in 0.10s
+test_core_liquidity_gate.py :: 1 passed, 2 warnings in 1.35s
+test_core_live_fill_latency.py :: no tests ran in 0.11s
+test_core_memory_bounds.py :: no tests ran in 5.30s
+test_core_merged_rows.py :: 1 passed in 0.43s
+test_core_missed_entry_rule.py :: no tests ran in 0.12s
+test_core_missed_fill_10d_no_cursor_20261208.py :: no tests ran in 0.15s
+test_core_missed_fills_any_age.py :: no tests ran in 0.18s
+test_core_network_and_global_controls.py :: no tests ran in 0.14s
+test_core_no_headroom_dependency.py :: no tests ran in 0.57s
+test_core_no_silent_fill.py :: no tests ran in 0.11s
+test_core_one_sided_book_and_close_fault.py :: 13 passed in 0.43s
+test_core_order_pacing_owed_contract.py :: 28 passed in 7.58s
+test_core_outage_defer.py :: no tests ran in 0.10s
+test_core_outage_replay.py :: no tests ran in 0.19s
+test_core_owed_close_queue.py :: 1 passed in 0.33s
+test_core_owed_excess.py :: 1 passed in 0.65s
+test_core_per_leader_ledger.py :: 3 passed in 0.35s
+test_core_poll_fallback.py :: no tests ran in 0.16s
+test_core_proportional_reduction.py :: 20 passed, 25 subtests passed in 0.36s
+test_core_proportional_sizing_regression.py :: 1 passed in 0.33s
+test_core_r0_ws_resubscribe.py :: no tests ran in 0.13s
+test_core_r1_cursor.py :: no tests ran in 0.12s
+test_core_reduce_only_repair.py :: 1 passed in 0.35s
+test_core_run3_fixes.py :: no tests ran in 0.12s
+test_core_run4_fixes.py :: no tests ran in 0.13s
+test_core_run5_close_safety.py :: no tests ran in 0.13s
+test_core_scope_sweep_resilience.py :: no tests ran in 0.12s
+test_core_send_lock_isolation.py :: no tests ran in 0.80s
+test_core_send_mode_fails_closed.py :: no tests ran in 0.15s
+test_core_send_off_exit_owed_restart.py :: 1 passed in 0.57s
+test_core_send_provenance.py :: 4 passed in 0.42s
+test_core_send_stage_stamps2.py :: no tests ran in 0.46s
+test_core_send_switch_off_info_reads.py :: no tests ran in 0.14s
+test_core_sender_key.py :: no tests ran in 0.15s
+test_core_slot_reservation_pacing.py :: 6 passed in 7.65s
+test_core_stage_stamps.py :: no tests ran in 0.33s
+test_core_stale_snapshot_replay.py :: no tests ran in 0.12s
+test_core_standing_close_guard.py :: 1 passed in 2.75s
+test_core_state_bound_dedupe.py :: no tests ran in 1.17s
+test_core_stuck_guard_alarm.py :: 4 passed, 2 warnings in 0.75s
+test_core_switch_states.py :: no tests ran in 0.11s
+test_core_symbol_blocklist.py :: 1 passed, 2 warnings in 0.49s
+test_core_tail_read_off_lock.py :: no tests ran in 0.55s
+test_core_timed_close_retry.py :: no tests ran in 0.31s
+test_core_trace_rotation.py :: no tests ran in 0.33s
+test_core_warm_dex_clients.py :: no tests ran in 0.36s
+test_core_ws_pool_and_slots.py :: no tests ran in 0.10s
+test_core_ws_resubscribe.py :: no tests ran in 0.31s
+test_core_ws_startup_grace.py :: no tests ran in 0.14s
+test_critical_close_alert_red.py :: 5 passed, 2 warnings in 0.53s
+test_csv_field_limit.py :: no tests ran in 0.19s
+test_cursor_before_queue_red.py :: no tests ran in 0.10s
+test_d1_closes_only_degraded_20261208.py :: no tests ran in 0.36s
+test_d1_settings_must_be_object_20261208.py :: no tests ran in 0.37s
+test_d2_settings_read_failure_is_fault_red.py :: 3 passed in 0.35s
+test_d4_config_outside_state_red.py :: 4 passed in 1.57s
+test_dash_return_baseline4.py :: 4 passed in 0.57s
+test_dash_return_baseline6_dirty_save.py :: 1 passed, 2 warnings in 0.75s
+test_day_notional_hourly.py :: 2 passed in 0.36s
+test_defer_cap_and_held_restart_20261210.py :: 3 passed in 0.31s
+test_dust_close_carry_red.py :: no tests ran in 0.40s
+test_enable_time_record_red.py :: 6 passed in 0.48s
+test_exchange_truth_retry.py :: 1 passed in 2.58s
+test_exit_min_notional_uplift.py :: no tests ran in 0.37s
+test_exit_uplift_sleeve_cap_20261208.py :: no tests ran in 0.46s
+test_fixc_cache_red.py :: no tests ran in 0.34s
+test_fixc_restart_red.py :: no tests ran in 0.11s
+test_flat_account_critical_ledger_repair_red.py :: no tests ran in 0.50s
+test_flip_durable_settle_20261210.py :: 4 passed in 0.54s
+test_flip_open_held_durable_20261210.py :: 5 passed in 0.34s
+test_flip_open_residuals_20261210.py :: 8 passed in 0.32s
+test_flip_open_write_fail_closed_20261210.py :: 3 passed in 0.31s
+test_flip_replay_owner_20261210.py :: 2 passed in 0.32s
+test_flip_settle_record_20261210.py :: 6 passed in 0.38s
+test_flip_standing_settle_20261210.py :: 2 passed in 0.33s
+test_gap_health.py :: 3 failed, 20 passed in 20.48s
+test_gate5_owned_recovery.py :: 3 passed in 0.41s
+test_gate_census_pinned_20261209.py :: 3 passed in 0.14s
+test_gate_removal_a_ws10_20261210.py :: 1 passed in 0.11s
+test_gate_removal_adm_20261210.py :: 1 passed in 0.13s
+test_gate_removal_g1_20261210.py :: 2 passed in 0.36s
+test_gate_removal_g2_20261210.py :: 1 passed in 0.11s
+test_gate_removal_g4_20261210.py :: 1 passed in 0.12s
+test_gate_removal_g6_20261210.py :: 1 passed in 0.36s
+test_gate_removal_unrec_20261210.py :: 1 passed in 0.11s
+test_health_ack.py :: 1 passed in 0.64s
+test_heartbeat_codex_findings.py :: 5 passed in 15.64s
+test_heartbeat_independent.py :: 4 passed in 3.37s
+test_heartbeat_races_B.py :: 6 passed in 6.40s
+test_held_stale_and_flat.py :: 1 passed in 0.38s
+test_historical_red_all_rows.py :: 2 passed in 0.12s
+test_hotpath_replay_bench.py :: no tests ran in 0.10s
+test_http_keepalive.py :: 1 passed in 0.86s
+test_integrity_clear.py :: 6 passed in 0.11s
+test_integrity_clear_api.py :: 8 passed, 2 warnings in 0.54s
+test_integrity_clear_ui.py :: 12 passed in 0.12s
+test_inv_alert_monitor_20261209.py :: 1 passed in 0.15s
+test_inv_launcher_lock_20261209.py :: 2 skipped in 0.15s
+test_inv_liquidity_gate_20261209.py :: 3 passed in 0.37s
+test_j2_local_rejects.py :: no tests ran in 0.39s
+test_j4_pc_run_specs.py :: no tests ran in 0.11s
+test_known_external_position.py :: 1 passed in 0.43s
+test_lag_owned_cap_red.py :: 7 passed in 0.33s
+test_lane_control_recheck.py :: 1 passed in 7.99s
+test_late_closed_persist.py :: no tests ran in 0.38s
+test_leader_ownership_invariant.py :: 4 passed in 0.33s
+test_liq_account_mode.py :: 8 passed in 0.31s
+test_liq_equity_projection.py :: 5 passed in 0.36s
+test_liq_parity_class.py :: 3 passed in 0.47s
+test_live_screen_pill_browser.py :: no tests ran in 0.11s
+test_live_screen_truth.py :: no tests ran in 0.18s
+test_monitor_alert_proof.py :: no tests ran in 0.13s
+test_no_silent_fill_script.py :: 1 passed in 5.42s
+test_notional_unreadable_alert_red.py :: 2 passed, 2 warnings in 0.62s
+test_oid_roundtrip_red.py :: no tests ran in 0.34s
+test_open_outside_tolerance_alert_20261210.py :: 2 passed in 0.46s
+test_order_call_is_bounded.py :: no tests ran in 0.44s
+test_order_cap_refusal.py :: 4 passed, 21 subtests passed in 0.33s
+test_outage_classify.py :: 1 passed in 0.16s
+test_outage_classify_deferred.py :: no tests ran in 0.17s
+test_owed_flat_sweep_red.py :: no tests ran in 0.44s
+test_owed_sweep_idempotent_red.py :: no tests ran in 0.31s
+test_owed_sweep_wiring_red.py :: no tests ran in 0.33s
+test_owed_zero_sleeve_20261208.py :: 2 passed in 0.32s
+test_owned_per_leader_20261210.py :: 2 passed in 0.42s
+test_owned_sleeve_survival_b4i11_20261208.py :: no tests ran in 0.38s
+test_ownership_alarm_instant.py :: no tests ran in 0.32s
+test_ownership_rows_20261208.py :: 3 passed in 0.31s
+test_ownership_sleeve_rows.py :: no tests ran in 0.35s
+test_pacing_tail_parser_20261210.py :: 7 passed in 0.47s
+test_pending_close_balance.py :: no tests ran in 0.33s
+test_pending_close_cap_audit_red.py :: no tests ran in 0.38s
+test_pending_close_cap_red.py :: no tests ran in 0.32s
+test_pending_close_proof.py :: no tests ran in 0.36s
+test_pending_close_sleeve_owned_20261210.py :: 6 passed in 0.33s
+test_pending_release_e2e.py :: no tests ran in 0.34s
+test_pending_release_sweep.py :: no tests ran in 0.37s
+test_post_start_close_not_silent.py :: 1 passed in 11.49s
+test_pre_enable_outage_red.py :: 2 passed in 0.50s
+test_pre_enable_uses_enabled_at.py :: 1 passed in 0.41s
+test_pre_start_batch_silent.py :: 1 passed in 1.76s
+test_pre_start_silent.py :: 1 passed in 1.73s
+test_recon_labels_20261210.py :: 2 passed in 0.38s
+test_recon_state_transitions.py :: no tests ran in 0.10s
+test_recovery_record_identity_20261210.py :: 3 passed in 0.38s
+test_red_banner_count.py :: 2 warnings in 0.60s
+test_red_classifier_proof.py :: no tests ran in 0.42s
+test_red_historical_carry.py :: 2 warnings in 0.70s
+test_release_exception_red_row_20261208.py :: no tests ran in 0.41s
+test_release_not_self_merged_20261208.py :: no tests ran in 0.43s
+test_release_partial_remainder_merges_20261208.py :: no tests ran in 1.69s
+test_release_through_real_gate.py :: 1 passed in 0.43s
+test_replay_close_sleeve_cap.py :: 1 passed in 0.41s
+test_replay_residuals_20261210.py :: 6 passed in 0.35s
+test_resting_close_race_20261210.py :: no tests ran in 0.11s
+test_resting_leader_close_20261209.py :: no tests ran in 0.10s
+test_run_report.py :: 1 passed in 0.13s
+test_run_report_paging.py :: no tests ran in 0.14s
+test_screen_run4.py :: no tests ran in 0.13s
+test_script_suites.py :: 36 passed in 32.25s
+test_seed_b_any_age_replay.py :: no tests ran in 0.14s
+test_seed_b_restart_defer_preenable.py :: no tests ran in 0.12s
+test_send_mode_resolver_parity.py :: 33 passed, 2 warnings in 0.53s
+test_send_on_vs_off_order.py :: no tests ran in 0.10s
+test_send_switch_rows_20261208.py :: 30 passed, 2 skipped in 0.41s
+test_settle_producers.py :: 18 passed in 0.62s
+test_settle_replay_20261210.py :: 13 passed in 0.33s
+test_settle_restart_critical.py :: 10 passed in 2.63s
+test_single_exchange_order_callsite.py :: 1 passed in 1.13s
+test_sleeve_leader_integrity_20261210.py :: 7 passed in 0.41s
+test_soak_f1_f2.py :: 4 passed in 0.37s
+test_soak_send_outcome_bookkeeping.py :: no tests ran in 0.10s
+test_standing_close_age_300_20261210.py :: 1 passed in 3.23s
+test_standing_guard_resend_20261208.py :: no tests ran in 0.51s
+test_t1a_cloid_pending_row.py :: no tests ran in 0.11s
+test_t1b_startup_orphan.py :: no tests ran in 0.12s
+test_t1c_stop_cancel.py :: no tests ran in 0.14s
+test_ui_audit_summary_size.py :: 2 warnings in 0.91s
+test_ui_blocklist_effective_and_clear_guard.py :: 1 passed, 2 warnings in 0.61s
+test_ui_blocklist_js_save_path.py :: 1 passed in 0.26s
+test_ui_floor_display.py :: 10 passed, 2 warnings in 0.55s
+test_ui_floor_note_after_save.py :: no tests ran in 0.24s
+test_ui_global_controls_preserve_unowned.py :: no tests ran in 0.12s
+test_ui_home_card_unknown_values.py :: 7 passed, 2 warnings in 0.53s
+test_ui_incremental_edges.py :: 2 warnings in 0.46s
+test_ui_incremental_summary.py :: no tests ran in 0.11s
+test_ui_restore_red.py :: 19 passed, 2 warnings in 0.57s
+test_ui_send_attempts_dedupe.py :: 2 warnings in 0.53s
+test_ui_send_mode_controls.py :: 9 passed, 2 warnings in 0.64s
+test_ui_since_live_start.py :: 1 passed in 0.69s
+test_wallet_alias_admission_20261210.py :: 3 passed in 0.35s
+test_withdraw_cancel_fills_20261210.py :: 1 passed in 0.34s
+test_ws_wallet_cap_20261210.py :: 2 passed in 0.31s
+test_xyz_entry_fail_closed.py :: 5 passed in 0.33s
+test_xyz_gate_and_fetch.py :: 5 passed in 0.34s
+test_xyz_liquidity_dex_aware_red.py :: no tests ran in 0.39s
+SWEEP_DONE
