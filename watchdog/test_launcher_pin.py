@@ -1,3 +1,4 @@
+import importlib
 import unittest
 from unittest import mock
 
@@ -55,6 +56,14 @@ class LauncherPinTests(unittest.TestCase):
                 with self.assertRaises(launcher_pin.LauncherPinError):
                     self.validate(runtime)
 
+    def test_rejects_runtime_when_hyperliquid_sdk_import_is_unavailable(self):
+        with mock.patch.object(
+            importlib,
+            "import_module",
+            side_effect=[object(), ImportError("hyperliquid.exchange")],
+        ):
+            with self.assertRaisesRegex(launcher_pin.LauncherPinError, "SDK unavailable: hyperliquid.exchange"):
+                self.validate(self.valid_runtime())
 
 if __name__ == "__main__":
     unittest.main()

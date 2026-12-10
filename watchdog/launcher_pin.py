@@ -1,5 +1,6 @@
 """Fail-closed interpreter and path pin shared by manual and watchdog starts."""
 import hashlib
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ PINNED_APP = PINNED_CORE_DIR / "HL_Copy_App_SSOT.py"
 PINNED_DATA_DIR = PINNED_CORE_DIR / "hl_copy_output"
 PINNED_AUDIT_DIR = PINNED_CORE_DIR / "hl_live_copy_audit_testnet"
 PINNED_ENV_FILE = PINNED_CORE_DIR.parent / "hl_stage2.env"
+REQUIRED_SDK_MODULES = ("eth_account", "hyperliquid.exchange")
 
 
 class LauncherPinError(RuntimeError):
@@ -46,6 +48,13 @@ def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_f
         mismatches.append("pinned engine core hash mismatch")
     if _same_path(__file__, PINNED_REPO / "watchdog" / "launcher_pin.py") is False:
         mismatches.append("launcher pin module location mismatch")
+    if mismatches:
+        raise LauncherPinError("; ".join(mismatches))
+    for module in REQUIRED_SDK_MODULES:
+        try:
+            importlib.import_module(module)
+        except Exception:
+            mismatches.append(f"SDK unavailable: {module}")
     if mismatches:
         raise LauncherPinError("; ".join(mismatches))
 
