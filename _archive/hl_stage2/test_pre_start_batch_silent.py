@@ -6,11 +6,16 @@ import os, sys, json, tempfile, pathlib, subprocess
 def _run() -> int:
     audit = pathlib.Path(tempfile.mkdtemp(prefix="pre_start_batch_"))
     os.environ["HL_LIVE_AUDIT_DIR"] = str(audit)
+    # 10 Dec: this test owns every data path. The raw fills and config must not be shared with the repo tree or with
+    # another test (test_pre_start_silent and test_post_start_close_not_silent both used hl_copy_output otherwise).
+    os.environ["HL_LIVE_SOURCE_FILLS"] = str(audit / "raw_live_fills.csv")
+    os.environ["HL_LIVE_CONFIG_FILE"] = str(audit / "live_config.json")
     os.environ["HL_LIVE_MOCK_SEND"] = "1"
     os.environ.setdefault("HL_FOLLOWER_NETWORK", "testnet")
     os.environ.setdefault("HL_LEADER_NETWORK", "mainnet")
     here = pathlib.Path(__file__).resolve().parent
     sys.path.insert(0, str(here))
+    import _test_isolation  # noqa: F401  (no network; data paths already set above)
     import HL_Live_Copy_Service_Core as m
     wallet = "0x6e88dc3708afc2b0032eeff625df78dcde1e741a"
     now_ms = m.utc_now_ms()

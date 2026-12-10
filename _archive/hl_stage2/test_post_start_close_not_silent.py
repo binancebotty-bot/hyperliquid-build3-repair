@@ -7,6 +7,10 @@ import os, sys, tempfile, pathlib, subprocess
 def _run() -> int:
     audit = pathlib.Path(tempfile.mkdtemp(prefix="post_start_close_"))
     os.environ["HL_LIVE_AUDIT_DIR"] = str(audit)
+    # 10 Dec: this test owns every data path. The raw fills and config must not be shared with the repo tree or with
+    # another test (test_pre_start_silent and test_post_start_close_not_silent both used hl_copy_output otherwise).
+    os.environ["HL_LIVE_SOURCE_FILLS"] = str(audit / "raw_live_fills.csv")
+    os.environ["HL_LIVE_CONFIG_FILE"] = str(audit / "live_config.json")
     os.environ["HL_LIVE_MOCK_SEND"] = "1"
     os.environ.setdefault("HL_FOLLOWER_NETWORK", "testnet")
     os.environ.setdefault("HL_LEADER_NETWORK", "mainnet")
