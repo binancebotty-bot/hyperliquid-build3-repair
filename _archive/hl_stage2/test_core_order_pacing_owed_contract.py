@@ -477,9 +477,17 @@ def test_set005_restart_reconciles_terminal_close_before_capping_valid_close(tmp
 
     capped = gateway._cap_close_wire_size(intent, 1.0, 3)
 
+    # Integration review: the reconcile is not on the close-sizing path. The persisted close keeps its capacity
+    # (fail closed) until the background pass has exchange evidence of a terminal state.
+    assert checked == []
+    assert capped == 0.0
+    assert "old-close" in restarted._close_reserved()
+    gateway._close_reservation_order_status = lambda oid: (checked.append(oid) or {
+        "state": "absent", "filled_size": 0.0, "no_fill_proved": True})
+    gateway._close_recovery_pass()
     assert checked == ["42"]
-    assert capped == 1.0
     assert "old-close" not in restarted._close_reserved()
+    assert gateway._cap_close_wire_size(intent, 1.0, 3) == 1.0
 
 
 def test_set006_accepted_close_identity_survives_restart_until_terminal_status():
@@ -517,10 +525,13 @@ def test_set006_accepted_close_identity_survives_restart_until_terminal_status()
     recovered._standing_closes = {}
     recovered._sleeve_now = lambda _intent: 1.0
     recovered._floor_wire_size = lambda size, _decimals: size
-    states = iter(({"state": "open", "filled_size": 0.0}, {"state": "absent", "filled_size": 0.0}))
-    recovered._close_reservation_order_status = lambda reference: (assert_reference(reference, "88") or next(states))
+    recovered._close_reservation_order_status = lambda reference: (assert_reference(reference, "88") or {
+        "state": "open", "filled_size": 0.0})
     next_intent = type("IntentStub", (), {"intent_id": "next-close", "sleeve_id": "leader|BTC", "copy_side": "SELL"})()
     assert recovered._cap_close_wire_size(next_intent, 1.0, 3) == 0.0
+    recovered._close_reservation_order_status = lambda reference: (assert_reference(reference, "88") or {
+        "state": "absent", "filled_size": 0.0, "no_fill_proved": True})
+    recovered._close_recovery_pass()
     assert recovered._cap_close_wire_size(next_intent, 1.0, 3) == 1.0
 
 

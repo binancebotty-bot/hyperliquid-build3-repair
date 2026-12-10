@@ -7714,7 +7714,9 @@ class SenderGateway:
             if not any(isinstance(r, dict) and r.get("hold") for r in self.ledger._close_reserved().values()):
                 return {"attempted": 0, "resolved": 0, "no_evidence": 0}  # nothing held: skip the history read
         try:
-            sends = read_csv_rows(SEND_ATTEMPTS_CSV)
+            sends: List[Dict[str, str]] = []
+            for part in audit_history_paths(SEND_ATTEMPTS_CSV):  # rotated segments (oldest first), then current
+                sends.extend(read_csv_rows(part))
         except Exception as exc:
             log_error("close_reservation_recovery_history_read", exc)
             return {"attempted": 0, "resolved": 0, "no_evidence": 0}
@@ -7737,6 +7739,13 @@ class SenderGateway:
     def _close_recovery_pass(self) -> None:
         try:
             self.recover_held_close_reservations_full_history(limit=8)
+            ledger = getattr(self, "ledger", None)
+            if ledger is not None:
+                with ledger._lock:
+                    sleeves = sorted({str(v.get("sleeve")) for v in ledger._close_reserved().values()
+                                      if isinstance(v, dict) and v.get("attempts") and v.get("sleeve")})
+                for sleeve in sleeves:
+                    self._reconcile_close_reservations(sleeve)
         except Exception as exc:
             log_error("close_reservation_recovery_background", exc)
 
@@ -8297,8 +8306,14 @@ class SenderGateway:
                     unresolved = True
                     break
                 state = str(order_status.get("state") or "").lower()
-                if state in {"absent", "filled"}:
-                    filled += max(0.0, fnum(order_status.get("filled_size"), 0.0))
+                # Absence alone is not terminal proof: open-order absence does not prove zero fill.
+                if state == "filled" or (state == "absent" and order_status.get("no_fill_proved")):
+                    try:
+                        filled += _strict_size(order_status.get("filled_size"))
+                    except RuntimeError as exc:
+                        log_error("close_reservation_reconcile_size", exc)
+                        unresolved = True
+                        break
                 else:
                     unresolved = True
                     break
@@ -8317,7 +8332,6 @@ class SenderGateway:
         intent_id = getattr(intent, "intent_id", "")
         sleeve_id = getattr(intent, "sleeve_id", "")
         if reserve is not None and intent_id and sleeve_id:
-            self._reconcile_close_reservations(sleeve_id)
             capped = reserve(sleeve_id, intent_id, capped, current - resting)
         return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
 
