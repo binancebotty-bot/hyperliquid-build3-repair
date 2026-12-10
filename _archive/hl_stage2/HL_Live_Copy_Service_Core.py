@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import copy
 import csv
 import errno
 
@@ -4531,6 +4532,43 @@ class ManualLedger:
             if res.pop(intent_id, None) is not None:
                 atomic_write_json(self._reserve_path, res)
 
+    def transfer_close_remainder(self, intent_id: str, remainder_id: str, remainder_size: float, available: float) -> float:
+        """Item (a): a part-filled IOC keeps protection for its filled, unbooked part under intent_id, and its unfilled
+        remainder moves to remainder_id. One locked, atomic write is the commit point: either both rows change or
+        neither does (a crash before it leaves the original reservation). Refused (returns 0.0, nothing changes) unless
+        the whole remainder fits beside every other unbooked close on the sleeve."""
+        with self._lock:
+            res = self._close_reserved()
+            row = res.get(intent_id)
+            if not isinstance(row, dict) or remainder_id in res or abs(remainder_size) <= POSITION_EPSILON:
+                return 0.0
+            unbooked = max(0.0, float(row["size"]) - float(row.get("booked", 0.0)))
+            rem = min(abs(remainder_size), unbooked)
+            filled_part = unbooked - rem
+            taken_others = sum(max(0.0, float(r["size"]) - float(r.get("booked", 0.0)))
+                               for k, r in res.items() if k != intent_id and r.get("sleeve") == row.get("sleeve"))
+            if rem <= POSITION_EPSILON or round(available - taken_others - filled_part, 10) < rem - POSITION_EPSILON:
+                return 0.0
+            new_row = dict(row)
+            new_row["size"] = round(float(row.get("booked", 0.0)) + filled_part, 10)
+            remainder_row = {"sleeve": row.get("sleeve"), "size": rem, "booked": 0.0,
+                             "ts_ms": utc_now_ms(), "transferred": True}
+            new_res = dict(res)
+            new_res[intent_id] = new_row
+            new_res[remainder_id] = remainder_row
+            atomic_write_json(self._reserve_path, new_res)  # the commit point
+            res[intent_id] = new_row
+            res[remainder_id] = remainder_row
+            return rem
+
+    def transferred_close_size(self, intent_id: str) -> Optional[float]:
+        """Unbooked size of a remainder reservation created by transfer_close_remainder, else None."""
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if isinstance(row, dict) and row.get("transferred"):
+                return max(0.0, float(row["size"]) - float(row.get("booked", 0.0)))
+            return None
+
     def reserve_close(self, sleeve_id: str, intent_id: str, size: float, available: float) -> float:
         """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
         with self._lock:
@@ -7846,8 +7884,6 @@ class SenderGateway:
             return False
         if self._exit_recovery_exists(intent):
             return True
-        if remainder is not None:  # the IOC is terminal: its reservation must not block the remainder (10 Dec)
-            getattr(self.ledger, "release_close_for_remainder", lambda *a, **k: None)(intent.intent_id)
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
         owned_position = wallet_pos
@@ -7861,6 +7897,24 @@ class SenderGateway:
             close_size = min(close_size, abs(remainder))
         if close_size <= POSITION_EPSILON or owned_position * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
             return
+        res_id, rec_intent = intent.intent_id, intent
+        if remainder is not None:
+            # Item (a): the unfilled part moves to its own reservation in one locked write; the filled, unbooked part
+            # stays protected under the IOC id. A refused transfer keeps the original reservation intact, on hold.
+            res_id = f"{intent.intent_id}:remainder"
+            avail = abs(wallet_pos) if abs(wallet_pos) > POSITION_EPSILON else abs(owned_position)
+            moved = getattr(self.ledger, "transfer_close_remainder", lambda *a, **k: 0.0)(
+                intent.intent_id, res_id, close_size, avail)
+            if moved <= POSITION_EPSILON:
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "EXIT_RECOVERY_PENDING_RESERVATION", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="REMAINDER_RESERVATION_REFUSED", terminal_state="EXIT_RECOVERY_PENDING",
+                    notes=f"remainder={close_size}; available={avail}; original reservation kept on hold")
+                return True
+            rec_intent = copy.copy(intent)
+            rec_intent.intent_id = res_id
         notes = (
             f"intent_id={intent.intent_id}; sleeve_id={intent.sleeve_id}; position_id={intent.position_id}; "
             f"coin={intent.fill.coin}; side={intent.copy_side}; intended_close_size={intent.copy_size}; "
@@ -7882,7 +7936,7 @@ class SenderGateway:
             except Exception as exc:
                 log_error("standing_close_min_notional", exc)
             _ro, _sz, _skip = self._close_wire_plan(
-                intent, close_size, sz_dec, _min_n, {},
+                rec_intent, close_size, sz_dec, _min_n, {},
                 ledger_may_lag=remainder is not None or abs(wallet_pos) <= POSITION_EPSILON)
             if _skip:  # nothing to leave standing (the target is reached or there is nothing left to close): say so
                 self.audit.append_reconciliation(
@@ -7898,10 +7952,10 @@ class SenderGateway:
                                                   lifecycle=classify_send_lifecycle(intent), intent=intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
             if not ok and status != "ORDER_REJECTED":
-                getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
             self._recovery_intent_ids.add(intent.intent_id)
             if ok and oid and status == "ORDER_RESTING":
-                getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
                 with self._resting_lock:
                     self._standing_closes[intent.sleeve_id] = {
                         "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": close_size,
@@ -7930,7 +7984,7 @@ class SenderGateway:
             )
             return status != "ORDER_REJECTED"
         except Exception as exc:
-            getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
             self.audit.append_reconciliation(
                 "EXIT_RECOVERY", "EXIT_RECOVERY_QUEUE_FAILED",
                 leader_wallet=intent.fill.leader_wallet,
@@ -8363,7 +8417,11 @@ class SenderGateway:
         intent_id = getattr(intent, "intent_id", "")
         sleeve_id = getattr(intent, "sleeve_id", "")
         if reserve is not None and intent_id and sleeve_id:
-            capped = reserve(sleeve_id, intent_id, capped, current - resting)
+            transferred = getattr(getattr(self, "ledger", None), "transferred_close_size", lambda _i: None)(intent_id)
+            if transferred is not None:
+                capped = min(capped, transferred)  # reserved by transfer_close_remainder under this id
+            else:
+                capped = reserve(sleeve_id, intent_id, capped, current - resting)
         return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
 
     def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:

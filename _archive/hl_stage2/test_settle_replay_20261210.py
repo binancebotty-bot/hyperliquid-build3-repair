@@ -154,3 +154,64 @@ def test_duplicate_fill_does_not_withdraw_resting_entries():
     finally:
         c.stale_snapshot_replay_reason = old
     assert calls == []
+
+
+# --- item (a): partial IOC reservation -> remainder transfer under one lock -------------------------------------
+def _ioc_reservation(name, size=1.0):
+    gw, ledger = _gateway_with_ledger(name)
+    assert ledger.reserve_close("wallet|BTC", "ioc", size, size) == size
+    return gw, ledger
+
+
+def test_transfer_refused_keeps_full_original_protection():
+    gw, ledger = _ioc_reservation("transfer_refused")
+    moved = ledger.transfer_close_remainder("ioc", "ioc:remainder", 0.6, 0.5)  # filled 0.4 leaves 0.1 spare, not 0.6
+    assert moved == 0.0
+    assert ledger._close_reserved()["ioc"]["size"] == 1.0
+    assert "ioc:remainder" not in ledger._close_reserved()
+
+
+def test_transfer_moves_unfilled_part_with_no_protection_gap():
+    gw, ledger = _ioc_reservation("transfer_ok")
+    moved = ledger.transfer_close_remainder("ioc", "ioc:remainder", 0.6, 1.0)
+    assert moved == 0.6
+    res = ledger._close_reserved()
+    assert abs(res["ioc"]["size"] - 0.4) < 1e-9          # filled part stays protected under the IOC id
+    assert abs(res["ioc:remainder"]["size"] - 0.6) < 1e-9
+    # the whole sleeve is still fully protected: no other close can take any of it
+    assert ledger.reserve_close("wallet|BTC", "other", 1.0, 1.0) == 0.0
+
+
+def test_transfer_crash_during_write_keeps_original_on_disk_and_in_memory():
+    gw, ledger = _ioc_reservation("transfer_crash")
+    old_write = c.atomic_write_json
+
+    def boom(*_a, **_k):
+        raise OSError("simulated crash during the single transfer write")
+
+    c.atomic_write_json = boom
+    try:
+        try:
+            ledger.transfer_close_remainder("ioc", "ioc:remainder", 0.6, 1.0)
+        except OSError:
+            pass
+    finally:
+        c.atomic_write_json = old_write
+    assert ledger._close_reserved()["ioc"]["size"] == 1.0
+    assert "ioc:remainder" not in ledger._close_reserved()
+    reloaded = c.ManualLedger(path=ledger.path)
+    assert reloaded._close_reserved()["ioc"]["size"] == 1.0
+    assert "ioc:remainder" not in reloaded._close_reserved()
+
+
+def test_standing_sizing_uses_transferred_remainder_without_second_reservation():
+    """Written after the implementation (guard, not red-first): the standing close sizes against the remainder that
+    transfer_close_remainder already reserved, and does not reserve it a second time."""
+    gw, ledger = _ioc_reservation("sizing_transfer")
+    assert ledger.transfer_close_remainder("ioc", "ioc:remainder", 0.6, 1.0) == 0.6
+    gw._standing_closes = {}
+    gw._sleeve_now = lambda _intent: 1.0
+    intent = SimpleNamespace(intent_id="ioc:remainder", sleeve_id="wallet|BTC", copy_side="SELL")
+    capped = gw._cap_close_wire_size(intent, 1.0, None, owned=1.0)
+    assert abs(capped - 0.6) < 1e-9
+    assert abs(ledger._close_reserved()["ioc:remainder"]["size"] - 0.6) < 1e-9
