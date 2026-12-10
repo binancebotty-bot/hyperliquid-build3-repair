@@ -116,6 +116,7 @@ c.atomic_write_json(
         "wallets": {
             LEADER: {
                 "enabled": True,
+                "sender_alias": "bfc-desk",  # admission needs a resolved alias (wallet4 ruling)
                 "mode": "ON",
                 "copy_mode": "fixed",
                 "fixed_notional": 12,
@@ -227,7 +228,8 @@ check("C2_SCOPE_RESTORED_AFTER_LIST_LOADS", "xyz" in scope_c, f"scope={scope_c!r
 
 # the copy-truth gate (COPY_POLL_STALE, fail closed) must be fresh so C3 tests only the builder-list gate: a cycle
 # normally stamps this; this test never runs one.
-c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms()})
+c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "bfc-c"})
+c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(), "last_exchange_snapshot_id": "bfc-c"})
 before_c = len(c.send_attempt_rows())
 ok_c, status_c, _intent_c = core._process_leader_fill(fill("bfc-c-1"), None, "")
 after_c = len(c.send_attempt_rows())
