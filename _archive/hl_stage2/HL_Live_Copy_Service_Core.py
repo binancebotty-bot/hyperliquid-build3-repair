@@ -3147,8 +3147,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 coin_key = str(coin).upper()
                 target[coin_key] = target.get(coin_key, 0.0) + signed
     exchange_manual_mismatches: List[Dict[str, Any]] = []
-    # coins the operator has listed as held by the copy account but not opened by the engine: shown, never adopted or closed
-    known_external = {canonical_coin_key(c) for c in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
+    # engine evidence only (coordinator rule 10 Dec 09:19Z): coins the engine has an order on. An exchange holding with neither
+    # an order nor a sleeve behind it is outside the engine: no row, no label.
+    engine_order_coins = {canonical_coin_key(r.get("coin")) for r in send_attempt_rows() if str(r.get("exchange_order_id") or "").strip()}
     archived_manual_residuals: List[Dict[str, Any]] = []
     if isinstance(exchange_positions, dict) and isinstance(manual_by_coin, dict):
         if xyz_exchange is not None:
@@ -3181,9 +3182,8 @@ def build_live_integrity_status() -> Dict[str, Any]:
                         "action": "NO_ACTION_ARCHIVED_LEDGER_RESIDUAL_ACCOUNTED",
                     })
                     continue
-                if coin_key in known_external and abs(manual_size) <= POSITION_EPSILON:  # engine-opened size in a listed coin stays a mismatch
-                    archived_manual_residuals.append({"coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta, "action": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE"})
-                    continue
+                if abs(manual_size) <= POSITION_EPSILON and coin_key not in engine_order_coins:
+                    continue  # outside holding: no engine order or sleeve behind it, so no row
                 exchange_manual_mismatches.append({
                     "coin": coin,
                     "exchange": exchange_size,
@@ -12538,7 +12538,6 @@ class ExchangeReconciler:
     def __init__(self, ledger: ManualLedger, audit: AuditLogWriter):
         self.ledger = ledger
         self.audit = audit
-        self._known_external_last: Dict[str, Tuple[float, str]] = {}
 
     def fetch_snapshot(self) -> Tuple[Dict[str, Any], str]:
         if not USER_WALLET or requests is None:
@@ -12778,18 +12777,15 @@ class ExchangeReconciler:
         if not isinstance(exchange, dict):
             exchange = {}
         manual = {coin: fnum(v.get("signed_size"), 0.0) for coin, v in (self.ledger.data.get("by_coin_net") or {}).items() if isinstance(v, dict)}
-        known_external = {canonical_coin_key(coin) for coin in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
         all_coins = sorted(set(manual) | set(exchange))
         mismatch = False
+        # Engine evidence only (coordinator rule 10 Dec 09:19Z): a coin the engine has an order on, or a sleeve in. A holding
+        # with neither behind it is outside the engine: no row, no label, no banner.
+        engine_coins = {canonical_coin_key(r.get("coin")) for r in send_attempt_rows() if str(r.get("exchange_order_id") or "").strip()}
         for coin in all_coins:
             m = fnum(manual.get(coin), 0.0)
             e = self._exchange_signed_size(exchange.get(coin))
-            if abs(m) <= POSITION_EPSILON and canonical_coin_key(coin) in known_external:
-                state = (e, "KNOWN_EXTERNAL_POSITION_LEFT_ALONE")
-                previous = self._known_external_last.get(coin)
-                if previous is None or previous[1] != state[1] or abs(previous[0] - e) > POSITION_EPSILON:
-                    self.audit.append_reconciliation("EXCHANGE_RECON", "KNOWN_EXTERNAL_POSITION_LEFT_ALONE", coin=coin, manual_net=m, exchange_net=e, notes="known external position is not adopted into the manual ledger")
-                    self._known_external_last[coin] = state
+            if abs(m) <= POSITION_EPSILON and canonical_coin_key(coin) not in engine_coins:
                 continue
             if abs(m - e) > POSITION_EPSILON:
                 mismatch = True
