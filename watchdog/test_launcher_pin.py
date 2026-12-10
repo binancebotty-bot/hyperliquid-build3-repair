@@ -1,15 +1,33 @@
+import contextlib
 import importlib
+import types
 import unittest
 from unittest import mock
 
 import launcher_pin
 
 
+STUB_SDK = types.SimpleNamespace(__file__=r"C:\stub\site-packages\hyperliquid\exchange.py")
+
+
 class LauncherPinTests(unittest.TestCase):
-    def validate(self, runtime):
+    """Runs on any OS: the Windows tree, file hashes and SDK imports are stubbed."""
+
+    def stubs(self, present=True, data_present=True, core_sha=None, sdk=True):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(launcher_pin, "_file_exists", return_value=present))
+        stack.enter_context(mock.patch.object(launcher_pin, "_dir_exists", return_value=data_present))
+        stack.enter_context(
+            mock.patch.object(launcher_pin, "_sha256_file", return_value=core_sha or launcher_pin.PINNED_CORE_SHA256)
+        )
+        if sdk:
+            stack.enter_context(mock.patch.object(importlib, "import_module", return_value=STUB_SDK))
+        return stack
+
+    def validate(self, runtime, **stub_kwargs):
         module_path = launcher_pin.PINNED_REPO / "watchdog" / "launcher_pin.py"
-        with mock.patch.object(launcher_pin, "__file__", str(module_path)):
-            launcher_pin.validate_runtime(**runtime)
+        with self.stubs(**stub_kwargs), mock.patch.object(launcher_pin, "__file__", str(module_path)):
+            return launcher_pin.validate_runtime(**runtime)
 
     def valid_runtime(self):
         return {
@@ -56,6 +74,18 @@ class LauncherPinTests(unittest.TestCase):
                 with self.assertRaises(launcher_pin.LauncherPinError):
                     self.validate(runtime)
 
+    def test_refuses_when_effective_data_directory_is_missing(self):
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "effective data directory is missing"):
+            self.validate(self.valid_runtime(), data_present=False)
+
+    def test_refuses_when_pinned_core_file_is_missing(self):
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "engine or UI file is missing"):
+            self.validate(self.valid_runtime(), present=False)
+
+    def test_refuses_core_hash_mismatch(self):
+        with self.assertRaisesRegex(launcher_pin.LauncherPinError, "core hash mismatch"):
+            self.validate(self.valid_runtime(), core_sha="0" * 64)
+
     def test_rejects_runtime_when_hyperliquid_sdk_import_is_unavailable(self):
         with mock.patch.object(
             importlib,
@@ -63,7 +93,16 @@ class LauncherPinTests(unittest.TestCase):
             side_effect=[object(), ImportError("hyperliquid.exchange")],
         ):
             with self.assertRaisesRegex(launcher_pin.LauncherPinError, "SDK unavailable: hyperliquid.exchange"):
-                self.validate(self.valid_runtime())
+                self.validate(self.valid_runtime(), sdk=False)
+
+    def test_sdk_identity_records_where_each_module_loaded_from(self):
+        identity = self.validate(self.valid_runtime())
+        self.assertEqual(set(identity), set(launcher_pin.REQUIRED_SDK_MODULES))
+        self.assertEqual(identity["hyperliquid.exchange"], STUB_SDK.__file__)
+
+    def test_scheduler_evidence_is_an_explicit_stub(self):
+        self.assertEqual(launcher_pin.scheduler_evidence("x")["status"], "STUB_NOT_QUERIED")
+
 
 if __name__ == "__main__":
     unittest.main()

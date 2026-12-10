@@ -24,8 +24,46 @@ class LauncherPinError(RuntimeError):
     pass
 
 
+# Filesystem and hashing seams. Tests replace these with stubs so the pin logic
+# runs without the Windows tree present.
+def _file_exists(path):
+    return Path(path).is_file()
+
+
+def _dir_exists(path):
+    return Path(path).is_dir()
+
+
+def _sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def _same_path(actual, expected):
     return os.path.normcase(str(Path(actual).resolve())) == os.path.normcase(str(Path(expected).resolve()))
+
+
+def check_runtime_version(version=None):
+    """Refuse before any work if the running interpreter is not the pinned 3.14.0."""
+    version = sys.version_info[:3] if version is None else version
+    if tuple(version) != PINNED_VERSION:
+        raise LauncherPinError("Python version mismatch (requires 3.14.0)")
+
+
+def sdk_identity(module_names=REQUIRED_SDK_MODULES):
+    """Import each required SDK module and record where it was loaded from."""
+    identity = {}
+    for name in module_names:
+        try:
+            module = importlib.import_module(name)
+        except Exception as exc:
+            raise LauncherPinError(f"SDK unavailable: {name}") from exc
+        identity[name] = str(getattr(module, "__file__", None) or "<no file>")
+    return identity
+
+
+def scheduler_evidence(task_name=None):
+    """STUB: records that no scheduler query was made. Not wired to any real scheduler yet."""
+    return {"task": task_name, "status": "STUB_NOT_QUERIED"}
 
 
 def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_file):
@@ -42,25 +80,21 @@ def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_f
     ):
         if not _same_path(actual, expected):
             mismatches.append(f"{label} path mismatch")
-    if not PINNED_CORE.is_file() or not PINNED_APP.is_file():
+    if not _dir_exists(data_dir):
+        mismatches.append("effective data directory is missing")
+    if not _file_exists(PINNED_CORE) or not _file_exists(PINNED_APP):
         mismatches.append("pinned engine or UI file is missing")
-    elif hashlib.sha256(PINNED_CORE.read_bytes()).hexdigest() != PINNED_CORE_SHA256:
+    elif _sha256_file(PINNED_CORE) != PINNED_CORE_SHA256:
         mismatches.append("pinned engine core hash mismatch")
-    if _same_path(__file__, PINNED_REPO / "watchdog" / "launcher_pin.py") is False:
+    if not _same_path(__file__, PINNED_REPO / "watchdog" / "launcher_pin.py"):
         mismatches.append("launcher pin module location mismatch")
     if mismatches:
         raise LauncherPinError("; ".join(mismatches))
-    for module in REQUIRED_SDK_MODULES:
-        try:
-            importlib.import_module(module)
-        except Exception:
-            mismatches.append(f"SDK unavailable: {module}")
-    if mismatches:
-        raise LauncherPinError("; ".join(mismatches))
+    return sdk_identity()
 
 
 def validate_current_runtime(audit_dir, env_file):
-    validate_runtime(
+    return validate_runtime(
         python_path=sys.executable,
         version=sys.version_info[:3],
         core_path=PINNED_CORE,
@@ -76,7 +110,7 @@ def main(argv):
         print("usage: launcher_pin.py --check <core> <data_dir> <audit_dir> <env_file>", file=sys.stderr)
         return 2
     try:
-        validate_runtime(
+        identity = validate_runtime(
             python_path=sys.executable,
             version=sys.version_info[:3],
             core_path=argv[1],
@@ -87,6 +121,9 @@ def main(argv):
     except LauncherPinError as exc:
         print(f"launcher start refused: {exc}", file=sys.stderr)
         return 1
+    for name, path in identity.items():
+        print(f"sdk identity: {name} = {path}")
+    print(f"scheduler evidence: {scheduler_evidence()}")
     print("launcher pin OK")
     return 0
 

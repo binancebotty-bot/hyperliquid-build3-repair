@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from engine_watchdog import build_status, check_all
-from launcher_pin import PINNED_ENV_FILE, LauncherPinError, validate_current_runtime
+from launcher_pin import PINNED_ENV_FILE, LauncherPinError, check_runtime_version, validate_current_runtime
 
 # Names the launcher requires in the env file. HL_USER_WALLET is derived by the launcher, not read from the file.
 REQUIRED_ENV = {"HL_TESTNET_AGENT_PRIVATE_KEY", "HL_TESTNET_ACCOUNT_ADDRESS"}
@@ -85,6 +85,7 @@ def main(argv):
     audit_dir = Path(argv[1])
     env_file = Path(argv[2]) if len(argv) == 3 else PINNED_ENV_FILE
     try:
+        check_runtime_version()
         validate_current_runtime(audit_dir, env_file)
     except LauncherPinError as exc:
         print(f"watchdog start refused: {exc}", file=sys.stderr)
