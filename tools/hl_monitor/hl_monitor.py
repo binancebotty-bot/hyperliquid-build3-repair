@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -150,6 +151,50 @@ def file_age(path, now):
         return None
 
 
+# Rows the engine writes on every poll or process cycle. They keep fill_trace.jsonl fresh
+# without recording any leader fill, so they must not count as "fills arriving".
+FILL_TRACE_HEARTBEAT_KINDS = frozenset({"proc_start", "proc_end", "poll_dispatched"})
+
+
+def leader_fills_arriving(path, roster, now, window_seconds=15 * 60, tail_bytes=2 * 1024 * 1024):
+    """True only when a recent non-heartbeat row names a roster wallet (fill_trace stores 10-char prefixes)."""
+    prefixes = {str(addr).strip().lower()[:10] for addr in (roster or []) if str(addr).strip()}
+    if not prefixes:
+        return False
+    try:
+        with Path(path).open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - tail_bytes), os.SEEK_SET)
+            data = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    lines = data.splitlines()
+    if size > tail_bytes and lines:
+        lines = lines[1:]  # first line may be cut mid-row
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("k", "")) in FILL_TRACE_HEARTBEAT_KINDS:
+            continue
+        wallet = str(row.get("w", "")).strip().lower()[:10]
+        if wallet not in prefixes:
+            continue
+        try:
+            ts = float(row.get("ts", 0))
+        except (TypeError, ValueError):
+            continue
+        if ts > 1e12:  # milliseconds
+            ts /= 1000.0
+        if 0 <= now - ts < window_seconds:
+            return True
+    return False
+
+
 def headroom_event_alerts(path):
     path = Path(path)
     try:
@@ -233,10 +278,20 @@ def telegram_push_text(config, message):
     )
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            return 200 <= response.status < 300
-    except Exception:
-        # Do not log the request URL, which contains the bot token.
-        LOGGER.warning("Telegram push failed for an alert")
+            ok = 200 <= response.status < 300
+            LOGGER.info("Telegram push returned HTTP %s", response.status)
+            return ok
+    except urllib.error.HTTPError as exc:
+        # Log status and Telegram's description only. Never the URL, which contains the bot token.
+        description = ""
+        try:
+            description = str(json.loads(exc.read().decode("utf-8", errors="replace")).get("description", ""))
+        except Exception:
+            pass
+        LOGGER.warning("Telegram push failed: HTTP %s %s", exc.code, description[:200])
+        return False
+    except Exception as exc:
+        LOGGER.warning("Telegram push failed before a response: %s", type(exc).__name__)
         return False
 
 
@@ -807,10 +862,9 @@ def monitor_cycle(state):
 
     ws_age = file_age(audit_dir / "live_ws_health.json", now)
     send_age = file_age(audit_dir / "append_only" / "send_attempts.csv", now)
-    fills_age = file_age(audit_dir / "fill_trace.jsonl", now)
     ws_fresh = ws_age is not None and ws_age < 180
     send_fresh = send_age is not None and send_age < 15 * 60
-    fills_fresh = fills_age is not None and fills_age < 15 * 60
+    fills_fresh = leader_fills_arriving(audit_dir / "fill_trace.jsonl", config.get("restore_wallets"), now)
     if not ws_fresh:
         alerts.append("live_ws_health.json is missing or older than 180 seconds")
     # A quiet send_attempts.csv is normal when nothing is being copied. It is only a
