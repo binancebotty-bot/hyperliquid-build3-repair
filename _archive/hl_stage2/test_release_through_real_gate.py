@@ -75,6 +75,16 @@ def make_world():
     for coin, amount, timestamp in ROWS:
         gateway.pending_close.add(LEADER, coin, "BUY", amount, timestamp)
     gateway._manual_sleeves_for_coin = lambda coin: [(LEADER, {"signed_size": NET.get(coin, 0.0)})]
+    # Ownership is fill-proven from durable copy-account fills (strict rule). The fixture records the leader-side shorts
+    # as copied fills, so the owned size covers each release. Without them ownership is unknown and the close stays parked.
+    import csv as _csv
+    c.LIVE_FILLS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    with open(c.LIVE_FILLS_CSV, "w", newline="", encoding="utf-8") as fh:
+        writer = _csv.DictWriter(fh, fieldnames=c.LIVE_FILL_FIELDS)
+        writer.writeheader()
+        for coin, value in NET.items():
+            writer.writerow({"leader_wallet": LEADER, "coin": coin, "side": "SELL", "fill_size": abs(value),
+                             "source": "TEST_FIXTURE"})
     c.atomic_write_json(c.ASSET_UNIVERSE_SNAPSHOT_FILE, {"symbols": {
         coin: {"canonical_coin": coin, "sdk_coin": coin, "szDecimals": 4, "price_max_decimals": 5,
               "tradable_by_sender": True} for coin in NET}})
