@@ -90,6 +90,7 @@ def test_unadmitted_fill_is_held_before_dedupe():
         _admission_hold_logged=set(),
         _guard_key=lambda _fill: "fill-guard",
         _hold_wallet_admission=lambda _fill, reason: held.append(reason),
+        _fill_already_handled=lambda _fill: False,  # stub: a fresh fill in this harness (settle replay-residuals gate)
         _withdraw_and_own_resting_for_leader_fill=lambda _fill: None,  # an entry has no resting leader orders to withdraw here
         # pre_enable is the cursor-only pre-enable silence check, which runs before admission by design. The fill must not
         # reach the dedupe/processing step itself, so the processed set must stay untouched.
