@@ -7759,8 +7759,9 @@ class SenderGateway:
             # Cancel confirmed AND fills proven: the unfilled remainder is no longer live, so its reservation is released.
             # With fills unreadable the reservation stays held (never released on a guess).
             try:
-                self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
-                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=0.0)
+                # The proved fill stays reserved until it is booked; only a zero fill releases the reservation (10 Dec review).
+                filled = self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=max(0.0, filled))
             except Exception as exc:
                 log_error("standing_close_filled_size", exc)
         with self._resting_lock:
