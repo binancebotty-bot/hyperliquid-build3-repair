@@ -161,3 +161,16 @@ def test_standing_send_uses_the_reserved_remainder_id():
     gw._queue_exit_recovery_if_needed(None, "BTC", ioc, 99.5, 1.0, {}, "no match", remainder=0.6, sz_dec=3)
     assert sent, "no standing order placed"
     assert sent[0]["intent_id"] == "ioc:remainder", sent
+
+
+def test_own_thread_in_flight_entry_does_not_block_withdrawal():
+    """The fill being processed is in _inflight under this thread. That is not a duplicate: a leader close must still
+    withdraw and reclassify (regression seen in test_core_missed_entry_rule R2/R3)."""
+    fill = _fill("own-1")
+    eng = c.LiveCopyCore.__new__(c.LiveCopyCore)
+    eng.dedupe = SimpleNamespace(processed=set())
+    eng._idem_accepted = set()
+    eng._inflight = {threading.get_ident(): ("own-1", 0, "t", "0xleader", "BTC")}
+    assert eng._fill_already_handled(fill) is False
+    eng._inflight = {threading.get_ident() + 1: ("own-1", 0, "t", "0xleader", "BTC")}  # another thread: a duplicate
+    assert eng._fill_already_handled(fill) is True

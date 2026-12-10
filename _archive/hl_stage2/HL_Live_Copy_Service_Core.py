@@ -13936,7 +13936,8 @@ class LiveCopyCore:
         fid = str(fill.leader_fill_id)
         if fid in self.dedupe.processed or self._guard_key(fill) in self._idem_accepted:
             return True
-        return any(v and str(v[0]) == fid for v in list(getattr(self, "_inflight", {}).values()))
+        me = threading.get_ident()  # this thread's own entry is the fill being processed, not a duplicate of it
+        return any(v and str(v[0]) == fid for tid, v in list(getattr(self, "_inflight", {}).items()) if tid != me)
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
