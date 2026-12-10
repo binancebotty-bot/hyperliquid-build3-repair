@@ -112,7 +112,7 @@ def test_malformed_order_status_is_not_treated_as_absent(monkeypatch):
         return
     raise AssertionError("malformed status was read as absent")
 
-def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_path, monkeypatch):
+def test_set003_unknown_with_all_scope_absence_keeps_reservation_held(tmp_path, monkeypatch):
     ledger = c.ManualLedger(path=tmp_path / "p.json")
     assert ledger.reserve_close(SLEEVE, "intent", SIZE, SIZE) == SIZE
     cloid = "0x" + "1" * 32
@@ -136,8 +136,10 @@ def test_set003_unknown_with_all_scope_no_fill_proof_releases_reservation(tmp_pa
     _reservation_sender(ledger, lambda *_: (False, "ORDER_UNKNOWN", result), gateway._close_reservation_order_status)
 
     assert [r["type"] for r in requests] == ["orderStatus", "openOrders", "openOrders"]
-    assert "intent" not in ledger._close_reserved()
-    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == SIZE
+    # Open-order absence is not terminal proof of zero fill (rule accepted in 4eae59b1, which removed
+    # no_fill_proved from the all-scope absence result). The reservation must stay held, not release capacity.
+    assert ledger._close_reserved()["intent"].get("hold") is True
+    assert ledger.reserve_close(SLEEVE, "next", SIZE, SIZE) == 0.0
 
 
 def test_set001_no_oid_reconciliation_keeps_reservation_for_live_cloid(tmp_path, monkeypatch):
