@@ -8,16 +8,15 @@ LiveCopyCore and driven by _process_leader_fill). It uses the existing test seam
 and the same offline/mock-send style as the other test_core_*.py files. No network, no orders, no key.
 
 Replay:
-  * one leader, one wallet config (fixed sizing), 20 unique coins so no fills merge.
-  * 40% of the coins are sendable (reach the fake exchange); 60% are on the symbol blocklist and are
-    blocked locally (no order).
+  * one leader, one wallet config (fixed sizing), 300 unique coins by default so no fills merge.
+  * all coins are sendable (reach the fake exchange); the symbol blocklist is empty per Boss.
   * every simulated info read (any fetcher call) takes 900 ms; every fake exchange order call takes 1 s.
   * fills are dispatched into the real hot queues as a burst (40 ms apart) and processed by the real
     worker threads.
 
 Measured per fill (wall clock):
   * queue wait     = when a worker starts the fill  -  when the fill was queued
-  * fill-to-ack    = when the fill's outcome landed (order returned / local block)  -  when queued
+  * fill-to-ack    = when the fill's outcome landed (order returned)  -  when queued
   * info reads between intent written and order sent (fetcher calls in that window).
 
 Pass criteria:
@@ -69,9 +68,6 @@ TIME_SCALE = max(0.01, float(os.getenv("HL_BENCH_TIME_SCALE", "1.0")))
 READ_S = 0.9 * TIME_SCALE   # 900 ms: every simulated info read
 ORDER_S = 1.0 * TIME_SCALE  # 1000 ms: every fake exchange order call
 DISPATCH_GAP_S = 0.04       # burst spacing
-# 40% of the coins are sendable, 60% are blocked locally via the symbol blocklist (i % 5 in {0,1})
-ALLOWED_EVERY = 5
-ALLOWED_OFFSETS = (0, 1)
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -190,13 +186,12 @@ def main() -> None:
 
     fake = FakeExchange()
 
-    blocked_coins = [name for i, name in enumerate(ALL_COINS) if (i % ALLOWED_EVERY) not in ALLOWED_OFFSETS]
-    expected_sent = FILLS - len(blocked_coins)
+    expected_sent = FILLS
 
     # config must exist before the core reads it
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
-        "global_controls": {"send_mode": "ON", "symbol_blocklist": blocked_coins, "min_notional": 1},
+        "global_controls": {"send_mode": "ON", "symbol_blocklist": [], "min_notional": 1},
         "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
     })
 
@@ -356,9 +351,9 @@ def main() -> None:
         print("RESULT::BENCH_EARLY_WARM_STARTS_ON_ARRIVAL_WHEN_POOL_FREE_NOT_APPLICABLE")
     check("BENCH_ALL_FILLS_REACHED_A_LOCAL_OUTCOME", len(queue_waits) == FILLS,
           f"{len(queue_waits)}/{FILLS} fills produced an outcome")
-    check("BENCH_40PCT_REACHED_THE_EXCHANGE", sent == expected_sent, f"sent={sent} expected={expected_sent}")
-    check("BENCH_60PCT_BLOCKED_LOCALLY", blocked == len(blocked_coins),
-          f"blocked={blocked} expected={len(blocked_coins)}")
+    check("BENCH_ALL_FILLS_REACHED_FAKE_EXCHANGE", sent == expected_sent and len(fake.calls) == FILLS,
+          f"sent={sent} calls={len(fake.calls)} expected={expected_sent}")
+    check("BENCH_ZERO_FILLS_BLOCKED_LOCALLY", blocked == 0, f"blocked={blocked} expected=0")
     # The two latency limits are the PR 2 target (dynamic per-coin lanes: with 4 sharded workers a burst of
     # sendable fills still queues behind each other's ~1.9 s). They gate only with HL_BENCH_STRICT=1; otherwise
     # they are printed and must not be worse than the bound set by PR 1 (HL_BENCH_PR1_QUEUE_P90_MS, default 5000).
@@ -397,8 +392,8 @@ def main() -> None:
           (len(ws_received_to_send), percentile(ws_received_to_send, 0.50), percentile(ws_received_to_send, 0.95)))
     print("MEASURE:: stage=ws_to_intent n=%d p50_ms=%s p95_ms=%s" %
           (len(ws_to_intent), percentile(ws_to_intent, 0.50), percentile(ws_to_intent, 0.95)))
-    check("BENCH_STAGE_METRICS_HAVE_AT_LEAST_120_SAMPLES", len(stage_rows) >= 120,
-          f"stage_rows={len(stage_rows)} expected>=120")
+    check("BENCH_STAGE_METRICS_COVER_ALL_FILLS", len(stage_rows) == FILLS,
+          f"stage_rows={len(stage_rows)} expected={FILLS}")
     bad = []
     for r in rows:
         vals = [r.get(k) for k in order]
