@@ -100,3 +100,23 @@ or with a test that does not assert it, is a GAP. Nothing here is a mainnet cert
 5. Latency budget: the strict fill-to-ack gate is not shown to pass (one default run measured 2436 ms p90).
 6. Network isolation: in a first run, before the UI test dependency was installed, the proxy refused 16 connections to a testnet host from within this run. A second run of the same 70 files, with the dependency installed, showed no refusal. I did not identify which file made the first call. Re-check with the network log before trusting the isolation claim for those files.
 7. Scope of this table: only the 70 files it names were run on this head. The other archived test files were not run here.
+
+
+## Coder B matrix gap closure ledger — 10 December 2026
+
+Base `3b0dd7ec05cb59fd0219b79e62bffd1aa4366e64`; test source `765996b8d637e6b6b3ecf52867d01d841908e5df`. The complete invariant table above is retained, including its historical results. **No new PASS is claimed** until named test execution on the immutable candidate and independent review. No Core/UI production changes; no mainnet, no live keys, no physical engine startup.
+
+| Invariant / documented gap | Named candidate / required evidence | New status |
+|---|---|---|
+| External inventory cannot confer authority over another leader's close | `test_external_inventory_does_not_give_unowned_leader_close_authority` (two leaders, same coin, external residual; checks no wire permission, zero close capacity, unchanged owned quantities) | UNVERIFIED; scoped close admission and sizing, not a full real send |
+| User-owned coin trades if leader trades it | No new PASS: original table records conflicting rule; base `_pre_send_ownership_gate` and `_unowned_inventory_block` reject external inventory at coin level | BLOCKED: Boss ruling / gate lane integration required; don't turn this into a coin-level veto or adopt external quantity |
+| OD-01 5-second fresh mid | `test_follower_mid_5000ms_inclusive_5001ms_rejected`; `test_entry_and_add_with_stale_mid_never_reach_order_boundary` | UNVERIFIED |
+| Mainnet only on explicit operator confirmation | `test_mainnet_confirmation_required_at_start_and_physical_order`; `test_explicit_mainnet_flag_reaches_only_mocked_start_boundary` | UNVERIFIED; simulated policy variable only; flag does not authenticate the human |
+| 11th active leader rejected loudly | `test_ten_active_leaders_allowed_eleventh_loudly_refused_before_engine` | UNVERIFIED; default cap only. Base `MAX_WALLETS` is an unclamped environment integer, so a configured cap >10 is a separate source defect; gate lane must reconcile hard cap |
+| Fill-to-ack p90 <=2000ms | Existing `test_hotpath_replay_bench` / `BENCH_FILL_TO_ACK_P90_WITHIN_LIMIT` with `HL_BENCH_STRICT=1 HL_BENCH_TIME_SCALE=1 HL_BENCH_FILLS=300` | OPEN; historical 2436ms is not a PASS |
+| Network isolation of original 70 files | Rerun all in isolated processes with blocked and logged socket/DNS attempts; identify the earlier 16 attempts | OPEN; new module has socket/DNS guard, not proof of the original 70 |
+| Other archived files outside the 70 | Separate full archived inventory and isolated run; no extrapolation from named subset | OPEN |
+
+Graphify report is stale (built from `81c394bd` and targets old service); GRAPHIFY_UNAVAILABLE locally. Exact source inspection covered follower_mid, _send_real, main, _place_order, ConfigManager.active_wallets, _pre_send_ownership_gate, _cap_close_wire_size, existing test fixtures and strict benchmark. Acceptance: exact named tests exit zero, no unexpected network attempts, no modified production source, full strict benchmark meets actual limits, and independent non-author review.
+
+Execution command from _archive/hl_stage2: `python -m unittest -v test_matrix_gaps_20261210`. Fresh isolated testnet environment only, temporary paths, no real credentials. Hermes execution-only session `api_1796898591_b1b2c5ff` independently confirmed remote test SHA and started checkout; Windows full checkout hit invalid tracked paths. No test result yet. Use a disposable sparse/exported checkout of exact required tracked source if safe; do not edit live checkout. Independent verifier to report raw commands, named outcomes, exit code, network-attempt log, exact SHA on PR #8.
