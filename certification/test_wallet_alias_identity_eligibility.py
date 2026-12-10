@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
+def _flip_open_note():
+    """The held-entry loop reads LiveCopyCore._FLIP_OPEN_NOTE from its holder: stubs must carry it too."""
+    import HL_Live_Copy_Service_Core as _core
+    return _core.LiveCopyCore._FLIP_OPEN_NOTE
+
+
 ROOT = Path(__file__).resolve().parents[1]
 APP_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Copy_App_SSOT.py"
 CORE_SOURCE = ROOT / "_archive" / "hl_stage2" / "HL_Live_Copy_Service_Core.py"
@@ -156,12 +162,12 @@ class HeldEntryTest(unittest.TestCase):
     def test_held_entry_waits_while_the_alias_is_unresolved(self):
         retry = _core_method("_retry_held_entries")
         sent = []
-        held_intent = SimpleNamespace(intent_id="i-1")
-        engine = SimpleNamespace(
-            cfg=SimpleNamespace(wallet_admission=lambda _w: "SENDER_ALIAS_UNRESOLVED"),
+        held_intent = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), intent_id="i-1", notes="")
+        engine = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), 
+            cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: "SENDER_ALIAS_UNRESOLVED"),
             _deferred_lock=threading.Lock(),
-            _held_entries={"i-1": (SimpleNamespace(leader_wallet=WALLET_B), held_intent, "SENDER_ALIAS_UNRESOLVED")},
-            sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+            _held_entries={"i-1": (SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), leader_wallet=WALLET_B), held_intent, "SENDER_ALIAS_UNRESOLVED")},
+            sender=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
             _append_send_terminal=lambda *_a: None,
         )
         retry(engine)
@@ -171,11 +177,11 @@ class HeldEntryTest(unittest.TestCase):
     def test_held_entry_is_sent_once_when_the_alias_resolves(self):
         retry = _core_method("_retry_held_entries")
         sent = []
-        engine = SimpleNamespace(
-            cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
+        engine = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), 
+            cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: ""),
             _deferred_lock=threading.Lock(),
-            _held_entries={"i-1": (SimpleNamespace(leader_wallet=WALLET_B), SimpleNamespace(intent_id="i-1"), "x")},
-            sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+            _held_entries={"i-1": (SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), leader_wallet=WALLET_B), SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), intent_id="i-1", notes=""), "x")},
+            sender=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
             _append_send_terminal=lambda *_a: None,
             _persist_held_entries=lambda *_a: None,
         )
@@ -217,11 +223,11 @@ class HeldEntryRestartTest(unittest.TestCase):
         core, fill, intent = self._objects()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "held_entries.json"
-            first = SimpleNamespace(_held_entries={"i-9": (fill, intent, "SENDER_ALIAS_UNRESOLVED")},
+            first = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), _held_entries={"i-9": (fill, intent, "SENDER_ALIAS_UNRESOLVED")},
                                     _deferred_lock=threading.Lock())
             core.LiveCopyCore._persist_held_entries(first, path)
             started = []
-            second = SimpleNamespace(_held_entries={}, _deferred_lock=threading.Lock(), _held_path=path,
+            second = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), _held_entries={}, _deferred_lock=threading.Lock(), _held_path=path,
                                      _start_held_entry_thread=lambda: started.append(1))
             core.LiveCopyCore._load_held_entries(second)
             self.assertIn("i-9", second._held_entries)
@@ -234,14 +240,14 @@ class HeldEntryRestartTest(unittest.TestCase):
         core, fill, intent = self._objects()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "held_entries.json"
-            first = SimpleNamespace(_held_entries={"i-9": (fill, intent, "x")}, _deferred_lock=threading.Lock())
+            first = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), _held_entries={"i-9": (fill, intent, "x")}, _deferred_lock=threading.Lock())
             core.LiveCopyCore._persist_held_entries(first, path)
             sent = []
-            second = SimpleNamespace(
+            second = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), 
                 _held_entries={}, _deferred_lock=threading.Lock(), _held_path=path,
                 _start_held_entry_thread=lambda: None,
-                cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
-                sender=SimpleNamespace(send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
+                cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: ""),
+                sender=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), send_if_allowed=lambda i, r: (sent.append(i), (True, "SENT"))[1]),
                 _append_send_terminal=lambda *_a: None,
             )
             second._persist_held_entries = lambda: core.LiveCopyCore._persist_held_entries(second)
@@ -272,14 +278,14 @@ class ResendDedupeTest(unittest.TestCase):
             sent.append(i)
             return True, "SENT"
 
-        engine = SimpleNamespace(
+        engine = SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), 
             _held_entries={"i-9": (fill, intent, "x")}, _deferred_lock=threading.Lock(),
             _held_path=Path(send_attempts_path).with_name("held.json"),
             _send_attempts_path=send_attempts_path,
-            cfg=SimpleNamespace(wallet_admission=lambda _w: ""),
-            sender=SimpleNamespace(send_if_allowed=send),
+            cfg=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), wallet_admission=lambda _w: ""),
+            sender=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), send_if_allowed=send),
             _append_send_terminal=lambda *_a: None,
-            audit=SimpleNamespace(append_reconciliation=lambda *a, **k: rows.append((a, k))),
+            audit=SimpleNamespace(_FLIP_OPEN_NOTE=_flip_open_note(), append_reconciliation=lambda *a, **k: rows.append((a, k))),
             _persist_held_entries=lambda *_a: None,
         )
         engine.rows = rows
