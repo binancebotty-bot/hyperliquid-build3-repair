@@ -81,6 +81,9 @@ def _bare_live(rows):
     live._stuck_dumped = set()
     live._defer_first_ms = {}
     live._fill_trace = lambda *_args, **_kwargs: None
+    # Harness stub: the fill path reads wallet admission from cfg; no wallet is admission-held here.
+    live.cfg = SimpleNamespace(wallet_admission=lambda *_args, **_kwargs: None)
+    live._admission_hold_logged = set()
     live._rows_for_merged_siblings = lambda *_args, **_kwargs: None
     live.audit = SimpleNamespace(
         rows=rows,
@@ -102,13 +105,14 @@ def test_stale_snapshot_has_one_terminal_row_and_is_handled(monkeypatch):
         "WS_SNAPSHOT", 0, {"created_at_ms": 1},
     )
 
-    assert live._process_leader_fill_inner(fill)[1] == "STALE_WS_SNAPSHOT_IGNORED"
-    assert live._already_handled(fill)
-    assert live._dispatch_fill(fill)
+    # Any-age ruling: a stale WS snapshot copy is deferred to the durable cursor poll, never a terminal drop.
+    # It is processed once here (one DEFERRED row) and is not marked handled, so the leader poll still owns the fill.
+    assert live._process_leader_fill(fill)[1] == core.STALE_WS_SNAPSHOT_DEFERRED
+    assert not live._already_handled(fill)
     stale_rows = [r for r in rows if r.get("leader_fill_id") == fill.leader_fill_id]
 
     assert len(stale_rows) == 1
-    assert stale_rows[0]["terminal_state"] == "STALE_WS_SNAPSHOT_IGNORED"
+    assert stale_rows[0]["terminal_state"] == core.STALE_WS_SNAPSHOT_DEFERRED
     assert not live._queued_keys
 
 
