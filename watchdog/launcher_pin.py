@@ -3,6 +3,7 @@ import hashlib
 import csv
 import importlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,8 @@ PINNED_LIVE_CONFIG = PINNED_CORE_DIR / "live_config.json"
 SCHEDULER_TASK_ENV = "HL_SCHEDULER_TASK"
 DEFAULT_SCHEDULER_TASK = "HL_Copy_Engine_UI_Guard"
 ACTIVE_SCHEDULER_STATES = ("Ready", "Running")
+PINNED_LAUNCHER = r"C:\Users\wigmore\hyperliquid-testnet-83863ed1\start_engine_ui.ps1"
+LAUNCHER_CONFIG = PINNED_REPO / "launcher_config.json"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 REQUIRED_SDK_MODULES = ("eth_account", "hyperliquid.exchange")
 
@@ -70,6 +73,40 @@ def sdk_identity(module_names=REQUIRED_SDK_MODULES):
     return identity
 
 
+def load_launcher_config(path=None):
+    return json.loads(Path(LAUNCHER_CONFIG if path is None else path).read_text(encoding="utf-8-sig"))
+
+
+def durable_launcher_problem():
+    """Path and expected SHA-256 of the PC durable launcher come from launcher_config.json."""
+    try:
+        durable = load_launcher_config()["durable_launcher"]
+    except (OSError, ValueError, KeyError):
+        return "launcher config missing or unreadable"
+    expected = (durable.get("sha256") or "").lower()
+    if not expected:
+        return "durable launcher hash not pinned in launcher_config.json"
+    if not _file_exists(durable["path"]):
+        return "durable launcher is missing"
+    if _sha256_file(durable["path"]) != expected:
+        return "durable launcher hash mismatch"
+    return None
+
+
+def _scheduler_action(task_name):
+    try:
+        completed = subprocess.run(
+            ["schtasks", "/query", "/tn", task_name, "/v", "/fo", "LIST"],
+            capture_output=True, text=True, timeout=20, creationflags=_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in completed.stdout.splitlines():
+        if line.strip().startswith("Task To Run:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
 def scheduler_evidence(task_name=None):
     """Query the real Windows scheduler task. UNPROVEN unless a task is found."""
     if task_name is None:
@@ -88,6 +125,9 @@ def scheduler_evidence(task_name=None):
     state = fields[2] if len(fields) > 2 else "unknown"
     if state not in ACTIVE_SCHEDULER_STATES:
         return {"task": task_name, "status": "UNPROVEN", "reason": f"scheduler task state is {state}, not Ready or Running"}
+    action = _scheduler_action(task_name) or ""
+    if PINNED_LAUNCHER.lower() not in action.replace("/", "\\").lower():
+        return {"task": task_name, "status": "UNPROVEN", "reason": "scheduler action does not point at pinned launcher"}
     return {"task": task_name, "status": "FOUND", "state": state}
 
 
@@ -110,6 +150,9 @@ def validate_runtime(python_path, version, core_path, data_dir, audit_dir, env_f
         mismatches.append("effective data directory is missing")
     if not _file_exists(live_config):
         mismatches.append("live config file is missing")
+    durable = durable_launcher_problem()
+    if durable:
+        mismatches.append(durable)
     scheduler = scheduler_evidence()
     if scheduler["status"] != "FOUND":
         mismatches.append(f"scheduler evidence unproven: {scheduler.get('reason', 'unknown')}")
