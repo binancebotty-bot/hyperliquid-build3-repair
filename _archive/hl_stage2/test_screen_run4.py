@@ -143,8 +143,9 @@ def main() -> None:
         return st
 
     # ---- S1 sending from the master switch only ----------------------------------------------------------
-    cfg = {"auto_send_enabled": False, "global_controls": {"send_mode": "OFF"}, "wallets": {WA: {"mode": "LIVE", "enabled": True, "copy_mode": "fixed"},
-                                                   WB: {"mode": "LIVE", "enabled": True}, WC: {"mode": "CLO"},
+    # every eligible wallet needs a sender alias (wallet alias identity rule, 7dd58f3); without it a wallet is not service-eligible
+    cfg = {"auto_send_enabled": False, "global_controls": {"send_mode": "OFF"}, "wallets": {WA: {"mode": "LIVE", "enabled": True, "copy_mode": "fixed", "sender_alias": "alias_a"},
+                                                   WB: {"mode": "LIVE", "enabled": True, "sender_alias": "alias_b"}, WC: {"mode": "CLO", "sender_alias": "alias_c"},
                                                    WOFF: {"mode": "OFF"}}}
     ui.atomic_write_json(ui.LIVE_COPY_CONFIG_FILE, cfg)
     ui.atomic_write_json(ui.LIVE_COPY_SERVICE_STATE_FILE, fresh_state())  # a stale engine copy saying ON

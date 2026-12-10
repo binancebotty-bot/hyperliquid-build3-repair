@@ -76,8 +76,9 @@ def main() -> int:
     base_env = dict(os.environ)
     for k in ("HL_LIVE_HL_ACCOUNT_ADDRESS", "HL_USER_WALLET", "HL_FOLLOWER_DEXES"):
         base_env.pop(k, None)
+    # the app resolves its config through HL_LIVE_CONFIG_FILE (D4: one resolution); the case writes to `config`, so point the server there
     base_env.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LEADER_NETWORK": "mainnet", "HL_FOLLOWER_NETWORK": "testnet",
-                     "HL_LIVE_ENV_FILE": str(env_file), "PYTHONDONTWRITEBYTECODE": "1"})
+                     "HL_LIVE_ENV_FILE": str(env_file), "HL_LIVE_CONFIG_FILE": str(config), "PYTHONDONTWRITEBYTECODE": "1"})
 
     def read_pill(send_mode: str, engine) -> str:
         # The UI caches its audit summary, so every case gets a fresh server that reads the files it finds.
