@@ -1623,16 +1623,9 @@ def _csv_tail_needs_boundary(path: Path) -> bool:
         last_byte = fh.read(1)
     if not last_byte:
         return False
-    if last_byte in (b"\n", b"\r"):
-        return False
-    raw = path.read_bytes()  # uncommon recovery path: inspect only after an unterminated tail
-    try:
-        text = raw.decode("utf-8-sig")
-        rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
-    except (UnicodeDecodeError, csv.Error):
-        return True
-    return (not raw.endswith((b"\n", b"\r")) or
-            (bool(rows) and bool(rows[0]) and len(rows[-1]) != len(rows[0])))
+    # Every record the writer completes ends in a terminator, so an unterminated last byte is a torn record.
+    # The boundary marker isolates it. Reading the whole file here (the old check) stalled every append.
+    return last_byte not in (b"\n", b"\r")
 
 
 def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
@@ -1810,6 +1803,55 @@ def iter_audit_history(path: Path) -> Iterator[Dict[str, str]]:
             continue  # rotated or pruned between the listing and the open
 
 
+_TAIL_START_TRIES = 256
+
+
+def _csv_fragment_starts_record(fragment: bytes, width: int) -> bool:
+    """True when fragment, a window cut at an unknown place, begins with one complete record of the writer's shape
+    (QUOTE_MINIMAL: a quote is only ever the first character of a field, doubled inside a quoted field, or the
+    closing quote). csv.reader alone accepts a bare quote in an unquoted field, so `second,3,4",X` would pass."""
+    state, fields = "start", 1  # start | unq | q (inside quotes) | qq (quote seen inside quotes) | qclose
+    for ch in fragment[:1 << 20]:
+        if state == "q":
+            if ch == 0x22:
+                state = "qq"
+            continue
+        if state == "qq":
+            if ch == 0x22:  # doubled quote: an escaped quote inside the field
+                state = "q"
+                continue
+            state = "qclose"
+        if ch == 0x2C:  # comma
+            fields += 1
+            state = "start"
+        elif ch in (0x0A, 0x0D):  # record end (a quoted line break was handled above)
+            return fields == width
+        elif state == "qclose":
+            return False  # text after a closing quote
+        elif state == "start":
+            state = "q" if ch == 0x22 else "unq"
+        elif state == "unq" and ch == 0x22:
+            return False  # a bare quote in an unquoted field: this window starts inside a quoted field
+    return False
+
+
+def _csv_window_record_start(data: bytes, width: int, aligned: bool) -> int:
+    """Offset in data where the first whole record begins. aligned says the byte before the window is a LF, so
+    offset 0 may already be a record start; otherwise the window begins mid-record and only a later LF can be one.
+    A cut inside a quoted multiline field, or inside a record, fails the shape check (see the fragment check)."""
+    if aligned and _csv_fragment_starts_record(data, width):
+        return 0
+    start, tries = 0, 0
+    while tries < _TAIL_START_TRIES:
+        nl = data.find(b"\n", start)
+        if nl < 0:
+            break
+        start, tries = nl + 1, tries + 1
+        if _csv_fragment_starts_record(data[start:], width):
+            return start
+    return len(data)
+
+
 def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
     """Rows in roughly the last max_bytes of an audit CSV (whole rows only, header from the file start), so a status
     report over a multi-hundred-MB append-only file parses a bounded slice. max_bytes <= 0 reads the whole file."""
@@ -1828,12 +1870,16 @@ def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
             data = fh.read(size)
             return _parse_csv_rows_with_recovery(data)
         header = fh.readline()
-        fh.seek(size - max_bytes)
+        fh.seek(size - max_bytes - 1)
+        aligned = fh.read(1) == b"\n"  # a window starting right after a LF may begin on a record boundary
         data = fh.read(max_bytes)
     finally:
         fh.close()
-    nl = data.find(b"\n")
-    data = data[nl + 1:] if nl >= 0 else b""
+    try:
+        width = len(next(csv.reader(io.StringIO(header.decode("utf-8-sig", errors="replace"), newline=""))))
+    except (StopIteration, csv.Error):
+        return []
+    data = data[_csv_window_record_start(data, width, aligned):]
     return _parse_csv_rows_with_recovery(header + b"\n" + data)
 
 
@@ -1895,6 +1941,20 @@ def _send_cache_add(cache: Dict[str, Any], row: Dict[str, Any]) -> None:
         cache["recovery"].append(slim)
 
 
+def _csv_record_end(segment: bytes) -> int:
+    """Offset just past the last LF that ends a complete record in segment (quote parity from its start, which is a
+    record boundary). A record still being written, or torn inside a quoted multiline field, is not consumed."""
+    end, quotes, pos = 0, 0, 0
+    while True:
+        nl = segment.find(b"\n", pos)
+        if nl < 0:
+            return end
+        quotes += segment.count(b'"', pos, nl)
+        pos = nl + 1
+        if quotes % 2 == 0:
+            end = pos
+
+
 def _send_cache_refresh() -> Dict[str, Any]:
     """Reads only the bytes appended to SEND_ATTEMPTS_CSV since the last call (append-only file). Memory is bounded:
     a window of the newest rows, an order-id index capped at HL_LIVE_SEND_OID_INDEX_MAX and the recovery rows, all
@@ -1919,11 +1979,20 @@ def _send_cache_refresh() -> Dict[str, Any]:
             with path.open("rb") as fh:
                 fh.seek(cache["size"])
                 chunk = fh.read(size - cache["size"])
-            end = chunk.rfind(b"\n") + 1  # a row still being written is read next time
-            if end <= 0:
+            marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+            # Same rule as the bulk reader: the marker is a boundary only when the bytes are not clean CSV.
+            segments = chunk.split(marker) if _csv_bytes_have_recovery_marker(chunk) else [chunk]
+            if len(segments) == 1:
+                end = _csv_record_end(chunk)  # a record still being written is read next time
+                segments = [chunk[:end]]
+            else:
+                # A torn record before a marker is complete as far as the file is concerned: consume it.
+                # Only the final segment can still be growing, so only it is cut at a record end.
+                segments[-1] = segments[-1][:_csv_record_end(segments[-1])]
+            consumed = sum(len(seg) for seg in segments) + len(marker) * (len(segments) - 1)
+            if consumed <= 0:
                 return cache
-            chunk, size = chunk[:end], cache["size"] + end
-            segments = chunk.split(b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e")
+            chunk, size = chunk[:consumed], cache["size"] + consumed
             for index, segment in enumerate(segments):
                 text = segment.decode("utf-8-sig" if cache["fields"] is None else "utf-8", errors="replace")
                 reader = csv.reader(io.StringIO(text, newline=""), strict=True)
