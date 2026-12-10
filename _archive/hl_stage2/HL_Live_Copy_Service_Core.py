@@ -910,6 +910,14 @@ def _leader_flat_proven(fill) -> bool:
     return math.isfinite(value) and abs(value) <= POSITION_EPSILON
 
 
+def _wallet_admission_holds_intent(admission: str, intent: "Intent") -> bool:
+    """An alias failure blocks entries, but cannot hold a reduce against this leader's owned sleeve."""
+    return bool(admission) and not (
+        intent.reduce_only_intended
+        and abs(intent.wallet_position_before) > POSITION_EPSILON
+    )
+
+
 def _order_cap_refusal(lifecycle: str, raw_cap: Any, wire_notional: float) -> str:
     """Refusal reason for an ENTRY/ADD over the order cap, or "" when the send may go on.
     0 (or unset) means the cap is off, as the app default says. A present value that cannot be read as a
@@ -3483,6 +3491,25 @@ class ConfigManager:
     def wallet_enabled(self, wallet: str) -> bool:
         return bval(self.wallet_cfg(wallet).get("enabled"), True)
 
+    def resolve_sender_alias(self, alias: str) -> Optional[str]:
+        """Resolve only a configured sender_alias; names and wallet fragments are never inferred."""
+        alias = str(alias or "")
+        if not alias:
+            return None
+        matches = [wallet for wallet, cfg in self.wallets().items()
+                   if str(cfg.get("sender_alias") or "") == alias]
+        return matches[0] if len(matches) == 1 else None
+
+    def wallet_admission(self, wallet: str) -> str:
+        wallet = normalise_wallet(wallet)
+        cfg = self.wallet_cfg(wallet)
+        if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
+            return "WALLET_DISABLED"
+        alias = str(cfg.get("sender_alias") or "")
+        if not alias or self.resolve_sender_alias(alias) != wallet:
+            return "SENDER_ALIAS_UNRESOLVED"
+        return ""
+
     def copy_mode(self, wallet: str) -> str:
         mode = str(self.wallet_cfg(wallet).get("copy_mode", "fixed")).lower().strip()
         return mode if mode in {"fixed", "proportional"} else "fixed"
@@ -5250,6 +5277,43 @@ def project_isolated_liquidation_px(mark: float, is_long: bool, leverage: float,
 
 
 OWED_CLOSES_FILE = AUDIT_DIR / "owed_closes.json"
+# held flip entries (see LiveCopyCore._hold_built_entry): on disk until sent, so a restart cannot drop them
+HELD_ENTRIES_FILE = AUDIT_DIR / "held_entries.json"
+
+
+def _held_entry_record(fill: "LeaderFill", intent: "Intent", reason: str) -> Dict[str, Any]:
+    return {"fill": asdict(fill), "intent": asdict(intent), "reason": str(reason)}
+
+
+def _held_entry_from_record(rec: Dict[str, Any]) -> Tuple["LeaderFill", "Intent", str]:
+    fill = LeaderFill(**rec["fill"])
+    intent_fields = dict(rec["intent"])
+    intent_fields["fill"] = fill
+    return fill, Intent(**intent_fields), str(rec.get("reason", ""))
+
+
+def _intent_send_history(intent_id: str, path: Path) -> Optional[bool]:
+    """True when the durable send history already holds a row for this intent id, False when it does not. None when the
+    history cannot be read: the caller must not guess it clean. The sender does not dedupe by intent itself, and the
+    exchange may accept a repeated client order id once the first order has filled, so this is the guard."""
+    try:
+        if not Path(path).exists():
+            return False
+        with open(path, newline="", encoding="utf-8") as fh:
+            return any(str(row.get("intent_id") or "").strip() == intent_id for row in csv.DictReader(fh))
+    except Exception:
+        return None
+
+
+_HELD_ERR_LAST: Dict[str, float] = {}
+
+
+def _log_held_error(key: str, name: str, exc: Exception) -> None:
+    """Held-entry errors are logged once a minute per key, not on every retry round."""
+    now = time.monotonic()
+    if now - _HELD_ERR_LAST.get(key, -1e9) >= 60.0:
+        _HELD_ERR_LAST[key] = now
+        log_error(name, exc)
 OWED_STUCK_MS = 15 * 60 * 1000  # an owed close older than this, not yet cleared, raises one OWED_CLOSE_STUCK alert
 
 
@@ -11850,6 +11914,7 @@ class LiveCopyCore:
         self._deferred: Dict[str, Tuple[LeaderFill, float]] = {}  # fills held for unreadable exchange truth: guard key -> (fill, due)
         self._deferred_lock = threading.Lock()
         self._deferred_thread: Optional[threading.Thread] = None
+        self._admission_hold_logged: set[str] = set()
         self.async_dispatch = False  # main() turns this on in loop mode: polled fills go to the workers too
         # R0: pass a live provider, not a snapshot, so a wallet enabled later (or after a restart) is subscribed.
         self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill)
@@ -12721,6 +12786,17 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        admission = self.cfg.wallet_admission(fill.leader_wallet)
+        self._admission_hold_logged.discard(self._guard_key(fill))
+        if admission:
+            try:
+                admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                    fill.leader_wallet, fill.coin, fill.side)
+            except Exception:
+                admission_lifecycle = ""
+            if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                self._hold_wallet_admission(fill, admission)
+                return False, "WALLET_ADMISSION_HELD", None
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
@@ -12798,6 +12874,9 @@ class LiveCopyCore:
             except Exception:
                 _lc = ""
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
+            if admission and not _is_exit_or_reduce:
+                self._hold_wallet_admission(fill, admission)
+                return False, "WALLET_ADMISSION_HELD", None
             if _is_exit_or_reduce:
                 # Always re-attempt exits across session restarts. Track in processed so the
                 # fill isn't endlessly retried — one attempt per session is enough.
@@ -12843,6 +12922,12 @@ class LiveCopyCore:
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
+            if _wallet_admission_holds_intent(admission, intent):
+                self._hold_wallet_admission(fill, admission)
+                self._hold_built_entry(fill, intent, admission)
+                if not result[0]:
+                    result = (False, "WALLET_ADMISSION_HELD", intent)
+                continue
             for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
                 try:
                     self.audit.append_reconciliation(
@@ -12894,6 +12979,114 @@ class LiveCopyCore:
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
     _TRUTH_HOLD_PREFIXES = ("UNRECOGNISED_HOLD",)  # exact reason codes that hold a fill; no loose substring match
+
+    def _hold_built_entry(self, fill: LeaderFill, intent: "Intent", reason: str) -> None:
+        """A flip's entry held by the alias gate after its owned close went out. The fill is already confirmed, so a
+        re-offer of the fill would be dropped as a duplicate: the exact built intent is kept, written to disk, and sent
+        once the wallet is admitted again. A restart reads the file back (_load_held_entries)."""
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[intent.intent_id] = (fill, intent, reason)
+        self._persist_held_entries()
+        self._start_held_entry_thread()
+
+    def _start_held_entry_thread(self) -> None:
+        with self._deferred_lock:
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
+
+    def _persist_held_entries(self, path: Optional[Path] = None) -> None:
+        """Write every held entry to disk. A failed write is loud and the in-memory entry stays held."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+        except Exception as exc:
+            log_error("held_entries_persist", exc)
+
+    def _load_held_entries(self) -> int:
+        """Startup: re-read the held flip entries so none is dropped by a restart. A file that cannot be read stops
+        the start rather than letting held entries vanish silently."""
+        path = getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        if not Path(path).exists():
+            return 0
+        try:
+            records = json.loads(Path(path).read_text(encoding="utf-8"))
+            restored = [_held_entry_from_record(rec) for rec in records]
+        except Exception as exc:
+            raise RuntimeError(f"HELD_ENTRIES_UNREADABLE: {path}: {type(exc).__name__}: {exc}") from exc
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            for fill, intent, reason in restored:
+                held[intent.intent_id] = (fill, intent, reason)
+        if held:
+            self._start_held_entry_thread()
+        return len(restored)
+
+    def _retry_held_entries(self) -> None:
+        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. An intent
+        that already has a send row is closed out, never sent twice. It leaves memory and disk only after its outcome is
+        on record, so a crash mid-send leaves it on disk."""
+        with self._deferred_lock:
+            items = list(self.__dict__.get("_held_entries", {}).items())
+        path = getattr(self, "_send_attempts_path", None) or SEND_ATTEMPTS_CSV
+        changed = False
+        for intent_id, (fill, intent, _reason) in items:
+            if self.cfg.wallet_admission(fill.leader_wallet):
+                continue
+            history = _intent_send_history(intent_id, path)
+            if history is None:
+                _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
+                continue  # stays held: an unreadable history is never guessed clean
+            if history:
+                try:
+                    self.audit.append_reconciliation(
+                        "SEND_TERMINAL", "HELD_ENTRY_ALREADY_SENT", leader_wallet=fill.leader_wallet,
+                        leader_fill_id=fill.leader_fill_id, intent_id=intent_id, coin=fill.coin,
+                        action="NO_RESEND_INTENT_ALREADY_SENT", terminal_state="HELD_ENTRY_ALREADY_SENT",
+                        engine_can_send="False",
+                        notes="held entry not re-sent: the send history already holds a row for this intent id")
+                except Exception as exc:
+                    log_error("held_entry_skip_record", exc)
+                    continue
+            else:
+                try:
+                    sent, status = self.sender.send_if_allowed(intent, "")
+                except Exception as exc:
+                    _log_held_error(f"{intent_id}:{path}", "held_entry_send", exc)
+                    continue  # still held in memory and on disk: offered again next round
+                if not sent:
+                    try:
+                        self._append_send_terminal(fill, intent, status)
+                    except Exception as exc:
+                        log_error("append_send_terminal", exc)
+            with self._deferred_lock:
+                self.__dict__.get("_held_entries", {}).pop(intent_id, None)
+            changed = True
+        if changed:
+            self._persist_held_entries()
+
+    def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
+        key = self._guard_key(fill)
+        if key not in self._admission_hold_logged:
+            self._admission_hold_logged.add(key)
+            self.audit.append_reconciliation(
+                "FILL_ADMISSION_HELD", "WALLET_ADMISSION_HELD",
+                leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id, coin=fill.coin,
+                action="HOLD_UNTIL_WALLET_ENABLED_AND_ALIAS_RESOLVES", reject_category=reason,
+                terminal_state="WALLET_ADMISSION_HELD", engine_can_send="False",
+                notes=f"fill held without dedupe until this leader is enabled and its explicit sender alias resolves; reason={reason}",
+            )
+        delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
+        with self._deferred_lock:
+            self._deferred[key] = (fill, time.monotonic() + delay)
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
@@ -12969,6 +13162,7 @@ class LiveCopyCore:
         while not self._hot_stop_event.is_set():
             time.sleep(0.5)
             self._alert_held_past_limit()
+            self._retry_held_entries()
             now = time.monotonic()
             with self._deferred_lock:
                 due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
@@ -12985,7 +13179,7 @@ class LiveCopyCore:
                 with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
                     self._deferred.pop(k, None)
             with self._deferred_lock:
-                if not self._deferred:
+                if not self._deferred and not self.__dict__.get("_held_entries"):
                     self._deferred_thread = None
                     return
 
@@ -13459,6 +13653,7 @@ class LiveCopyCore:
     def start_copy_poll_thread(self, interval_sec: float) -> None:
         """Loop mode: the copy poll gets its own thread, so the leader polls, the cycle's integrity rebuild and its
         state write never hold up ownership of the engine's own fills (run 5: up to ~90 s under load)."""
+        self._load_held_entries()  # held flip entries from before a restart are re-held, not dropped
         if getattr(self, "_copy_thread", None) is not None:
             return
         interval = max(0.25, float(interval_sec))

@@ -982,8 +982,12 @@ def _normalise_wallet_address(wallet: Any) -> str:
 
 def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) -> Dict[str, Any]:
     raw = cfg if isinstance(cfg, dict) else {}
+    wallet_value = str(wallet or "").lower().strip()
+    sender_alias = str(raw.get("sender_alias") or "").strip()
     mode = str(raw.get("mode", "OFF")).upper()
     if mode not in {"LIVE", "CLO", "OFF"}:
+        mode = "OFF"
+    if str(wallet or "").lower().strip() == USER_WALLET:
         mode = "OFF"
     explicit_disabled = "enabled" in raw and parse_bool(raw.get("enabled")) is False
     if mode in {"LIVE", "CLO"}:
@@ -996,11 +1000,16 @@ def normalize_live_wallet_config(wallet: Any, cfg: Any, repair: bool = False) ->
     else:
         enabled = False
         reason = "MODE_OFF"
+    account_wallet = str(USER_WALLET or "").lower().strip()
+    if account_wallet and wallet_value == account_wallet:
+        mode, enabled, reason = "OFF", False, "ACCOUNT_WALLET"
+    elif mode in {"LIVE", "CLO"} and enabled and not sender_alias:
+        reason = "SENDER_ALIAS_REQUIRED"
     return {
-        "wallet": str(wallet or "").lower().strip(),
+        "wallet": wallet_value,
         "mode": mode,
         "enabled": enabled,
-        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled),
+        "service_eligible": bool(mode in {"LIVE", "CLO"} and enabled and sender_alias),
         "service_eligibility_reason": reason,
     }
 
@@ -1045,6 +1054,7 @@ def _normalise_live_wallet_payload(payload: Dict[str, Any], existing: Optional[D
         "norm_base": max(1.0, fnum(payload.get("norm_base", base.get("norm_base", 100)), 100)),
         "fixed_notional": max(0.01, fnum(payload.get("fixed_notional", base.get("fixed_notional", 10)), 10)),
         "enabled": enabled,
+        "sender_alias": str(payload.get("sender_alias", base.get("sender_alias", "")) or "").strip(),
     }
     for key, value in base.items():
         if key not in out and key not in ENGINE_IGNORED_WALLET_KEYS:
@@ -1078,6 +1088,57 @@ def _live_config_error(error: str, status_code: int = 400) -> JSONResponse:
 def _enforce_live_copy_cap(config: Dict[str, Any]) -> None:
     if _active_live_copy_wallet_count(config) > 10:
         raise ValueError("MAX_WALLETS_EXCEEDED")
+
+
+_SENDER_ALIAS_MAX_LEN = 32
+
+
+def _validate_sender_alias(alias: Any, config: Dict[str, Any], wallet: str) -> str:
+    """An alias is an operator label mapped explicitly to one wallet. The sender's identity is its address only,
+    so an alias may never be address-shaped or equal a wallet address (any case), and must be a plain label."""
+    label = str(alias or "").strip()
+    if not label:
+        return ""
+    body = label[2:] if label[:2].lower() == "0x" else label
+    if len(body) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in body):
+        raise ValueError("SENDER_ALIAS_IS_IDENTITY")
+    if len(label) > _SENDER_ALIAS_MAX_LEN or not all(ch.isalnum() or ch in "-_" for ch in label):
+        raise ValueError("SENDER_ALIAS_INVALID")
+    wallets = config.get("wallets", {}) if isinstance(config, dict) else {}
+    if any(str(w).lower().strip() == label.lower() for w in wallets):
+        raise ValueError("SENDER_ALIAS_IS_IDENTITY")
+    return label
+
+
+def _enforce_sender_alias_uniqueness(config: Dict[str, Any]) -> None:
+    seen: set[str] = set()
+    for cfg in (config.get("wallets") or {}).values():
+        alias = str(cfg.get("sender_alias") or "").lower() if isinstance(cfg, dict) else ""
+        if alias and alias in seen:
+            raise ValueError("DUPLICATE_SENDER_ALIAS")
+        if alias:
+            seen.add(alias)
+
+
+def _eligible_now(cfg: Any) -> bool:
+    return bool(normalize_live_wallet_config("", cfg if isinstance(cfg, dict) else {}).get("service_eligible"))
+
+
+def _wallet_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _stamp_enable_transition(old_cfg: Any, new_cfg: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
+    """A wallet that becomes service eligible gets its enable time now, so its earlier leader fills are history
+    (silent), not copies. A wallet that stays eligible keeps its time; one that stops keeps its last time."""
+    result = dict(new_cfg)
+    was = _eligible_now(old_cfg)
+    now = _eligible_now(result)
+    if now and not was:
+        result["enabled_at_ms"] = int(now_ms)
+    elif was and not now and isinstance(old_cfg, dict) and "enabled_at_ms" in old_cfg:
+        result["enabled_at_ms"] = old_cfg["enabled_at_ms"]
+    return result
 
 
 def _load_live_ws_health() -> Dict[str, Any]:
@@ -8439,9 +8500,14 @@ async def add_live_config_wallet(req: Request):
         wallet = _normalise_wallet_address(body.get("wallet"))
         config = _load_live_copy_config()
         archived = config["archived_wallets"]
+        prior = dict(config["wallets"].get(wallet) or archived.get(wallet) or {})
         existing = config["wallets"].get(wallet) or archived.pop(wallet, {})
-        config["wallets"][wallet] = _normalise_live_wallet_payload(body, existing)
+        if "sender_alias" in body:
+            body = {**body, "sender_alias": _validate_sender_alias(body.get("sender_alias"), config, wallet)}
+        config["wallets"][wallet] = _stamp_enable_transition(
+            prior, _normalise_live_wallet_payload(body, existing), _wallet_now_ms())
         repair_live_config_consistency(config)
+        _enforce_sender_alias_uniqueness(config)
         _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
@@ -8459,13 +8525,20 @@ async def set_live_config_wallet(req: Request):
         config = _load_live_copy_config()
         wallets = config["wallets"]
         archived = config["archived_wallets"]
+        if "sender_alias" in body:
+            body = {**body, "sender_alias": _validate_sender_alias(body.get("sender_alias"), config, wallet)}
         if wallet in wallets:
-            wallets[wallet] = _normalise_live_wallet_payload(body, wallets[wallet])
+            prior = dict(wallets[wallet])
+            wallets[wallet] = _stamp_enable_transition(
+                prior, _normalise_live_wallet_payload(body, wallets[wallet]), _wallet_now_ms())
         elif wallet in archived:
-            wallets[wallet] = _normalise_live_wallet_payload(body, archived.pop(wallet))
+            prior = dict(archived[wallet])
+            wallets[wallet] = _stamp_enable_transition(
+                prior, _normalise_live_wallet_payload(body, archived.pop(wallet)), _wallet_now_ms())
         else:
             raise ValueError("WALLET_NOT_FOUND")
         repair_live_config_consistency(config)
+        _enforce_sender_alias_uniqueness(config)
         _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
@@ -8520,7 +8593,9 @@ async def set_live_config_mode(req: Request):
             wallets[wallet] = existing
         else:
             raise ValueError("WALLET_NOT_FOUND")
-        wallets[wallet] = _normalise_live_wallet_payload({"mode": mode, "enabled": mode != "OFF"}, existing)
+        prior = dict(existing) if isinstance(existing, dict) else {}
+        wallets[wallet] = _stamp_enable_transition(
+            prior, _normalise_live_wallet_payload({"mode": mode, "enabled": mode != "OFF"}, existing), _wallet_now_ms())
         repair_live_config_consistency(config)
         _enforce_live_copy_cap(config)
         _save_live_copy_config(config)

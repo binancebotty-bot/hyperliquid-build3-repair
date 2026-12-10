@@ -40,12 +40,13 @@ class FlipFillWithRealDedupe(unittest.TestCase):
         core._guard_key = lambda _fill: "guard"
         core._defer_unreadable_truth = lambda *_args: False
         core._append_send_terminal = lambda *_args: None
-        core.cfg = type("Cfg", (), {"send_mode_now": lambda _self: "ON"})()
+        core.cfg = type("Cfg", (), {"send_mode_now": lambda _self: "ON", "wallet_admission": lambda _self, _w: ""})()
         core.ledger = type("Ledger", (), {"classify_leader_side_for_wallet": lambda *_args: ("OPEN", "")})()
         core._leader_fill_seen_locked = lambda *_args: False
         core._send_lock = __import__("threading").Lock()
         core._idem_lock = __import__("threading").Lock()
         core._idem_accepted = set()
+        core._admission_hold_logged = set()
         core._idem_duplicate_audited = set()
         core._prewarm_with_parity = lambda *_args: None
         core._read_fills_of_withdrawn_limits = lambda *_args: None

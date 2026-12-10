@@ -44,12 +44,13 @@ def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
     core._guard_key = lambda _f: "guard"
     core._defer_unreadable_truth = lambda *_a: False
     core._append_send_terminal = lambda *_a: None
-    core.cfg = type("Cfg", (), {"send_mode_now": lambda _s: "ON"})()
+    core.cfg = type("Cfg", (), {"send_mode_now": lambda _s: "ON", "wallet_admission": lambda _s, _w: ""})()
     core.ledger = type("Ledger", (), {"classify_leader_side_for_wallet": lambda *_a: ("OPEN", "")})()
     core._leader_fill_seen_locked = lambda *_a: False
     core._send_lock = __import__("threading").Lock()
     core._idem_lock = __import__("threading").Lock()
     core._idem_accepted = set()
+    core._admission_hold_logged = set()
     core._idem_duplicate_audited = set()
     core._prewarm_with_parity = lambda *_a: None
     core._read_fills_of_withdrawn_limits = lambda *_a: None
