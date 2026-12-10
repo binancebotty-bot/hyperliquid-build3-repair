@@ -957,16 +957,29 @@ def send_terminal_state(status: str) -> str:
     return classify_terminal_state(status, "", "UNKNOWN_LIFECYCLE", True)
 
 
+def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0) -> int:
+    """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
+    age, so there is no catch-up clamp. A cursor of 0 (never polled) backfills the window instead."""
+    if cursor_ms > 0:
+        return max(0, int(cursor_ms) - int(overlap_ms))
+    return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
+
+
+STALE_WS_SNAPSHOT_DEFERRED = "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR"
+
+
 def stale_snapshot_replay_reason(fill: "LeaderFill", core_started_at_ms: int = PROCESS_STARTED_AT_MS) -> str:
+    """Non-empty only for a stale WS snapshot copy. That copy is never a terminal drop: the same fill is in the
+    durable leader poll from the cursor and is processed there. Durable REBUILD/REPLAY fills are never stale."""
     source = str(getattr(fill, "source", "") or "").upper()
-    if not any(marker in source for marker in ("SNAPSHOT", "REPLAY", "REBUILD")):
+    if "SNAPSHOT" not in source:
         return ""
     raw = getattr(fill, "raw", {}) if isinstance(getattr(fill, "raw", {}), dict) else {}
     leader_ts = int(fnum(getattr(fill, "timestamp_ms", 0), 0))
     raw_created_at_ms = int(fnum(raw.get("created_at_ms"), 0))
     stale_before_ms = max(0, int(core_started_at_ms) - max(0, STALE_REPLAY_GRACE_MS))
     if any(ts > 0 and ts < stale_before_ms for ts in (leader_ts, raw_created_at_ms)):
-        return "STALE_WS_SNAPSHOT_IGNORED" if source == "WS_SNAPSHOT" else "STALE_REPLAY_IGNORED"
+        return STALE_WS_SNAPSHOT_DEFERRED
     return ""
 
 
@@ -2098,7 +2111,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "DUPLICATE_BLOCKED",
             "DEDUPED",
             "STALE_WS_SNAPSHOT_IGNORED",
-            "STALE_REPLAY_IGNORED",
+            STALE_WS_SNAPSHOT_DEFERRED,
             "PENDING_EXIT_GUARD_ACTIVE",
             "PENDING_EXIT_GUARD",
             "NO_SEND_PENDING_EXIT_IN_FLIGHT",
@@ -9728,7 +9741,7 @@ class LiveCopyCore:
                     f"coin={fill.coin}; side={fill.side}; reason={intent.reason}"
                 ),
             )
-        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", "STALE_REPLAY_IGNORED"}:
+        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", STALE_WS_SNAPSHOT_DEFERRED}:
             self.audit.append_reconciliation(
                 "STALE_SNAPSHOT_REPLAY_SKIPPED", send_status,
                 leader_wallet=fill.leader_wallet,
@@ -9981,11 +9994,11 @@ class LiveCopyCore:
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
             self.audit.append_reconciliation(
-                "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
+                "REPLAY_DEFERRED", stale_reason,
                 leader_wallet=fill.leader_wallet,
                 leader_fill_id=fill.leader_fill_id,
                 coin=fill.coin,
-                action="NO_SEND_STALE_SNAPSHOT_REPLAY",
+                action="DEFERRED_TO_CURSOR_POLL",
                 reject_category=stale_reason,
                 terminal_state=stale_reason,
                 notes=(
@@ -10952,21 +10965,13 @@ class LiveCopyCore:
                 # (HL_LIVE_POLL_MAX_CATCHUP_MS, default 7 days); first poll backfills the 24 h window.
                 # Run 3: the leaders are read in parallel and re-read only LEADER_POLL_OVERLAP_MS back
                 # (was 5 min of thousands of already-handled fills per busy wallet per cycle).
-                _catchup_ms = max(POLL_WINDOW_MS, int(fnum(os.getenv("HL_LIVE_POLL_MAX_CATCHUP_MS"), 7 * 86400000)))
                 _jobs: List[Tuple[str, int]] = []
                 for w in self.poll_wallets():
                     # Skip wallets that are turned off — no fills to copy, avoids wasteful network calls.
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = (max(_cursor - LEADER_POLL_OVERLAP_MS, now - _catchup_ms)
-                              if _cursor > 0 else max(0, now - POLL_WINDOW_MS - POLL_OVERLAP_MS))
-                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - _catchup_ms:
-                        self.audit.append_reconciliation(
-                            "SEND_TERMINAL", "LEADER_HISTORY_GAP", leader_wallet=w,
-                            action="MANUAL_REVIEW_LEADER_HISTORY_GAP", terminal_state="LEADER_HISTORY_GAP",
-                            notes=(f"last good leader poll {_cursor} is older than the catch-up window "
-                                   f"({_catchup_ms} ms); fills before {now - _catchup_ms} are not replayed"))
+                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS)
                     _jobs.append((w, _start))
                 _results: Dict[str, Tuple[List[LeaderFill], str]] = {}
                 if len(_jobs) > 1:
