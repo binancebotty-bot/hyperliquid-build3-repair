@@ -152,9 +152,11 @@ class MatrixGapTests(unittest.TestCase):
                 self._assert_wire(calls, "Ioc", side)
                 self.assertTrue(result[0], result)
                 if side == "BUY":
-                    self.assertLessEqual(calls[0]["px"], 101)
+                    self.assertGreaterEqual(calls[0]["px"], mid, calls)
+                    self.assertLessEqual(calls[0]["px"], 101, calls)
                 else:
-                    self.assertGreaterEqual(calls[0]["px"], 99)
+                    self.assertLessEqual(calls[0]["px"], mid, calls)
+                    self.assertGreaterEqual(calls[0]["px"], 99, calls)
 
     def test_open_better_than_header_tolerance_sends(self):
         alpha = "0x" + "a" * 40
