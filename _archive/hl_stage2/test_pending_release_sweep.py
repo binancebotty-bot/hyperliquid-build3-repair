@@ -14,6 +14,10 @@ tmp = Path(tempfile.mkdtemp(prefix="pending_release_"))
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LIVE_ENV_FILE": "/nonexistent", "HL_LEADER_NETWORK": "testnet",
                    "HL_FOLLOWER_NETWORK": "testnet"})
 import HL_Live_Copy_Service_Core as c
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fills_fixture import install_sleeve_owned  # test double: sleeve treated as fill-proven (see fills_fixture.py)
+install_sleeve_owned(c)
 R = []
 def check(n, ok, d=""):
     R.append(bool(ok)); print("RESULT::%s_%s%s" % (n, "PASS" if ok else "FAIL", (" | " + str(d)) if d and not ok else ""))

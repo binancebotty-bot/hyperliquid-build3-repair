@@ -14,6 +14,10 @@ os.environ.update({
     "HL_LIVE_DUST_CLOSE_ATTEMPT": "1",
 })
 import HL_Live_Copy_Service_Core as c
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fills_fixture import install_sleeve_owned  # test double: sleeve treated as fill-proven (see fills_fixture.py)
+install_sleeve_owned(c)
 c.HLAccount = type("StubAccount", (), {"from_key": staticmethod(lambda key: object())})
 c.HLExchange = lambda *a, **k: object()
 c.HL_SDK_IMPORT_ERROR = None
