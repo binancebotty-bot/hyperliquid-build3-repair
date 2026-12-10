@@ -5961,11 +5961,26 @@ class SenderGateway:
         try:
             self._append_real_attempt(intent, status, terminal)
             timing["_terminal_row_written"] = True  # the send_if_allowed caller must not append a second terminal row
+            self._flag_entry_filled_after_reduce(intent, status, terminal, classify_send_lifecycle(intent))
         except Exception as audit_exc:
             log_error("physical_send_journal_final", audit_exc)
         timing.pop("_prepared_physical_cloid", None)
         self._note_sender_key_rejection(response)
         return response
+
+    def _flag_entry_filled_after_reduce(self, intent: "Intent", send_status: str, result: Dict[str, Any], lifecycle: str) -> None:
+        """An entry or add that filled after the leader's opposite fill was already handled: a MANUAL_REVIEW row."""
+        reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
+        if reduced_ms and send_status == "ORDER_FILLED":
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", "ENTRY_FILLED_AFTER_LEADER_REDUCED",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=canonical_coin_key(intent.fill.coin), exchange_order_id=result.get("oid", ""),
+                action="MANUAL_REVIEW_RECONCILE_ENTRY_LEADER_ALREADY_REDUCED", terminal_state="ENTRY_FILLED_AFTER_LEADER_REDUCED",
+                engine_can_send="False",
+                notes=(f"copy {intent.copy_side} {result.get('wire_size', intent.copy_size)} filled while the leader's "
+                       f"opposite fill at {reduced_ms} was already being handled; the follower may hold a position the "
+                       "leader no longer has; reconcile on the exchange"))
 
     def _note_sender_key_rejection(self, response: Any) -> None:
         """A definite "this signer does not exist" reply means no order can work: stop ALL sending at once
@@ -8973,17 +8988,7 @@ class SenderGateway:
                             self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
         if result.get("exchange_called") and not (result.get("timing") or {}).get("_terminal_row_written"):
             self._append_real_attempt(intent, send_status, result)
-            reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
-            if reduced_ms and send_status == "ORDER_FILLED":
-                self.audit.append_reconciliation(
-                    "SEND_TERMINAL", "ENTRY_FILLED_AFTER_LEADER_REDUCED",
-                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
-                    intent_id=intent.intent_id, coin=canonical_coin_key(intent.fill.coin), exchange_order_id=result.get("oid", ""),
-                    action="MANUAL_REVIEW_RECONCILE_ENTRY_LEADER_ALREADY_REDUCED", terminal_state="ENTRY_FILLED_AFTER_LEADER_REDUCED",
-                    engine_can_send="False",
-                    notes=(f"copy {intent.copy_side} {result.get('wire_size', intent.copy_size)} filled while the leader's "
-                           f"opposite fill at {reduced_ms} was already being handled; the follower may hold a position the "
-                           "leader no longer has; reconcile on the exchange"))
+            self._flag_entry_filled_after_reduce(intent, send_status, result, lifecycle)
         else:
             # No real order placed — release any exit reservation so we never wrongly
             # block a genuine later close because of a non-exchange (symbol/cred) miss.
