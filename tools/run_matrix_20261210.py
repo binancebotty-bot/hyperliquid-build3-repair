@@ -119,7 +119,11 @@ def main():
     p.add_argument("--expect-sha", required=True)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--timeout", default=900, type=int)
+    p.add_argument("--bench-workers", type=int, choices=range(1, 65), metavar="1..64",
+                   help="explicit worker configuration for the bench suite only")
     args = p.parse_args()
+    if args.bench_workers is not None and args.suite != "bench":
+        p.error("--bench-workers requires --suite bench")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if head != args.expect_sha:
         p.error("wrong checkout: " + head)
@@ -180,7 +184,10 @@ def main():
                        HL_LIVE_PREWARM_SYMBOL_META="0", HL_LIVE_PREWARM_SDK_CLIENT="0",
                        HL_BENCH_STRICT="1", HL_BENCH_TIME_SCALE="1",
                        HL_BENCH_FILLS="300")
+            if name == BENCH and args.bench_workers is not None:
+                env["HL_BENCH_HOT_SEND_WORKERS"] = str(args.bench_workers)
             print(json.dumps({"file": name, "cwd": str(STAGE), "argv": cmd,
+                              "bench_workers": env.get("HL_BENCH_HOT_SEND_WORKERS", "default") if name == BENCH else None,
                               "log": str(log), "network_log": str(net)}), flush=True)
             with log.open("w", encoding="utf-8") as fh:
                 try:
