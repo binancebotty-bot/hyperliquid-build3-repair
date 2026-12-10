@@ -16,7 +16,7 @@ class FlipFillWithRealDedupe(unittest.TestCase):
                             {"startPosition": "4", "dir": "Open Short"})
         sent, appended = [], []
         class Builder:
-            def build_all(self, _fill): return builder.build_all(_fill)
+            def build_all(self, _fill, entry_block_reason=""): return builder.build_all(_fill, entry_block_reason)
             def build(self, _fill): return builder.build(_fill)
             def blocked_locally(self, *_args): return ""
         class Audit:

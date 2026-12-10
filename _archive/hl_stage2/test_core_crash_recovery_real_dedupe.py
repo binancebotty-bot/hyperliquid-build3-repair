@@ -16,7 +16,7 @@ def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir d; only I/O boundaries are stubbed."""
     builder = ProportionalReductionRegression().setup_builder(10.0)
     class Builder:
-        def build_all(self, fill): return builder.build_all(fill)
+        def build_all(self, fill, entry_block_reason=""): return builder.build_all(fill, entry_block_reason)
         def build(self, fill): return builder.build(fill)
         def blocked_locally(self, *_a): return ""
     class Audit:

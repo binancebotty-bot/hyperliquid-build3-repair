@@ -12756,7 +12756,8 @@ class LiveCopyCore:
             result = (sent, send_status, intent)
         return result
 
-    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "hold", "copy_poll_stale")
+    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
+    _TRUTH_HOLD_PREFIXES = ("UNRECOGNISED_HOLD",)  # exact reason codes that hold a fill; no loose substring match
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
@@ -12767,7 +12768,8 @@ class LiveCopyCore:
         reason = str(getattr(intent, "reason", "") or "")
         key = self._guard_key(fill)
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
-        if (intent.decision != "SEND_BLOCKED_RISK" or not any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS)
+        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
+        if (intent.decision != "SEND_BLOCKED_RISK" or not (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 or classify_send_lifecycle(intent) not in {"ENTRY", "ADD"}):
             firsts.pop(key, None)  # decided (sent or a real block): nothing left to track
             return False
