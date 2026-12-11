@@ -4175,6 +4175,7 @@ class DedupeStore:
         self.live_start_ms: int = int(fnum(state.get("live_start_ms"), 0))
         self.wallet_enabled_ms: Dict[str, int] = {}  # explicit operator enable times from config (set_enable_times), not persisted here
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
+        self._jsonl_flush_lock = threading.Lock()  # serialize file transactions without locking out staging during disk I/O
         self._state_dir = Path(state_dir) if state_dir else None
         self._jsonl_new_leader: List[str] = []
         self._jsonl_new_copy: List[str] = []
@@ -4359,6 +4360,12 @@ class DedupeStore:
         """Flush pending new ids to the append-only JSONL file."""
         if not self._state_dir:
             return
+        # Taking the batch, recording its previous byte offset, appending, rollback and
+        # compaction form one transaction. A second flush must not append inside it.
+        with self._jsonl_flush_lock:
+            self._flush_jsonl_locked()
+
+    def _flush_jsonl_locked(self) -> None:
         with self._lock:
             new_leader = self._jsonl_new_leader
             new_copy = self._jsonl_new_copy
@@ -4414,8 +4421,12 @@ class DedupeStore:
         # dedupe + bound the file: one line per id in a stable order, written via tmp + os.replace
         # so a crash mid-rewrite can never leave a half-written JSONL (os.replace is atomic)
         with self._lock:
-            leader_ids = [i for i in sorted(self.processed - self._pending_leader - self._unpersisted_leader) if i] + [i for i in pending_leader if i]
-            copy_ids = [i for i in sorted(self.processed_copy - self._pending_copy) if i] + [i for i in pending_copy if i]
+            # Producers may stage the next batch while a flush holds the file lock.
+            # Do not move any of those decisions onto disk before their own flush.
+            leader_ids = [i for i in sorted(self.processed - self._pending_leader - self._unpersisted_leader
+                                             - set(self._jsonl_new_leader)) if i] + [i for i in pending_leader if i]
+            copy_ids = [i for i in sorted(self.processed_copy - self._pending_copy
+                                           - set(self._jsonl_new_copy)) if i] + [i for i in pending_copy if i]
         leader_ids = list(dict.fromkeys(leader_ids))
         copy_ids = list(dict.fromkeys(copy_ids))
         tmp_path = jsonl_path.with_name(jsonl_path.name + ".compact.tmp")
@@ -13190,12 +13201,13 @@ def _attempt_evidence_readable(path: Path, header: List[str]) -> bool:
 
 
 _LEADER_FILL_TS_NOTE = re.compile(r"leader_fill_ts_ms=(\d+)")
-# INVARIANT: terminal finality is an allowlist of positive dispositions; any other status stays recoverable
+# A fill-specific realized fill or deliberate no-copy decision is final. An
+# operational fault, generic rejection, or summary of send history is not itself
+# proof of disposition. Durable SEND_ATTEMPTS evidence is checked separately.
 _POSITIVE_TERMINAL_STATUSES = frozenset({
-    "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
-    "SEND_REJECTED", "PRE_CUTOVER_NOT_SENT", "HELD_ENTRY_ALREADY_SENT", "CATCHUP_NET_ZERO",
-    "ENTRY_FILLED_AFTER_LEADER_REDUCED", "RESTING_ENTRY_FILLED_AFTER_LEADER_REDUCED", "NO_MANUAL_POSITION_TO_CLOSE",
-    "CLOSE_ALREADY_AT_TARGET",
+    "MISSED_ENTRY_LEADER_ALREADY_CLOSED", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
+    "PRE_CUTOVER_NOT_SENT", "CATCHUP_NET_ZERO", "ENTRY_FILLED_AFTER_LEADER_REDUCED",
+    "NO_MANUAL_POSITION_TO_CLOSE", "CLOSE_ALREADY_AT_TARGET",
 })
 
 
