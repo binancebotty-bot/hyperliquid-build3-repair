@@ -15445,6 +15445,73 @@ class LiveCopyCore:
                     )
         return historical, pending, booked
 
+    def _nonhot_ordinary_custody(self, fills, custody, copy_state, old_cursor):
+        """Keep unresolved ordinary OIDs out of the generic confirm/heuristic path."""
+        durable = {CopyAccountIngestor.copy_fill_id(raw): raw for raw in custody}
+        staged = dict(durable)
+        incoming = {}
+        for raw in fills:
+            fid = CopyAccountIngestor.copy_fill_id(raw)
+            oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
+            if fid not in durable and (not oid or CopyFillMatcher._is_liquidation_fill(raw)
+                                       or canonical_coin_key(raw.get("coin")).startswith("XYZ:")):
+                continue  # preserve existing specialized/no-OID paths
+            previous = incoming.get(fid) or durable.get(fid)
+            if raw.get("_ordinary_evidence_conflict"):
+                staged[fid] = dict(previous or raw, _ordinary_evidence_conflict=True)
+            if previous is not None:
+                keys = ("coin", "side", "dir", "timestamp_ms", "time", "size", "sz", "price", "px", "hash", "startPosition")
+                old_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(previous))
+                if old_oid != oid or any(previous.get(k) != raw.get(k) for k in keys):
+                    staged[fid] = dict(previous, _ordinary_evidence_conflict=True)
+            incoming.setdefault(fid, raw)
+        candidates = {**incoming, **staged}
+        if not candidates:
+            return fills, custody, 0
+        wanted = {oid for raw in candidates.values()
+                  if (oid := self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw)))}
+        stamp = self._cutover_send_stamp() if wanted else ()
+        if stamp is None:
+            return None
+        try:
+            rows = self._cutover_send_rows(wanted, stamp)
+        except (OSError, ValueError, csv.Error) as exc:
+            log_error("nonhot_ordinary_send_evidence_unreadable", exc)
+            return None
+        with self._send_lock, self._copy_ingest_lock:
+            if wanted and self._cutover_send_stamp() != stamp:
+                return None
+            owners = {}
+            for fid, raw in candidates.items():
+                oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
+                if not raw.get("_ordinary_evidence_conflict"):
+                    owners[fid] = self._cutover_send_owner(raw, rows.get(oid, []))
+                if fid in durable or fid in staged:
+                    continue
+                if not owners.get(fid) and not self.ledger.has_applied_copy_fill(fid):
+                    staged[fid] = raw
+            held_ids = set(staged)
+            if staged != durable:
+                atomic_write_json(COPY_POLL_STATE_FILE, dict(
+                    copy_state, last_copy_poll_ms=old_cursor,
+                    pending_nonhot_ordinary_fills=list(staged.values())))
+            booked = 0
+            for fid, raw in list(staged.items()):
+                if self.ledger.has_applied_copy_fill(fid):
+                    staged.pop(fid)
+                    continue
+                owner = owners.get(fid)
+                if not owner:
+                    continue
+                oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
+                if self.matcher.match_cutover_and_apply(raw, owner, oid):
+                    self.dedupe.accept_copy(fid)
+                    self.dedupe.confirm_copy(fid)
+                    booked += 1
+                    staged.pop(fid)
+            remaining = [raw for raw in fills if CopyAccountIngestor.copy_fill_id(raw) not in held_ids]
+            return remaining, list(staged.values()), booked
+
     def copy_poll_once(self, summary: Optional[CycleSummary] = None, hot: bool = False) -> Dict[str, Any]:
         """Read the follower's fills and give each new one to the ledger. hot=True (the copy thread, run 5): read back
         only COPY_POLL_HOT_OVERLAP_MS (the full POLL_OVERLAP_MS once a sweep interval), leave fills whose order the
@@ -15471,6 +15538,9 @@ class LiveCopyCore:
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
         fetched_copy_fills = copy_fills
+        ordinary_custody = copy_state.get("pending_nonhot_ordinary_fills", [])
+        ordinary_custody = [raw for raw in ordinary_custody if isinstance(raw, dict)] if isinstance(ordinary_custody, list) else []
+        ordinary_custody_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in ordinary_custody}
         raw_cutover_ids = copy_state.get("pending_cutover_fill_ids", [])
         cutover_ids = {fid for fid in raw_cutover_ids if isinstance(fid, str)} if isinstance(raw_cutover_ids, list) else set()
         if copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
@@ -15485,13 +15555,19 @@ class LiveCopyCore:
                 fid = CopyAccountIngestor.copy_fill_id(raw_copy)
                 old = by_id.setdefault(fid, raw_copy)
                 # First-cutover batches require the same conflict checks as previously retained IDs.
-                if old is raw_copy or (not needs_baseline and fid not in cutover_ids):
+                ordinary_duplicate = (not hot and not needs_baseline and fid not in cutover_ids
+                                      and (fid in ordinary_custody_ids or self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(old))
+                                           or self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw_copy))))
+                if old is raw_copy or (not needs_baseline and fid not in cutover_ids and not ordinary_duplicate):
                     continue
                 old_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(old))
                 new_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw_copy))
                 identity_keys = ("coin", "side", "dir", "timestamp_ms", "time", "size", "sz", "price", "px", "hash")
                 same_fill = all(old.get(k) == raw_copy.get(k) for k in identity_keys)
                 if not same_fill or (old_oid and new_oid and old_oid != new_oid):
+                    if ordinary_duplicate:
+                        by_id[fid] = dict(old if old_oid else raw_copy, _ordinary_evidence_conflict=True)
+                        continue
                     if not old.get("_cutover_evidence_conflict"):
                         self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_CUTOVER_EVIDENCE_CONFLICT",
                                                          copy_fill_id=fid, coin=old.get("coin", ""),
@@ -15557,6 +15633,13 @@ class LiveCopyCore:
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
         elif copy_status == "COPY_ACCOUNT_POLLED" and not hot:
+          ordinary = self._nonhot_ordinary_custody(copy_fills, ordinary_custody, copy_state, last_poll_ms)
+          if ordinary is None:
+              summary.copy_account_status = "COPY_ACCOUNT_NONHOT_EVIDENCE_RETRY"
+              return {"status": summary.copy_account_status}
+          copy_fills, ordinary_custody, ordinary_booked = ordinary
+          summary.copy_fills_matched += ordinary_booked
+          summary.ledger_updates += ordinary_booked
           w0 = time.monotonic()
           with self._send_lock, self._copy_ingest_lock:  # send workers build intents from the same ledger
             lock_wait_ms = int((time.monotonic() - w0) * 1000)
@@ -15582,6 +15665,8 @@ class LiveCopyCore:
             ready: List[Tuple[Dict[str, Any], str, str, int]] = []
             for raw_copy in copy_fills:
                 copy_id = CopyAccountIngestor.copy_fill_id(raw_copy)
+                if copy_id in ordinary_custody_ids:
+                    continue  # hot transport must not feed retained nonhot custody to the heuristic matcher
                 oid = CopyFillMatcher._normalize_oid(CopyFillMatcher._copy_fill_oid(raw_copy))
                 fill_ms = int(fnum(raw_copy.get("timestamp_ms", raw_copy.get("time")), 0))
                 if copy_id in self.matcher.matched_copy_fill_ids:
@@ -15616,7 +15701,8 @@ class LiveCopyCore:
         if copy_status == "COPY_ACCOUNT_POLLED":
             retry_copy_fills = cutover_pending_rows if baseline_just_set else cutover_pending_rows + [
                 raw_copy for raw_copy in copy_fills
-                if CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
+                if CopyAccountIngestor.copy_fill_id(raw_copy) not in ordinary_custody_ids
+                and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
                 and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.matcher.matched_copy_fill_ids
             ]
             if partial_unbaselined:
@@ -15664,6 +15750,7 @@ class LiveCopyCore:
             small = {"last_copy_poll_ms": next_cursor,
                      "pending_copy_fills": retry_copy_fills,
                      "pending_cutover_fill_ids": sorted(cutover_ids),
+                     "pending_nonhot_ordinary_fills": ordinary_custody,
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
@@ -15676,10 +15763,25 @@ class LiveCopyCore:
                     state_update = state_update if isinstance(state_update, dict) else {}
                     state_update.update(self.dedupe.export())
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+            if not hot and not baseline_just_set:
+                # Keep the small file authoritative even if it did not previously exist.
+                # Do not overwrite any new custody written earlier in this poll.
+                old_small = load_json(COPY_POLL_STATE_FILE, {})
+                old_small = old_small if isinstance(old_small, dict) else {}
+                if last_poll_ms > 0 and int(fnum(old_small.get("last_copy_poll_ms"), 0)) <= 0:
+                    atomic_write_json(COPY_POLL_STATE_FILE, dict(old_small, last_copy_poll_ms=last_poll_ms))
+                if not self.dedupe.flush_jsonl():
+                    summary.copy_account_status = "COPY_ACCOUNT_NONHOT_CHECKPOINT_RETRY"
+                    return {"status": summary.copy_account_status}
+                with RUNTIME_STATE_LOCK:
+                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
+                    state_update = state_update if isinstance(state_update, dict) else {}
+                    state_update["last_copy_poll_ms"] = next_cursor
+                    state_update.update(self.dedupe.export())
+                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
-            if not hot:  # the in-cycle poll (no copy thread) also checkpoints the de-dup sets, as before
-                self.dedupe.flush_jsonl()  # INVARIANT: hermes-gpt-control docs/invariants line 21 (full ID set durable before the bounded tail)
+            if not hot and baseline_just_set:  # existing mirror order for the first baseline only
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}
