@@ -1241,6 +1241,18 @@ def _defer_max_sec() -> float:
     return fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)
 
 
+def _exchange_snapshot_complete(snapshot: Any) -> bool:
+    return (
+        isinstance(snapshot, dict)
+        and isinstance(snapshot.get("raw"), dict)
+        and isinstance(snapshot["raw"].get("assetPositions"), list)
+        and isinstance(snapshot.get("positions_by_coin"), dict)
+        and snapshot.get("xyz_read_ok") is True
+        and snapshot.get("spot_usdc_read_ok") is True
+        and snapshot.get("account_mode") not in (None, "", "unknown")
+    )
+
+
 def _validated_truth_stale_reason() -> str:
     """COPY_POLL_STALE unless the validated follower snapshot stamp is fresh. Same source as the cycle gate: the copy
     poll stamp, falling back to the core runtime state when that key is absent. Missing or zero fails closed."""
@@ -1260,11 +1272,13 @@ def _validated_truth_stale_reason() -> str:
         return "COPY_POLL_STALE"
     if stamped_id != disk_id:
         # The engine writes the snapshot file and the stamp separately, so a replacement snapshot is briefly
-        # unstamped. Only a replacement that stays unstamped beyond the grace window is stale.
+        # unstamped. Only a complete replacement can use the grace window.
         disk_ms = int(fnum(disk.get("created_at_ms") if isinstance(disk, dict) else None, 0))
         grace_ms = int(os.getenv("HL_LIVE_SNAPSHOT_ID_GRACE_MS", "20000"))
         age_ms = utc_now_ms() - disk_ms
-        if not disk_id or not disk_ms or age_ms > grace_ms or age_ms < -grace_ms:  # future-dated snapshot fails closed
+        complete = _exchange_snapshot_complete(disk)
+        if (not disk_id or not disk_ms or not complete or age_ms > grace_ms or age_ms < -grace_ms):
+            # Future-dated or incomplete snapshots fail closed, even during publication grace.
             return "COPY_POLL_STALE"
     return ""
 
@@ -5946,6 +5960,10 @@ def _settles_close_reservation(send: Callable) -> Callable:
     return wrapper
 
 
+class RecoveryMidExpiredBeforeWire(RuntimeError):
+    """Entry/add 429 recovery lost accurate-price evidence while waiting to send."""
+
+
 class SenderGateway:
     def __init__(self, cfg: ConfigManager, audit: AuditLogWriter, ledger: Optional[ManualLedger] = None):
         self.cfg = cfg
@@ -5961,8 +5979,7 @@ class SenderGateway:
         self._builder_meta_fetched: Dict[str, bool] = {}
         self._exchange_cache: Dict[Tuple[Any, ...], Any] = {}
         self._account_cache: Dict[str, Any] = {}
-        self._mids_cache: Dict[str, float] = {}
-        self._mids_fetched_ms: int = 0
+        self._mids_snapshot: Tuple[int, Dict[str, float]] = (0, {})
         self._universe_last_refresh_ms: int = 0
         self._universe_unknown_seen: Dict[str, Dict[str, Any]] = {}
         self._asset_snapshot_loaded: bool = False
@@ -5999,7 +6016,8 @@ class SenderGateway:
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
                      cloid: Optional[str] = None, lifecycle: str = "ENTRY",
-                     intent: Optional[Intent] = None) -> Any:
+                     intent: Optional[Intent] = None,
+                     recovery_mid_valid_ms: Optional[Tuple[int, int]] = None) -> Any:
         """The ONE physical exchange order call. Admission is paced at the wire boundary."""
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
@@ -6037,7 +6055,16 @@ class SenderGateway:
             raise RuntimeError("MASTER_REAL_ORDERS_OFF")
         if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
             raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
-        if started_key:
+        if recovery_mid_valid_ms is not None and not is_close:
+            fetched_ms, valid_through_ms = recovery_mid_valid_ms
+            wire_ms = utc_now_ms()
+            if not fetched_ms <= wire_ms <= valid_through_ms:
+                raise RecoveryMidExpiredBeforeWire(
+                    f"fetched_ms={fetched_ms}; wire_ms={wire_ms}; valid_through_ms={valid_through_ms}"
+                )
+            if started_key:
+                timing[started_key] = wire_ms
+        elif started_key:
             timing[started_key] = utc_now_ms()
         timing["_physical_order_called"] = True
         try:
@@ -8245,7 +8272,15 @@ class SenderGateway:
                 notes=f"lifecycle={lifecycle}; recovery safety block={unsafe}; initial_error={initial_error}",
             )
             return None
-        mids = self._fetch_all_mids()
+        # Choose IOC/GTC only from a mid fetched after any 429 cooldown has elapsed.
+        cooldown_until_ms = self._exchange_rate_limit_cooldown_until_ms
+        cooldown_delay_ms = max(0, cooldown_until_ms - utc_now_ms())
+        if cooldown_delay_ms:
+            time.sleep(cooldown_delay_ms / 1000.0)
+        max_mid_age_ms = int(max(0.0, min(5.0, fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0))) * 1000)
+        fetched_ms, mids = self._fetch_all_mids_snapshot(
+            max_age_ms=max_mid_age_ms, min_fetched_ms=cooldown_until_ms,
+        )
         mid = fnum(mids.get(str(sdk_coin).upper()) or mids.get(str(intent.fill.coin).upper()), 0.0)
         if mid <= 0:
             # INVARIANT: Boss tolerance ruling 12-08 (line 7292): no accurate price = loud failure, never a guessed resting price.
@@ -8289,13 +8324,12 @@ class SenderGateway:
             already = self._already_resting_block(intent, timing)
             if already is not None:
                 return already
-        cooldown_delay_ms = max(0, self._exchange_rate_limit_cooldown_until_ms - utc_now_ms())
-        if cooldown_delay_ms:
-            time.sleep(cooldown_delay_ms / 1000.0)
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
                                                   tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
-                                                  cloid=generate_cloid(f"{intent.intent_id}:add-recovery:{wire_size}:{leader_px}:{tif}"), lifecycle=lifecycle, intent=intent)
+                                                  cloid=generate_cloid(f"{intent.intent_id}:add-recovery:{wire_size}:{leader_px}:{tif}"),
+                                                  lifecycle=lifecycle, intent=intent,
+                                                  recovery_mid_valid_ms=(fetched_ms, fetched_ms + max_mid_age_ms))
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -8328,6 +8362,27 @@ class SenderGateway:
                     f"initial_error={initial_error}; recovery_error={parsed_error}"
                 ),
             }
+        except RecoveryMidExpiredBeforeWire as exc:
+            timing.pop("_prepared_physical_cloid", None)
+            notes = f"lifecycle={lifecycle}; stale mid after paced wait; {exc}; initial_error={initial_error}"
+            try:
+                self._append_real_attempt(intent, "SEND_NOT_ATTEMPTED_STALE_RECOVERY_MID", {
+                    "exchange_called": False, "reject_category": "NO_ACCURATE_MID",
+                    "terminal_state": "NO_ACCURATE_MID_NO_SEND",
+                    "operator_action": "NO_SEND_NO_ACCURATE_MID", "timing": timing,
+                    "order_type": f"REAL_{tif.upper()}_ENTRY_ADD_RECOVERY",
+                    "limit_px": leader_px, "wire_size": wire_size, "error": notes, "notes": notes,
+                })
+            except Exception as audit_exc:
+                log_error("stale_recovery_mid_send_journal_final", audit_exc)
+            self.audit.append_reconciliation(
+                "ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=intent.fill.coin, action="NO_SEND_NO_ACCURATE_MID",
+                reject_category="NO_ACCURATE_MID", terminal_state="NO_ACCURATE_MID_NO_SEND",
+                engine_can_send=False, notes=notes,
+            )
+            return None
         except Exception as exc:
             recovery_error = repr(exc)
             self._note_exchange_rate_limit(recovery_error)
@@ -10429,33 +10484,46 @@ class SenderGateway:
             pass
 
     def _fetch_all_mids(self) -> Dict[str, float]:
+        return self._fetch_all_mids_snapshot()[1]
+
+    def _fetch_all_mids_snapshot(self, *, max_age_ms: Optional[int] = None,
+                                 min_fetched_ms: Optional[int] = None) -> Tuple[int, Dict[str, float]]:
         now = utc_now_ms()
         ttl_ms = int(float(os.getenv("HL_LIVE_MIDS_CACHE_TTL_SEC", "2")) * 1000)
-        if self._mids_cache and ttl_ms > 0 and now - self._mids_fetched_ms <= ttl_ms:
-            return self._mids_cache
-        if requests is None:
-            return self._mids_cache
-        try:
-            r = requests.post(HL_INFO_URL, json={"type": "allMids"}, timeout=HTTP_TIMEOUT_SEC)
-            data = r.json()
-            if isinstance(data, dict):
-                out: Dict[str, float] = {}
-                for key, value in data.items():
-                    px = fnum(value, 0.0)
-                    if px > 0 and math.isfinite(px):
-                        out[str(key).upper()] = px
-                if out:
-                    self._mids_cache = out
-                    self._mids_fetched_ms = now
-        except Exception:
-            pass
-        return self._mids_cache
+        if max_age_ms is not None:
+            ttl_ms = min(ttl_ms, max_age_ms)
+        fetched_ms, mids = self._mids_snapshot
+        age_ms = now - fetched_ms
+        if (mids and ttl_ms > 0 and age_ms <= ttl_ms
+                and (max_age_ms is None or (fetched_ms and age_ms >= 0))
+                and (min_fetched_ms is None or fetched_ms >= min_fetched_ms)):
+            return fetched_ms, mids
+        if requests is not None:
+            try:
+                r = requests.post(HL_INFO_URL, json={"type": "allMids"}, timeout=HTTP_TIMEOUT_SEC)
+                data = r.json()
+                if isinstance(data, dict):
+                    out: Dict[str, float] = {}
+                    for key, value in data.items():
+                        px = fnum(value, 0.0)
+                        if px > 0 and math.isfinite(px):
+                            out[str(key).upper()] = px
+                    if out:
+                        self._mids_snapshot = (now, out)
+            except Exception:
+                pass
+        fetched_ms, mids = self._mids_snapshot
+        if max_age_ms is not None and (not fetched_ms or not 0 <= utc_now_ms() - fetched_ms <= max_age_ms):
+            return 0, {}
+        if min_fetched_ms is not None and fetched_ms < min_fetched_ms:
+            return 0, {}
+        return fetched_ms, mids
 
     def _reference_price(self, sdk_coin: str) -> float:
         key = str(sdk_coin or "").upper()
         if not key:
             return 0.0
-        return fnum(self._mids_cache.get(key), 0.0)
+        return fnum(self._mids_snapshot[1].get(key), 0.0)
 
     def _raw_index_price_domain_conflict(self, raw_coin: str, sdk_coin: str) -> Tuple[bool, str, Dict[str, Any]]:
         raw_key = str(raw_coin or "").strip().upper()
@@ -15090,14 +15158,7 @@ class LiveCopyCore:
             if refresh_interval_ms <= 0 or utc_now_ms() - last_snapshot_refresh_ms >= refresh_interval_ms:
                 with self._snapshot_lock:
                     snapshot, snap_status = self.reconciler.fetch_snapshot()
-                snapshot_complete = (
-                    snap_status == "SNAPSHOT_OK"
-                    and isinstance(snapshot, dict)
-                    and isinstance(snapshot.get("positions_by_coin"), dict)
-                    and snapshot.get("xyz_read_ok") is True
-                    and snapshot.get("spot_usdc_read_ok") is True
-                    and snapshot.get("account_mode") not in (None, "", "unknown")
-                )
+                snapshot_complete = snap_status == "SNAPSHOT_OK" and _exchange_snapshot_complete(snapshot)
                 if snapshot:
                     try:
                         self.reconciler.audit_orphan_attribution(snapshot)

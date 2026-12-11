@@ -2,8 +2,8 @@
 """Snapshot-ID banner race (12-11). The entry gate compared the copy-poll stamp's snapshot id with the id in
 exchange_account_snapshot.json. The engine writes the snapshot file and the stamp separately, so a poll cycle
 that has just replaced the snapshot but not yet re-stamped the poll state reads as COPY_POLL_STALE.
-Fix under test: a mismatch is stale only once the replacement snapshot is older than the grace window
-(HL_LIVE_SNAPSHOT_ID_GRACE_MS, default 20000). The freshness limit (HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS) still applies.
+Fix under test: a complete replacement may use the grace window (HL_LIVE_SNAPSHOT_ID_GRACE_MS, default 20000);
+partial replacements fail closed. The freshness limit (HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS) still applies.
 
 Run: python test_snapshot_id_race_20261211.py   # RESULT:: markers, exit 0/1. No network, no orders.
 """
@@ -36,19 +36,36 @@ def main() -> None:
 
     now = int(time.time() * 1000)
 
-    def seed(stamp_ms: int, stamp_id: str, snap_ms: int, snap_id: str) -> None:
+    def seed(stamp_ms: int, stamp_id: str, snap_ms: int, snap_id: str, *, complete: bool = True,
+             primary_valid: bool = True) -> None:
         c.COPY_POLL_STATE_FILE.write_text(json.dumps({"last_exchange_snapshot_refresh_ms": stamp_ms,
                                                       "last_exchange_snapshot_id": stamp_id}))
-        c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE.write_text(json.dumps({"snapshot_id": snap_id, "created_at_ms": snap_ms}))
+        snapshot = {"snapshot_id": snap_id, "created_at_ms": snap_ms}
+        if complete:
+            snapshot.update({"positions_by_coin": {}, "xyz_read_ok": True, "spot_usdc_read_ok": True,
+                             "account_mode": "standard"})
+            if primary_valid:
+                snapshot["raw"] = {"assetPositions": []}
+        c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE.write_text(json.dumps(snapshot))
 
     # 1. Stamp and snapshot agree: fresh.
     seed(now - 5_000, "aaa", now - 5_000, "aaa")
     check("ids_match_fresh_passes", c._validated_truth_stale_reason() == "", c._validated_truth_stale_reason())
 
-    # 2. Race: snapshot replaced 3 s ago, stamp still carries the previous id 9 s old. Must NOT block.
+    # 2. Race: complete snapshot replaced 3 s ago, stamp still carries the previous id 9 s old. Must NOT block.
     seed(now - 9_000, "old", now - 3_000, "new")
     r = c._validated_truth_stale_reason()
     check("in_flight_replacement_passes", r == "", f"got {r!r}")
+
+    # 2b. A recent partial replacement is not proof of fresh ownership truth.
+    seed(now - 9_000, "old", now - 3_000, "partial", complete=False)
+    r = c._validated_truth_stale_reason()
+    check("fresh_partial_replacement_blocks", r == "COPY_POLL_STALE", f"got {r!r}")
+
+    # 2c. Successful supplemental reads cannot make a malformed primary clearinghouse response complete.
+    seed(now - 9_000, "old", now - 3_000, "missing-primary", primary_valid=False)
+    r = c._validated_truth_stale_reason()
+    check("fresh_missing_primary_positions_blocks", r == "COPY_POLL_STALE", f"got {r!r}")
 
     # 3. Stamp never caught up with a snapshot replaced 60 s ago. Must block.
     seed(now - 61_000, "old", now - 60_000, "new")

@@ -677,7 +677,9 @@ def test_health_010_stamp_is_void_once_its_snapshot_is_replaced(tmp_path):
     })
     engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-A"})
     matching = engine._validated_truth_stale_reason()
-    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-B", "xyz_read_ok": False})
+    engine.atomic_write_json(engine.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {
+        "snapshot_id": "snap-B", "created_at_ms": now_ms, "xyz_read_ok": False,
+    })
     replaced = engine._validated_truth_stale_reason()
 
     assert matching == "", f"stamp of the file it validates must count as fresh; got {matching!r}"
@@ -693,7 +695,8 @@ def test_health_010b_complete_read_records_the_snapshot_identity(tmp_path, monke
     core = _new_core()
     core.copy_ingestor.poll_copy_account_fills = lambda *args, **kwargs: ([], "COPY_ACCOUNT_POLLED")
     core.reconciler.fetch_snapshot = lambda: (
-        {"snapshot_id": "snap-C", "positions_by_coin": {}, "xyz_read_ok": True, "spot_usdc_read_ok": True,
+        {"snapshot_id": "snap-C", "raw": {"assetPositions": []}, "positions_by_coin": {},
+         "xyz_read_ok": True, "spot_usdc_read_ok": True,
          "account_mode": "standard"},
         "SNAPSHOT_OK",
     )
