@@ -3521,6 +3521,8 @@ class LeaderFill:
     ws_received_ms: int = 0
     raw: Dict[str, Any] = field(default_factory=dict)
     enable_members: Tuple[Dict[str, Any], ...] = ()  # exact constituents if the enable cut splits this aggregate
+    native_identity_missing: bool = False  # parsed WS/REST evidence, not an executable fill
+    native_observation_payload: Optional[Dict[str, Any]] = None  # untouched vendor payload for that evidence
 
     def __post_init__(self) -> None:
         learn_follower_dex(self.coin)  # every market a leader trades joins the follower DEX scope
@@ -4242,6 +4244,22 @@ class DedupeStore:
                 })
                 self._legacy_quarantined.add(digest)
         return True
+
+    def quarantine_native_observation(self, fill: "LeaderFill") -> str:
+        """Persist an unidentifiable native-feed observation without making a claim about any execution."""
+        if self._state_dir is None:
+            raise OSError("unidentified leader observation requires a durable state directory")
+        # Freeze the original transport payload at parse time; later local receipt/stage stamps never enter it.
+        identity = {"leader_wallet": fill.leader_wallet, "source": fill.source, "raw": fill.native_observation_payload}
+        evidence = {**identity, "status": "LEADER_EXECUTION_TID_MISSING", "coin": fill.coin,
+                    "timestamp_ms": fill.timestamp_ms}
+        # A digest identifies a stored observation, not a trade, and never enters leader or alias dedupe.
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+        path = self._state_dir / "unidentified_leader_observations" / (digest + ".json")
+        with self._legacy_quarantine_lock:
+            if not path.exists():
+                atomic_write_json(path, evidence)
+        return digest
 
     def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
         """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
@@ -11464,7 +11482,8 @@ class LeaderFillIngestor:
         ]))
 
     @staticmethod
-    def parse_fill(wallet: str, raw: Dict[str, Any], source: str) -> Optional[LeaderFill]:
+    def parse_fill(wallet: str, raw: Dict[str, Any], source: str, *, native_transport: bool = False,
+                   receipt_ms: int = 0) -> Optional[LeaderFill]:
         try:
             w = normalise_wallet(raw.get("user") or raw.get("wallet") or wallet)
             if not is_valid_wallet(w):
@@ -11477,11 +11496,19 @@ class LeaderFillIngestor:
             price = fnum(raw.get("px", raw.get("price")), 0.0)
             size = abs(fnum(raw.get("sz", raw.get("size")), 0.0))
             ts = int(fnum(raw.get("time", raw.get("timestamp_ms", raw.get("timestamp"))), utc_now_ms()))
-            ws_received = int(fnum(raw.get("ws_received_ms", raw.get("_ws_received_ms")), 0))
+            ws_received = receipt_ms or int(fnum(raw.get("ws_received_ms", raw.get("_ws_received_ms")), 0))
             if price <= 0 or size <= 0:
                 return None
-            fid = LeaderFillIngestor.stable_leader_fill_id(w, raw)
-            return LeaderFill(fid, w, coin, side, price, size, ts, source, ws_received, dict(raw))
+            key = LeaderFillIngestor.execution_key(w, raw)
+            # The recorded source is display/replay metadata, never proof of live transport.
+            missing = native_transport and not key
+            fid = "" if missing else (key or LeaderFillIngestor.legacy_leader_fill_id(w, raw))
+            payload = copy.deepcopy(raw) if missing else None
+            observed_raw = dict(raw)
+            if receipt_ms:
+                observed_raw["ws_received_ms"] = receipt_ms
+            return LeaderFill(fid, w, coin, side, price, size, ts, source, ws_received, observed_raw,
+                              native_identity_missing=missing, native_observation_payload=payload)
         except Exception as exc:
             log_error("parse_leader_fill", exc)
             return None
@@ -11523,7 +11550,7 @@ class LeaderFillIngestor:
                 page: List[LeaderFill] = []
                 for raw in data:
                     if isinstance(raw, dict):
-                        fill = self.parse_fill(wallet, raw, "POLL")
+                        fill = self.parse_fill(wallet, raw, "POLL", native_transport=True)
                         if fill:
                             page.append(fill)
                 fills.extend(page)
@@ -11534,7 +11561,7 @@ class LeaderFillIngestor:
                     status = "POLL_NETWORK_ERROR"
                     break
                 last = max(f.timestamp_ms for f in page)
-                last_ids = {f.leader_fill_id for f in page if f.timestamp_ms == last}
+                last_ids = {f.leader_fill_id for f in page if f.timestamp_ms == last and not f.native_identity_missing}
                 if last <= start:
                     # A full inclusive page can hide further executions at this millisecond.
                     # Never skip it. Continue only while the endpoint exposes new identities.
@@ -11749,9 +11776,8 @@ class WSManager:
             for raw in fills:
                 if not isinstance(raw, dict):
                     continue
-                raw_with_receive = dict(raw)
-                raw_with_receive["ws_received_ms"] = received_ms
-                fill = self.ingestor.parse_fill(channel_wallet, raw_with_receive, source)
+                fill = self.ingestor.parse_fill(channel_wallet, raw, source,
+                                                native_transport=True, receipt_ms=received_ms)
                 if fill:
                     w = fill.leader_wallet
                     self.last_msg_ms[w] = received_ms  # R0: track a wallet enabled after start too
@@ -14208,6 +14234,10 @@ class LiveCopyCore:
             self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
 
     def _hold_legacy_identity(self, fill: LeaderFill) -> bool:
+        if fill.native_identity_missing:
+            if not self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+                self.dedupe.quarantine_native_observation(fill)
+            return True  # no executable ID, no alias claim, and no cancellation
         raw = fill.raw or {}
         key = LeaderFillIngestor.execution_key(fill.leader_wallet, raw)
         if not key or key != str(fill.leader_fill_id):
@@ -14283,6 +14313,11 @@ class LiveCopyCore:
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        if fill.native_identity_missing:
+            if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+                return False, "PRE_START_HISTORY_SILENT", None  # no ID or alias to mark
+            self._hold_legacy_identity(fill)
+            return False, "LEADER_EXECUTION_TID_MISSING", None
         disposition = self._enable_boundary_disposition(fill, summary, entry_block_reason)
         if disposition is not None:
             return disposition

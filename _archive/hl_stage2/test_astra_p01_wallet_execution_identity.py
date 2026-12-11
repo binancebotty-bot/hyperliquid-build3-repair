@@ -166,6 +166,150 @@ class WalletExecutionIdentity(unittest.TestCase):
             self.assertNotIn(f.leader_fill_id, core.dedupe.processed)
             self.assertFalse(list(Path(d).rglob("*.json")))
 
+    def test_mixed_tid_observations_do_not_create_executable_aliases(self):
+        # Same raw execution observation except for the absent TID. A second
+        # valid TID has identical wallet/hash/OID/time/price/size/side.
+        for missing_first in (False, True):
+            for restart_between in (False, True):
+                with self.subTest(missing_first=missing_first,
+                                  restart_between=restart_between), tempfile.TemporaryDirectory() as d:
+                    directory = Path(d)
+                    raw = dict(fill(W, 101, "WS_CAPTURED").raw)
+                    raw.pop("tid")
+                    sends, intents, issues = [], [], []
+
+                    def new_core():
+                        core = self.core(directory, sends)
+                        core.audit.append_order_intent = lambda intent: intents.append(
+                            intent.fill.leader_fill_id)
+                        return core
+
+                    def offer(core, tid, source):
+                        payload = dict(raw)
+                        if tid is not None:
+                            payload["tid"] = tid
+                        item = c.LeaderFillIngestor.parse_fill(W, payload, source, native_transport=True)
+                        self.assertIsNotNone(item)
+                        core._process_leader_fill_inner(item)
+
+                    key1 = c.LeaderFillIngestor.execution_key(W, dict(raw, tid=101))
+                    key2 = c.LeaderFillIngestor.execution_key(W, dict(raw, tid=102))
+                    legacy = c.LeaderFillIngestor.legacy_leader_fill_id(W, raw)
+                    self.assertTrue(key1 and key2 and key1 != key2)
+                    self.assertNotIn(legacy, (key1, key2))
+                    core = new_core()
+                    first, second = (None, 101) if missing_first else (101, None)
+                    offer(core, first, "WS_CAPTURED")
+                    expected = [] if missing_first else [(W, key1)]
+                    if sends != expected or intents != [k for _, k in expected]:
+                        issues.append(("first observation", list(sends), list(intents)))
+                    if legacy in core.dedupe.processed:
+                        issues.append(("legacy alias processed", legacy))
+                    core.dedupe.flush_jsonl()
+                    if restart_between:
+                        core = new_core()
+                        if legacy in core.dedupe.processed:
+                            issues.append(("legacy alias persisted", legacy))
+                    offer(core, second, "POLL")
+                    if sends != [(W, key1)] or intents != [key1]:
+                        issues.append(("mixed pair", list(sends), list(intents)))
+                    # Do not infer that a matching hash/OID/size is an alias
+                    # of either canonical execution; the second TID must progress.
+                    offer(core, 102, "POLL")
+                    expected = [(W, key1), (W, key2)]
+                    if sends != expected or intents != [key1, key2]:
+                        issues.append(("distinct TID progress", list(sends), list(intents)))
+                    core.dedupe.flush_jsonl()
+                    core = new_core()
+                    if not {key1, key2} <= core.dedupe.processed or legacy in core.dedupe.processed:
+                        issues.append(("durable executable identities",
+                                       sorted(core.dedupe.processed)))
+                    for tid in (None, "00101", 102, None):
+                        offer(core, tid, "POLL")
+                    if sends != expected or intents != [key1, key2]:
+                        issues.append(("restart replay", list(sends), list(intents)))
+                    self.assertEqual(issues, [])
+
+    def test_unidentified_feed_is_durably_held_before_queue_or_alias_dedupe(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            raw = dict(fill(W, 101, "WS_CAPTURED").raw)
+            raw.pop("tid")
+            sent = []
+            candidate = c.LeaderFillIngestor.parse_fill(W, raw, "WS_CAPTURED", native_transport=True)
+            self.assertTrue(candidate.native_identity_missing)
+            self.assertEqual(candidate.leader_fill_id, "")
+            core = self.core(directory, sent)
+            with patch.object(c, "atomic_write_json", side_effect=OSError("full disk")):
+                with self.assertRaisesRegex(OSError, "full disk"):
+                    core._dispatch_fill(candidate)
+            self.assertTrue(core._dispatch_fill(candidate))  # durable custody instead of actual queue
+            self.assertEqual(core._idem_accepted, set())
+            self.assertEqual(core.dedupe.processed, set())
+            self.assertFalse(sent)
+            restarted = self.core(directory, sent)
+            self.assertTrue(restarted._dispatch_fill(candidate))
+            records = list((directory / "unidentified_leader_observations").glob("*.json"))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(c.load_json(records[0], {})["raw"], raw)
+            self.assertFalse(list((directory / "legacy_leader_execution_quarantine").glob("*.json")))
+            self.assertEqual(c.LeaderFillIngestor.parse_fill(W, raw, "REBUILD").leader_fill_id, "batchH")
+
+    def test_csv_historical_transport_keeps_recorded_source_and_legacy_identity(self):
+        import csv
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "history.csv"
+            raw = dict(fill(W, 101, "WS_CAPTURED").raw)
+            raw.pop("tid")
+            rows = [dict(raw, user=W, recording_method=source)
+                    for source in ("WS_CAPTURED", "WS_SNAPSHOT", "POLL", "REBUILD", "REPLAY")]
+            with path.open("w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            result = c.LeaderFillIngestor().read_from_csv(path, [W])
+            self.assertEqual([f.source for f in result], [row["recording_method"] for row in rows])
+            self.assertEqual([f.leader_fill_id for f in result], ["batchH"] * len(rows))
+            self.assertFalse(any(f.native_identity_missing for f in result))
+
+    def test_native_ws_quarantine_ignores_only_injected_observation_metadata(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            raw = dict(fill(W, 101, "WS_CAPTURED").raw)
+            raw.pop("tid")
+            # Keys supplied by the actual vendor payload must survive even if names match local instrumentation.
+            raw.update(_stamps={"vendor": 1}, ws_received_ms="vendor", _ws_received_ms="vendor-fallback")
+            payload = json.dumps({"channel": "userFills", "data": {"user": W, "fills": [raw]}})
+            for tick in (100000, 200000):
+                ws = c.WSManager([W], c.LeaderFillIngestor())
+                with patch.object(c, "utc_now_ms", return_value=tick):
+                    ws._on_message(payload)
+                    observed = ws.drain()[0]
+                    self.assertTrue(observed.native_identity_missing)
+                    self.assertEqual(observed.ws_received_ms, tick)
+                    self.core(directory, [])._process_leader_fill_inner(observed)
+            records = list((directory / "unidentified_leader_observations").glob("*.json"))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(c.load_json(records[0], {})["raw"], raw)
+
+    def test_real_rest_adapter_marks_missing_tid_and_preserves_later_known_ids(self):
+        raw = dict(fill(W, 101, "POLL").raw)
+        missing = {key: value for key, value in raw.items() if key != "tid"}
+        with patch.object(c, "requests", SimpleNamespace(post=lambda *_a, **_kw: SimpleNamespace(
+                json=lambda: [missing, raw, dict(raw, tid=102)]))):
+            rows, status = c.LeaderFillIngestor().poll_hyperliquid_fills(W, raw["time"] - 1, raw["time"] + 1)
+        self.assertEqual(status, "POLL_OK")
+        self.assertEqual([f.native_identity_missing for f in rows], [True, False, False])
+        self.assertEqual([f.leader_fill_id for f in rows],
+                         ["", f"hl-execution:{W}:101", f"hl-execution:{W}:102"])
+        with tempfile.TemporaryDirectory() as d:
+            core = self.core(Path(d), [])
+            core.dedupe.set_enable_times({W: raw["time"] + 1})
+            self.assertEqual(core._process_leader_fill_inner(rows[0])[1], "PRE_START_HISTORY_SILENT")
+            self.assertFalse(core.dedupe.processed)
+            self.assertFalse(list(Path(d).rglob("*.json")))
+
     def test_no_tid_legacy_rebuild_identity_is_unchanged(self):
         self.assertEqual(fill(W, None, "REBUILD").leader_fill_id, "batchH")
 
