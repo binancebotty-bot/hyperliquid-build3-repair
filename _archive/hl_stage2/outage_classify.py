@@ -5,7 +5,8 @@
 
 Outcomes: SENT, MERGED_SENT (carried by another fill's order), MERGED_<state> (carried by a blocked order),
 SKIPPED_FLAT (leader already flat), BLOCKED_<terminal_state>, DEFERRED_OPEN (held, retry pending), MISSING.
-A test passes only if MISSING == 0 and no id is still DEFERRED_OPEN (UNRESOLVED == 0) ("never silently lose a trade"). Read-only; never touches the network or keys.
+A test passes only if UNRESOLVED == 0: no missing, provisional, or unlinked fill evidence.
+This counts reported dispositions, not settlement quantities. Read-only; never touches the network or keys.
 """
 from __future__ import annotations
 
@@ -154,6 +155,20 @@ def block_reasons(audit_dir: Path, fill_ids: List[str], top: int = 12) -> List[s
     return out
 
 
+# These explicit labels describe missing or inconclusive evidence, not a named skip.
+# Keep the display classifications unchanged; a merged fill inherits its head's evidence.
+_UNRESOLVED_REASONS = {
+    "DEFERRED_OPEN", "NO_OUTCOME", "INTENT_NO_TERMINAL", "PENDING_SEND",
+    "SEND_OUTCOME_REVIEW_REQUIRED", "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN",
+    "BLOCKED_SEND_UNCLASSIFIED", "BLOCKED_NO_TERMINAL_RECORDED",
+}
+
+
+def _is_unresolved(outcome: str) -> bool:
+    reason = outcome.removeprefix("MERGED_").removeprefix("BLOCKED_")
+    return outcome == "MISSING" or reason in _UNRESOLVED_REASONS
+
+
 def main(argv: List[str]) -> int:
     if len(argv) < 3:
         print(__doc__)
@@ -168,13 +183,13 @@ def main(argv: List[str]) -> int:
         print(f"{k:45s} {counts[k]}")
     missing = [k for k, v in res.items() if v == "MISSING"]
     print(f"MISSING={len(missing)} of {len(res)}")
-    open_ids = [k for k, v in res.items() if v == "DEFERRED_OPEN"]
-    print(f"UNRESOLVED={len(missing) + len(open_ids)} of {len(res)} (missing + still-deferred; the pass condition is 0)")
+    unresolved = [k for k, v in res.items() if _is_unresolved(v)]
+    print(f"UNRESOLVED={len(unresolved)} of {len(res)} (missing, provisional, or unlinked; the pass condition is 0)")
     for line in missing_detail(Path(argv[1]), missing):
         print(line)
     for line in block_reasons(Path(argv[1]), list(res)):
         print(line)
-    return 1 if (missing or open_ids) else 0
+    return 1 if unresolved else 0
 
 
 if __name__ == "__main__":
