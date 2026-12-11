@@ -8413,6 +8413,9 @@ class SenderGateway:
             return "CRITICAL" if delay > 3000 else "WARN", "SLOW_QUEUE_WAIT"
         if components["exchange_call_ms"] > 1000:
             return "CRITICAL" if delay > 3000 else "WARN", "SLOW_EXCHANGE_CALL"
+        # A leader fill replayed after a restart is old when the intent is made. That is replay lag, not a send-path fault (12-11).
+        if components["leader_to_intent_ms"] > 600000:
+            return "WARN", "REPLAY_LAG"
         if delay > 3000:
             return "CRITICAL", "SLOW_UNKNOWN"
         if delay > 1000:
