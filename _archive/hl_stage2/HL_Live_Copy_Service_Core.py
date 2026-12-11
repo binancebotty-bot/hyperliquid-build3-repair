@@ -4323,17 +4323,17 @@ class DedupeStore:
 
         }
 
-    def flush_jsonl(self) -> None:
+    def flush_jsonl(self) -> bool:
         """Flush pending new ids to the append-only JSONL file."""
         if not self._state_dir:
-            return
+            return True
         with self._lock:
             new_leader = self._jsonl_new_leader
             new_copy = self._jsonl_new_copy
             self._jsonl_new_leader = []
             self._jsonl_new_copy = []
         if not new_leader and not new_copy:
-            return
+            return True
         jsonl_path = self._state_dir / DEDUPE_IDS_JSONL_NAME
         try:
             with jsonl_path.open("a", encoding="utf-8") as f:
@@ -4352,9 +4352,10 @@ class DedupeStore:
             with self._lock:
                 self._jsonl_new_leader[:0] = new_leader
                 self._jsonl_new_copy[:0] = new_copy
-            return
+            return False
         self._jsonl_lines += len(new_leader) + len(new_copy)
         self._maybe_compact_jsonl(jsonl_path, new_leader, new_copy)
+        return True
 
     def _jsonl_line_count(self, jsonl_path: Path) -> int:
         try:
@@ -15023,11 +15024,21 @@ class LiveCopyCore:
         previous = getattr(self, "_cutover_send_scan", None)
         if previous is not None and previous[0] == key:
             return previous[1]
+        required = {"exchange_order_id", "intent_id", "attempt_id", "leader_fill_id",
+                    "leader_wallet", "coin", "side", "sleeve_id", "status"}
         for path, *_ in stamp:
-            for row in iter_csv_rows(path):
-                oid = self._positive_cutover_oid(row.get("exchange_order_id") or "")
-                if oid in oids:
-                    out.setdefault(oid, []).append(_slim_send_row(row))
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.reader(f, strict=True)
+                fields = next(reader, [])
+                if not required.issubset(fields) or len(set(fields)) != len(fields):
+                    raise ValueError("incomplete cutover send audit header")
+                for values in reader:
+                    if len(values) != len(fields):
+                        raise ValueError("incomplete cutover send audit row")
+                    row = dict(zip(fields, values))
+                    oid = self._positive_cutover_oid(row.get("exchange_order_id") or "")
+                    if oid in oids:
+                        out.setdefault(oid, []).append(_slim_send_row(row))
         self._cutover_send_scan = key, out
         return out
 
@@ -15050,12 +15061,14 @@ class LiveCopyCore:
             return None
         iid, leader_fill_id, wallet, coin, side, sleeve = next(iter(identities))
         intent = self.intents_by_id.get(iid)
-        if not intent or not (iid and leader_fill_id and wallet and coin and sleeve and side in {"BUY", "SELL"}):
+        if not (iid and leader_fill_id and wallet and coin and sleeve and side in {"BUY", "SELL"}):
             return None
-        if (leader_fill_id, wallet, coin, side, sleeve) != (
+        if intent and (leader_fill_id, wallet, coin, side, sleeve) != (
             intent.fill.leader_fill_id, intent.fill.leader_wallet.lower(), intent.fill.coin.upper(),
             normalise_copy_fill_side(intent.copy_side), intent.sleeve_id,
-        ) or coin != str(raw.get("coin") or "").strip().upper() or side != normalise_copy_fill_side(
+        ):
+            return None
+        if coin != str(raw.get("coin") or "").strip().upper() or side != normalise_copy_fill_side(
             raw.get("side") or raw.get("dir") or ""
         ):
             return None
@@ -15067,7 +15080,12 @@ class LiveCopyCore:
             return None
         # Preserve the exact persisted send details, but use canonical intent strings for the bound sleeve.
         owner = dict(accepted[-1])
-        owner.update(leader_wallet=intent.fill.leader_wallet, coin=intent.fill.coin, side=intent.copy_side)
+        if intent:
+            owner.update(leader_wallet=intent.fill.leader_wallet, coin=intent.fill.coin, side=intent.copy_side)
+        elif sleeve != ManualLedger.sleeve_id(wallet, str(owner.get("coin") or "")):
+            return None  # without a persisted intent in memory, only the canonical durable sleeve is safe
+        else:
+            owner.update(leader_wallet=wallet)
         return owner
 
     def _process_cutover_copy_fills(
@@ -15090,7 +15108,8 @@ class LiveCopyCore:
             return None
         try:
             send_rows = self._cutover_send_rows(wanted, stamp)  # potentially large read: outside the send lock
-        except OSError:
+        except (OSError, ValueError, csv.Error) as exc:
+            log_error("cutover_send_evidence_unreadable", exc)
             return None
         with self._send_lock, self._copy_ingest_lock:
             if wanted and self._cutover_send_stamp() != stamp:
@@ -15106,7 +15125,7 @@ class LiveCopyCore:
                 if baseline and fid not in pending_ids and not rows and 0 < ts < floor:
                     historical.append(raw)
                     continue
-                owner = self._cutover_send_owner(raw, rows)
+                owner = None if raw.get("_cutover_evidence_conflict") else self._cutover_send_owner(raw, rows)
                 if owner and self.matcher.match_cutover_and_apply(raw, owner, oid):
                     self.dedupe.accept_copy(fid)
                     self.dedupe.confirm_copy(fid)
@@ -15134,6 +15153,12 @@ class LiveCopyCore:
         t0 = time.monotonic()
         copy_state = load_json(COPY_POLL_STATE_FILE, {})
         copy_state = copy_state if isinstance(copy_state, dict) else {}
+        retry_custody = getattr(self, "_cutover_retry_custody", None)
+        if retry_custody is not None:
+            atomic_write_json(COPY_POLL_STATE_FILE, retry_custody)
+            self._cutover_retry_custody = None
+            copy_state = retry_custody
+        needs_baseline = not self.dedupe.copy_account_baseline_set or bool(copy_state.get("cutover_baseline_incomplete"))
         last_poll_ms = copy_cursor_ms()
         sweep = (not hot) or time.monotonic() - self._last_copy_sweep >= COPY_POLL_SWEEP_SEC
         start_ms = max(0, last_poll_ms - (POLL_OVERLAP_MS if sweep else COPY_POLL_HOT_OVERLAP_MS))
@@ -15147,14 +15172,33 @@ class LiveCopyCore:
             retained = copy_state.get("pending_copy_fills", [])
             retained = [row for row in retained if isinstance(row, dict)] if isinstance(retained, list) else []
             by_id: Dict[str, Dict[str, Any]] = {}
-            for raw_copy in retained + [row for row in fetched_copy_fills if isinstance(row, dict)]:
+            for raw_copy in retained:
                 by_id.setdefault(CopyAccountIngestor.copy_fill_id(raw_copy), raw_copy)
+            for raw_copy in fetched_copy_fills:
+                if not isinstance(raw_copy, dict):
+                    continue
+                fid = CopyAccountIngestor.copy_fill_id(raw_copy)
+                old = by_id.setdefault(fid, raw_copy)
+                if old is raw_copy or fid not in cutover_ids:
+                    continue
+                old_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(old))
+                new_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw_copy))
+                identity_keys = ("coin", "side", "dir", "timestamp_ms", "time", "size", "sz", "price", "px", "hash")
+                same_fill = all(old.get(k) == raw_copy.get(k) for k in identity_keys)
+                if not same_fill or (old_oid and new_oid and old_oid != new_oid):
+                    if not old.get("_cutover_evidence_conflict"):
+                        self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_CUTOVER_EVIDENCE_CONFLICT",
+                                                         copy_fill_id=fid, coin=old.get("coin", ""),
+                                                         notes="retained conflicting same-fill evidence; no booking")
+                    by_id[fid] = dict(old, _cutover_evidence_conflict=True)
+                elif new_oid and not old_oid and not old.get("_cutover_evidence_conflict"):
+                    by_id[fid] = raw_copy  # only fill in a previously missing OID on an otherwise identical execution
             copy_fills = list(by_id.values())
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
         # INVARIANT: hermes-gpt-control docs/invariants line 21. A page-capped read taken before any baseline must
         # neither complete the baseline nor book, and must not move the cursor (review of 8b1f1177).
-        partial_unbaselined = copy_status == "COPY_ACCOUNT_POLL_PARTIAL" and not self.dedupe.copy_account_baseline_set
+        partial_unbaselined = copy_status == "COPY_ACCOUNT_POLL_PARTIAL" and needs_baseline
         copy_resume_ms = 0
         if copy_status == "COPY_ACCOUNT_POLL_PARTIAL":
             copy_status = "COPY_ACCOUNT_POLLED"
@@ -15178,7 +15222,7 @@ class LiveCopyCore:
         baseline_just_set = False
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
-            is_baseline = not self.dedupe.copy_account_baseline_set
+            is_baseline = needs_baseline
             cutover = self._process_cutover_copy_fills(copy_fills, cutover_ids, is_baseline, poll_end_ms)
             if cutover is None:
                 summary.copy_account_status = "COPY_ACCOUNT_CUTOVER_EVIDENCE_RETRY"
@@ -15194,8 +15238,14 @@ class LiveCopyCore:
         if partial_unbaselined:
             copy_fills = []
             summary.copy_account_status = "COPY_ACCOUNT_POLL_PARTIAL"
-        elif copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
+        elif copy_status == "COPY_ACCOUNT_POLLED" and needs_baseline:
             baseline_just_set = True
+            # Capture input before toggling the in-memory flag. Retain even the historical IDs until the flush commits.
+            custody = dict(copy_state, cutover_baseline_incomplete=True, pending_copy_fills=cutover_pending_rows + historical,
+                           pending_cutover_fill_ids=sorted(cutover_ids))
+            self._cutover_retry_custody = custody
+            atomic_write_json(COPY_POLL_STATE_FILE, custody)
+            self._cutover_retry_custody = None
             # Only pre-cutover history is baselined; the rest is booked or kept in durable custody.
             summary.copy_fills_baselined = self.dedupe.baseline_copy_account(historical)
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
@@ -15312,11 +15362,9 @@ class LiveCopyCore:
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             if baseline_just_set:  # INVARIANT: hermes-gpt-control docs/invariants line 21 (baseline durable before the cursor moves, hot or not)
-                # A crash between the flag and cursor checkpoints must not drop unresolved raw fills.
-                if cutover_ids:
-                    custody = dict(copy_state, pending_copy_fills=retry_copy_fills, pending_cutover_fill_ids=sorted(cutover_ids))
-                    atomic_write_json(COPY_POLL_STATE_FILE, custody)
-                self.dedupe.flush_jsonl()  # the full baseline ID set goes to the JSONL before the bounded JSON tail is written
+                if not self.dedupe.flush_jsonl():  # leave marker and cursor untouched on failed fsync
+                    summary.copy_account_status = "COPY_ACCOUNT_CUTOVER_CHECKPOINT_RETRY"
+                    return {"status": summary.copy_account_status}
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}

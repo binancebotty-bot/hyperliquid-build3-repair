@@ -16,6 +16,9 @@ OIDS = {"A": "555301", "B": "555302", "C": "555303", "C-missing": "555303", "D":
 
 def phase(directory, case, stage):
     audit_dir = Path(directory).resolve()
+    fault = stage.removeprefix("first-") if stage.startswith("first-") else ""
+    if fault:
+        stage = "first"
     os.environ.update({
         "HL_LIVE_AUDIT_DIR": str(audit_dir), "HL_LIVE_ENV_FILE": str(audit_dir / "missing.env"),
         "HL_LIVE_CONFIG_FILE": str(audit_dir / "missing.json"), "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
@@ -110,7 +113,40 @@ def phase(directory, case, stage):
             assert [f for f in c.load_json(c.COPY_POLL_STATE_FILE, {}).get("pending_copy_fills", [])
                     if f.get("copy_fill_id") == fid] == [raw]
             assert fid not in core.dedupe.processed_copy and fid not in core.matcher.matched_copy_fill_ids
-        core.copy_poll_once(c.CycleSummary(), hot=(stage in {"first", "late"}))
+        if fault:
+            cursor = c.copy_cursor_ms()
+            real_write, real_flush = c.atomic_write_json, core.dedupe.flush_jsonl
+            triggered = []
+            def flaky_write(path, payload):
+                if ((fault == "custody" and path == c.COPY_POLL_STATE_FILE and payload.get("cutover_baseline_incomplete"))
+                        or (fault == "runtime" and path == c.CORE_RUNTIME_STATE_FILE)):
+                    if not triggered:
+                        triggered.append(True)
+                        raise OSError("injected checkpoint failure")
+                return real_write(path, payload)
+            def flaky_flush():
+                if fault == "flush" and not triggered:
+                    triggered.append(True)
+                    return False
+                return real_flush()
+            with mock.patch.object(c, "atomic_write_json", side_effect=flaky_write), \
+                    mock.patch.object(core.dedupe, "flush_jsonl", side_effect=flaky_flush):
+                try:
+                    core.copy_poll_once(c.CycleSummary(), hot=True)
+                except OSError:
+                    assert fault != "flush"
+            assert triggered and c.copy_cursor_ms() == cursor
+            assert not c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("copy_account_baseline_set")
+            if fault == "custody":
+                assert not core.dedupe.copy_account_baseline_set
+            prior_returned = core.copy_ingestor.returned
+            offered = False  # same-process retry must use custody, not a forced exchange replay
+            core.copy_poll_once(c.CycleSummary(), hot=True)
+            assert core.copy_ingestor.returned == []
+            core.copy_ingestor.returned = prior_returned
+            offered = True
+        else:
+            core.copy_poll_once(c.CycleSummary(), hot=(stage in {"first", "late"}))
         assert core.copy_ingestor.returned == ([raw] if offered else []), "fixture response did not exercise range"
         live = [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if r["copy_fill_id"] == fid]
         disk = c.load_json(c.MANUAL_LIVE_POSITIONS_FILE, {}).get("by_wallet", {})
@@ -154,6 +190,11 @@ class CutoverSendOwnership(unittest.TestCase):
         for case in ("C", "C-missing"):
             with self.subTest(case=case):
                 self.run_case(case, ("first", "empty"))
+
+    def test_e_checkpoint_failures_retry_without_exchange_replay(self):
+        for kind in ("custody", "flush", "runtime"):
+            with self.subTest(kind=kind):
+                self.run_case("D", ("first-" + kind, "empty", "late", "replay"))
 
     def test_d_missing_evidence_is_durable_until_late_send_then_books_once(self):
         self.run_case("D", ("first", "empty", "late", "empty-after", "replay"))
