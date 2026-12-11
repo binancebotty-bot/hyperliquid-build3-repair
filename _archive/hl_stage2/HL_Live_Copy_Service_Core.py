@@ -14476,6 +14476,11 @@ class LiveCopyCore:
                 _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
                 continue  # stays held: an unreadable history is never guessed clean
             if history:
+                # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. A held flip opening leg with an earlier send row is never
+                # re-sent and never terminal-dropped: its outcome may be ambiguous, so it stays held and visible.
+                if self._FLIP_OPEN_NOTE in str(intent.notes or ""):
+                    self._alert_flip_open_held(intent_id, fill, "earlier send row exists; outcome not proven, kept held")
+                    continue
                 try:
                     self.audit.append_reconciliation(
                         "SEND_TERMINAL", "HELD_ENTRY_ALREADY_SENT", leader_wallet=fill.leader_wallet,

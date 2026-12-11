@@ -153,3 +153,20 @@ class FlipHeldDrainerRecordsBeforeSend(unittest.TestCase):
     def test_unrecorded_resized_open_is_never_sent(self):
         order, _holder = self._held_open(record_ok=False)
         self.assertEqual([s for s in order if s[0] == "send"], [], "an unrecorded opening leg was sent")
+
+
+class FlipHeldOpenCustodyKept(unittest.TestCase):
+    """Blocker 2 (Dash PR #8): a held flip opening leg whose send history already holds a row (an earlier attempt, maybe
+    ambiguous) is never terminal-dropped. It stays held and visible; it is never sent again from here."""
+
+    def test_held_flip_open_with_send_history_keeps_custody(self):
+        path = Path(tempfile.mkdtemp()) / "held.json"
+        holder, calls, terminals, alerts = _held.make_holder(path)
+        hist = Path(tempfile.mkdtemp()) / "history.csv"
+        hist.write_text("intent_id\nflip-open-intent\n", encoding="utf-8")
+        holder._send_attempts_path = hist
+        held = _held.open_intent(notes="lifecycle=ENTRY;FLIP_OPEN_HELD;pre_flip_sign=-1;flip_close=close-x;")
+        holder._held_entries = {held.intent_id: (held.fill, held, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")}
+        holder._retry_held_entries()
+        self.assertEqual(calls, [], "a held flip open with send history was sent again")
+        self.assertIn(held.intent_id, holder._held_entries, "a held flip open with send history lost its custody")
