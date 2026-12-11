@@ -222,9 +222,12 @@ class ProportionalReductionRegression(unittest.TestCase):
         core._read_fills_of_withdrawn_limits = lambda *_args: None
         core._apply_fills_of_withdrawn_limits = lambda *_args: None
         core._send_lock = type("Lock", (), {"__enter__": lambda _s: None, "__exit__": lambda *_a: None})()
+        core._deferred_lock = __import__("threading").Lock()  # held-entry lock: a refused close holds the opening leg
+        core._held_path = __import__("pathlib").Path(__import__("tempfile").mkdtemp()) / "held.json"
+        core._start_held_entry_thread = lambda: None
         result = core._process_leader_fill_inner(fill, None, "")
         self.assertEqual(close_open, [("persist", True), ("persist", False)])
-        self.assertEqual(sent, [True, False])
+        self.assertEqual(sent, [True])  # Astra P1: a refused close holds the opening leg, not sent
 
     def test_reversal_does_not_close_follower_more_than_leader_reduction(self):
         builder = self.setup_builder(10.0)

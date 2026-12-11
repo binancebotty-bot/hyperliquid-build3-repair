@@ -14203,7 +14203,16 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
+        # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. A flip's opening leg is sent only after its own close leg was accepted.
+        is_flip = len(intents) > 1
+        flip_close_sent = False  # Astra P1: a refused, raised, held or skipped close holds the opening leg durably
+        _pre_flip = _parse_leader_start((fill.raw or {}).get("startPosition")) if is_flip else 0.0
+        _pre_flip_sign = 1 if _pre_flip > 0 else (-1 if _pre_flip < 0 else 0)
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
+            # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. The opening leg waits unless its own close was accepted.
+            if is_flip and intent is not intents[0] and not flip_close_sent:
+                self._hold_flip_open_leg(intent, _pre_flip_sign, intents[0].intent_id)  # fails closed with a CRITICAL row if not durable
+                continue
             if _wallet_admission_holds_intent(admission, intent):
                 self._hold_wallet_admission(fill, admission)
                 self._hold_built_entry(fill, intent, admission)
@@ -14258,6 +14267,8 @@ class LiveCopyCore:
                         intent_id=intent.intent_id, coin=fill.coin, action="MANUAL_REVIEW_UNRECORDED_BLOCK",
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
+            if is_flip and intent is intents[0]:
+                flip_close_sent = bool(sent)  # INVARIANT: only a close the exchange accepted releases the opening leg
             result = (sent, send_status, intent)
         return result
 
@@ -14489,6 +14500,14 @@ class LiveCopyCore:
                         self._alert_flip_open_held(intent_id, fill, "waiting: close not settled, truth unreadable, fill stale, or live size zero")
                         continue  # never terminal: stays held in memory and on disk
                     intent = fresh  # re-sized from live truth, never the zero recorded at hold time
+                    # INVARIANT: the re-sized opening leg is on record (audit row + intent registry) before it can be sent,
+                    # so the matcher can attribute its own fill exactly once (Dash PR #8 blocker 1).
+                    try:
+                        self.__dict__.setdefault("intents_by_id", {})[intent.intent_id] = intent
+                        self.audit.append_order_intent(intent)
+                    except Exception as exc:
+                        _log_held_error(f"{intent_id}:record", "held_flip_open_record", exc)
+                        continue  # not on record: never sent, stays held
                 try:
                     sent, status = self.sender.send_if_allowed(intent, "")
                 except Exception as exc:

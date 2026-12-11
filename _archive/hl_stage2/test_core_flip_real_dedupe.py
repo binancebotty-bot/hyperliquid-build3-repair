@@ -53,10 +53,13 @@ class FlipFillWithRealDedupe(unittest.TestCase):
         core._prewarm_with_parity = lambda *_args: None
         core._read_fills_of_withdrawn_limits = lambda *_args: None
         core._apply_fills_of_withdrawn_limits = lambda *_args: None
+        core._deferred_lock = __import__("threading").Lock()  # held-entry lock: a refused close holds the opening leg
+        core._held_path = __import__("pathlib").Path(__import__("tempfile").mkdtemp()) / "held.json"
+        core._start_held_entry_thread = lambda: None
         result = core._process_leader_fill_inner(fill, None, "")
         self.assertNotEqual(result[1], "PROCESS_EXCEPTION")
         self.assertEqual(appended, [True, False])  # rows persisted: close first, then the $12 entry
-        self.assertEqual(sent, [True, False])      # sends in build order
+        self.assertEqual(sent, [True])  # Astra P1: a refused close holds the opening leg, not sent      # sends in build order
 
 
 if __name__ == "__main__":

@@ -75,7 +75,7 @@ def make_holder(path, led, builder, truth_reason="", sender_ok=True):
         _held_path=path, _deferred_lock=threading.Lock(), _deferred_thread=None, _idem_lock=threading.Lock(),
         _idem_accepted=set(), _send_attempts_path=TMP / "no_history.csv", ledger=led, intent_builder=builder,
         cfg=SimpleNamespace(wallet_admission=lambda wallet: None), dedupe=dedupe,
-        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append(k)),
+        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append(k), append_order_intent=lambda intent: None),
         sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY")),
             _persisted_exchange_positions=lambda: ({}, truth_reason)),  # exchange truth lives on the sender, as in production
         _append_send_terminal=lambda *a, **k: None,

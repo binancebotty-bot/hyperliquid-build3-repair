@@ -52,14 +52,14 @@ def open_intent_sized(fill):
 
 
 def make_holder(path, truth_reason="", sender_ok=True):
-    calls, terminals, alerts = [], [], []
+    calls, terminals, alerts, recorded = [], [], [], []
     holder = SimpleNamespace(
         _held_path=path, _deferred_lock=threading.Lock(), _deferred_thread=None,
         _send_attempts_path=TMP / "no_history.csv",
         ledger=SimpleNamespace(wallet_coin_position=lambda w, co: 0.0),  # close settled (sleeve flat)
         intent_builder=SimpleNamespace(build=lambda fill, reason="": open_intent_sized(fill)),
         cfg=SimpleNamespace(wallet_admission=lambda wallet: None),
-        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append((a, k))),
+        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append((a, k)), append_order_intent=lambda intent: recorded.append(intent.intent_id)),
         # exchange truth lives on the sender, as in production (LiveCopyCore reads it through self.sender)
         sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY")),
                                _persisted_exchange_positions=lambda: ({}, truth_reason)),
