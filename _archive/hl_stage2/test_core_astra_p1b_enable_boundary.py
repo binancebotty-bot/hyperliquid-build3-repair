@@ -1,5 +1,13 @@
 # Astra P1(b): leader quantity from before a wallet's enable time must never share a copy with quantity after it,
-# in the stale-collapse path and in the _plan_batch merge path. Control: post-enable-only quantity still merges.
+# in the stale-collapse path AND in the ordinary _plan_batch merge path.
+# Boundary: a fill with ts == enable is eligible (post-enable); ts == enable - 1 is pre-enable (DedupeStore.pre_enable
+# is `ts < enable`). Control: post-enable-only quantity still merges. Every positive case asserts a non-empty output
+# and summed quantities, so an empty result cannot pass vacuously.
+#
+# Enable-time note: enable times are set per cycle (set_enable_times, from run_cycle) and may change between cycles.
+# The boundary is read per fill when each collapse or batch is built. Within one call, a pre-enable fill and a
+# post-enable fill are never in the same group, so they never merge. Which side a fill falls on is decided by the
+# enable time in force at that moment, so a change between cycles can move the boundary for later batches.
 # Runs under python 3.11:  py -3.11 -m unittest test_core_astra_p1b_enable_boundary -v
 import inspect, os, tempfile, unittest
 from pathlib import Path
@@ -10,8 +18,8 @@ W = "0x" + "a" * 40
 ENABLE_MS = 2000
 
 
-def leader_fill(i, ts, start):
-    return c.LeaderFill(leader_fill_id=f"astra-p1b-{i}", leader_wallet=W, coin="ETH", side="BUY", price=1000.0, size=1.0,
+def leader_fill(i, ts, start, size=1.0):
+    return c.LeaderFill(leader_fill_id=f"astra-p1b-{i}", leader_wallet=W, coin="ETH", side="BUY", price=1000.0, size=size,
                         timestamp_ms=ts, source="POLL", ws_received_ms=0,
                         raw={"dir": "Open Long", "startPosition": str(start)})
 
@@ -43,33 +51,52 @@ class AstraP1bEnableBoundary(unittest.TestCase):
     def setUp(self):
         self.dedupe = dedupe_with_enable(Path(tempfile.mkdtemp()))
 
-    def test_stale_collapse_does_not_merge_pre_enable_into_post_enable(self):
-        # 9 units before enable, 1 unit after: must not become one post-enable fill of 10
+    def _plan(self, batch):
+        stub = type("Stub", (), {})()
+        stub.dedupe, stub.cfg, stub.ledger = self.dedupe, _Cfg(), _Ledger()
+        stub.intent_builder = None
+        stub._already_handled = lambda _f: False
+        return c.LiveCopyCore._plan_batch(stub, batch)
+
+    # --- stale collapse ---------------------------------------------------------------------------------------------
+    def test_stale_collapse_nine_pre_enable_plus_one_post_enable(self):
         fills = [leader_fill(i, 1000 + 100 * i, i) for i in range(9)] + [leader_fill(9, 2500, 9)]
         out = collapse(fills, self.dedupe.pre_enable)
+        self.assertTrue(out, "collapse returned nothing")
         post = [f for f in out if int(f.timestamp_ms) >= ENABLE_MS]
-        self.assertTrue(all(abs(f.size) <= 1.0 + 1e-9 for f in post),
-                        f"post-enable fill carries pre-enable quantity: {[(f.size, f.timestamp_ms) for f in out]}")
+        self.assertEqual(sum(abs(f.size) for f in post), 1.0, f"post-enable quantity must be exactly 1: {[(f.size, f.timestamp_ms) for f in out]}")
+        self.assertEqual(sum(abs(f.size) for f in out), 10.0, "no quantity may be lost or invented")
 
-    def test_plan_batch_does_not_merge_across_enable_boundary(self):
+    def test_stale_collapse_exact_boundary(self):
+        # ts == enable - 1 is pre-enable, ts == enable is eligible: they must stay separate
+        fills = [leader_fill(0, ENABLE_MS - 1, 0), leader_fill(1, ENABLE_MS, 1)]
+        out = collapse(fills, self.dedupe.pre_enable)
+        self.assertTrue(out, "collapse returned nothing")
+        at_boundary = [f for f in out if int(f.timestamp_ms) == ENABLE_MS]
+        self.assertEqual(sum(abs(f.size) for f in at_boundary), 1.0, f"ts == enable must be eligible alone: {[(f.size, f.timestamp_ms) for f in out]}")
+        self.assertEqual(sum(abs(f.size) for f in out), 2.0)
+
+    # --- ordinary merge (_plan_batch) -------------------------------------------------------------------------------
+    def test_plan_batch_nine_pre_enable_plus_one_post_enable(self):
         batch = [leader_fill(i, 1000 + 100 * i, i) for i in range(9)] + [leader_fill(9, 2500, 9)]
-        stub = type("Stub", (), {})()
-        stub.dedupe, stub.cfg, stub.ledger = self.dedupe, _Cfg(), _Ledger()
-        stub.intent_builder = None
-        stub._already_handled = lambda _f: False
-        planned = c.LiveCopyCore._plan_batch(stub, batch)
+        planned = self._plan(batch)
+        self.assertTrue(planned, "_plan_batch returned nothing")
         post = [f for f in planned if int(f.timestamp_ms) >= ENABLE_MS]
-        self.assertTrue(all(abs(f.size) <= 1.0 + 1e-9 for f in post),
-                        f"_plan_batch merged pre-enable quantity into a post-enable fill: {[(f.size, f.timestamp_ms) for f in planned]}")
+        self.assertEqual(sum(abs(f.size) for f in post), 1.0, f"post-enable quantity must be exactly 1: {[(f.size, f.timestamp_ms) for f in planned]}")
+        self.assertEqual(sum(abs(f.size) for f in planned), 10.0)
 
+    def test_plan_batch_exact_boundary(self):
+        # ts == enable - 1 (pre-enable) and ts == enable (eligible) must not merge into one copy
+        planned = self._plan([leader_fill(0, ENABLE_MS - 1, 0), leader_fill(1, ENABLE_MS, 1)])
+        self.assertTrue(planned, "_plan_batch returned nothing")
+        at_boundary = [f for f in planned if int(f.timestamp_ms) == ENABLE_MS]
+        self.assertEqual(sum(abs(f.size) for f in at_boundary), 1.0, f"ts == enable must be eligible alone: {[(f.size, f.timestamp_ms) for f in planned]}")
+        self.assertEqual(sum(abs(f.size) for f in planned), 2.0)
+
+    # --- control ----------------------------------------------------------------------------------------------------
     def test_control_post_enable_only_quantity_still_merges(self):
-        # control: three consecutive post-enable units with no pre-enable history still merge into one copy
-        stub = type("Stub", (), {})()
-        stub.dedupe, stub.cfg, stub.ledger = self.dedupe, _Cfg(), _Ledger()
-        stub.intent_builder = None
-        stub._already_handled = lambda _f: False
-        batch = [leader_fill(i, 2100 + 100 * i, i) for i in range(3)]
-        planned = c.LiveCopyCore._plan_batch(stub, batch)
+        # three consecutive post-enable units with no pre-enable history still merge into one copy, in both paths
+        planned = self._plan([leader_fill(i, 2100 + 100 * i, i) for i in range(3)])
         self.assertEqual(len(planned), 1, "post-enable-only consecutive fills should merge into one copy")
         self.assertAlmostEqual(planned[0].size, 3.0)
         out = collapse([leader_fill(i, 2100 + 100 * i, i) for i in range(3)], self.dedupe.pre_enable)

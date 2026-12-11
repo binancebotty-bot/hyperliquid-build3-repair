@@ -15190,6 +15190,9 @@ class LiveCopyCore:
             log_error("hot_config_reload", exc)
             raise  # D2: a failed settings read is an engine fault; never continue on stale config
         if getattr(self, "dedupe", None) is not None:
+            # INVARIANT: hermes-gpt-control docs/invariants line 21. Astra P1(b) note: enable times are refreshed per cycle
+            # and may change between cycles. pre_enable is read per fill when a collapse or batch is built, so one call never
+            # merges a pre-enable fill with a post-enable one; a change between cycles moves the boundary for later batches.
             self.dedupe.set_enable_times({w: self.cfg.enabled_at_ms(w) for w in set(self.poll_wallets()) | set(self.wallets)})
         wallet_modes = self.cfg.wallet_mode_counts()
         master_enabled = self.cfg.master_real_orders_enabled
