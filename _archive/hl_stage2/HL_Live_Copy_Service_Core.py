@@ -15652,6 +15652,30 @@ def run_self_test() -> None:
         summary = core.run_cycle(use_source_csv=False, poll_live=False, poll_copy=True, reconcile_exchange=False)
         _check("copy account checkpoint survives service_state clobber", summary.copy_fills_deduped == 2 and summary.copy_fills_baselined == 0 and summary.copy_fills_unmatched == 0, str(summary))
 
+        # INVARIANT: hermes-gpt-control docs/invariants line 21 (per-leader ownership, any-age replay).
+        # Astra P1(a): a successful EMPTY follower poll must complete the baseline, so the first real own fill
+        # is booked rather than swallowed as a historical baseline fill.
+        class FakeEmptyCopyIngestor:
+            def poll_copy_account_fills(self, user_wallet: str, start_ms: int, end_ms: Optional[int] = None, **_k):
+                return ([], "COPY_ACCOUNT_POLLED")
+
+        class FakeOwnFillCopyIngestor:
+            def poll_copy_account_fills(self, user_wallet: str, start_ms: int, end_ms: Optional[int] = None, **_k):
+                return ([{"copy_fill_id": "astra-p1a-own-1", "coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01", "timestamp_ms": utc_now_ms()}], "COPY_ACCOUNT_POLLED")
+
+        atomic_write_json(SERVICE_STATE_FILE, {})
+        try:
+            CORE_RUNTIME_STATE_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        core = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = FakeEmptyCopyIngestor()
+        core.run_cycle(use_source_csv=False, poll_live=False, poll_copy=True, reconcile_exchange=False)
+        _check("astra P1a: empty follower poll completes the copy baseline", core.dedupe.copy_account_baseline_set is True)
+        core.copy_ingestor = FakeOwnFillCopyIngestor()
+        summary = core.run_cycle(use_source_csv=False, poll_live=False, poll_copy=True, reconcile_exchange=False)
+        _check("astra P1a: first own fill after an empty baseline is not baselined away", summary.copy_account_status != "COPY_ACCOUNT_BASELINED" and summary.copy_fills_baselined == 0, str(summary))
+
         # Per-wallet sleeve isolation.
         ledger = ManualLedger()
         audit = AuditLogWriter()
