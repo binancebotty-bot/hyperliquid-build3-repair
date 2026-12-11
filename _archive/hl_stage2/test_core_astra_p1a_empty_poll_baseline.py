@@ -3,6 +3,8 @@
 # any baseline must not complete it, and a restart after a HOT-poll baseline must keep it (exactly-once).
 # Runs under python 3.11:   py -3.11 -m unittest test_core_astra_p1a_empty_poll_baseline -v
 import os, tempfile, unittest
+from pathlib import Path
+from unittest import mock
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env", "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
                    "HL_LIVE_DISABLE_NETWORK_REFRESH": "1", "HL_LIVE_PREWARM_SYMBOL_META": "0", "HL_LIVE_PREWARM_SDK_CLIENT": "0"})
 import HL_Live_Copy_Service_Core as c
@@ -110,7 +112,14 @@ class AstraP1aRestartMatcher(unittest.TestCase):
         restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50)
         restarted.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertIn("astra-p1a-own-restart-1", restarted.matcher.matched_copy_fill_ids, "first own fill after restart must match")
-        self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-restart-1")), 1, "booked exactly once after the first restart")
+        rows = _live_fill_rows_for("astra-p1a-own-restart-1")
+        self.assertEqual(len(rows), 1, "booked exactly once after the first restart")
+        row = rows[0]  # attributable: the row names the intent and the leader fill it came from, with the copied quantity
+        self.assertEqual(row["intent_id"], "astra-p1a-intent-1")
+        self.assertEqual(row["leader_fill_id"], "astra-p1a-leader-1")
+        self.assertEqual(row["leader_wallet"], W)
+        self.assertEqual(row["side"], "BUY")
+        self.assertAlmostEqual(float(row["fill_size"]), 0.01, places=9, msg="booked quantity must equal the copy fill quantity")
 
         again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # second restart replays the same exchange fill
         again.intents_by_id = {intent.intent_id: intent}
@@ -154,6 +163,57 @@ class AstraP1aBoundedBaselineIds(unittest.TestCase):
         self.assertEqual(summary.copy_fills_deduped, 1, "a baseline id past the bound must be recognised after restart")
         self.assertEqual(summary.copy_fills_unmatched, 0, "and must not be booked as a new fill")
         self.assertEqual(summary.copy_fills_baselined, 0)
+
+
+class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
+    """Failed baseline checkpoint write, then a successful retry, then a restart: the first own fill is booked once."""
+    def setUp(self):
+        _fresh_state()
+
+    def test_failed_write_retry_restart_books_first_own_fill_once(self):
+        real_write = c.atomic_write_json
+        injected = {"left": 1, "armed": False}  # armed only around the baseline poll, not during construction
+
+        def flaky_write(path, payload, *a, **k):
+            if injected["armed"] and injected["left"] and Path(path) == Path(c.CORE_RUNTIME_STATE_FILE):
+                injected["left"] -= 1
+                raise OSError("injected write failure on the core runtime checkpoint")
+            return real_write(path, payload, *a, **k)
+
+        now = c.utc_now_ms()
+        leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-retry", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
+                              size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
+        intent = c.Intent(intent_id="astra-p1a-intent-retry", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s", position_id="p",
+                          position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
+                          reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
+
+        with mock.patch.object(c, "atomic_write_json", side_effect=flaky_write):
+            core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            core.copy_ingestor = EmptyPoll()
+            injected["armed"] = True
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)  # baseline completes in memory; its checkpoint write fails
+            except OSError:
+                pass
+            finally:
+                injected["armed"] = False
+            self.assertEqual(injected["left"], 0, "the injected failure must have happened")
+
+            core.copy_poll_once(c.CycleSummary(), hot=False)  # retry: the checkpoint is written this time
+            persisted = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
+            self.assertTrue(persisted.get("copy_account_baseline_set"), "after the retry the baseline must be durable on disk")
+
+            core.intents_by_id = {intent.intent_id: intent}  # the first own fill arrives after the retry
+            core.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50)
+            core.copy_poll_once(c.CycleSummary(), hot=False)
+
+            restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart after the retry
+            restarted.intents_by_id = {intent.intent_id: intent}
+            restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50)
+            restarted.copy_poll_once(c.CycleSummary(), hot=False)
+
+        self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-retry-1")), 1, "the first own fill is booked exactly once across failed write, retry and restart")
 
 
 if __name__ == "__main__":
