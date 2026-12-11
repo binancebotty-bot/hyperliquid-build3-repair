@@ -124,10 +124,10 @@ class FlipOpenHeldDurable(unittest.TestCase):
 
     def test_split_branch_holds_open_leg_before_close_is_sent(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
-        at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
+        at = src.index("if len(intents) > 1 and not is_pre_cutover:")
         hold = src.index("self._hold_flip_open_leg(intent, _pre_sign,", at)
         drop = src.index("intents = intents[:-1]", at)
-        send = src.index("for intent in intents:  # send in build order", at)
+        send = src.index("for intent in intents:  # flip openings are held durably before this loop", at)
         self.assertTrue(at < hold < drop < send, "flip open leg is not durably held before the close is sent")
 
 

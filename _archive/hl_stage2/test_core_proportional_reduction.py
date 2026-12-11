@@ -172,10 +172,11 @@ class ProportionalReductionRegression(unittest.TestCase):
         self.assertEqual(intents[1].copy_notional, 12.0)
         self.assertFalse(intents[1].reduce_only_intended)
 
-    def test_production_fill_handler_processes_and_sends_flip_intents_in_order(self):
+    def test_production_fill_handler_records_close_and_holds_open_before_send(self):
         builder = self.setup_builder(10.0)
         fill = c.LeaderFill("flip", W, "BTC", "SELL", 100.0, 6.0, c.utc_now_ms(), "TEST", 0,
                             {"startPosition": "4", "dir": "Open Short"})
+        self_test = self
         close_open = []
         sent = []
         class Builder:
@@ -195,6 +196,9 @@ class ProportionalReductionRegression(unittest.TestCase):
             def resting_entries_against(self, _fill): return []
             def cancel_resting_entries_against(self, _fill): return []
             def send_if_allowed(self, intent, _reason):
+                record = _json.loads(core._held_path.read_text(encoding="utf-8"))
+                self_test.assertEqual(len(record), 1)
+                self_test.assertEqual(record[0]["fill"]["leader_fill_id"], "flip:open")
                 sent.append(intent.reduce_only_intended)
                 return False, "BLOCKED_TEST"
         core = c.LiveCopyCore.__new__(c.LiveCopyCore)
@@ -225,8 +229,8 @@ class ProportionalReductionRegression(unittest.TestCase):
         core._deferred_lock = __import__("threading").Lock()  # held-entry lock: a refused close holds the opening leg
         core._held_path = __import__("pathlib").Path(__import__("tempfile").mkdtemp()) / "held.json"
         core._start_held_entry_thread = lambda: None
-        result = core._process_leader_fill_inner(fill, None, "")
-        self.assertEqual(close_open, [("persist", True), ("persist", False)])
+        core._process_leader_fill_inner(fill, None, "")
+        self.assertEqual(close_open, [("persist", True)])
         self.assertEqual(sent, [True])  # Astra P1: a refused close holds the opening leg, not sent
 
     def test_reversal_does_not_close_follower_more_than_leader_reduction(self):

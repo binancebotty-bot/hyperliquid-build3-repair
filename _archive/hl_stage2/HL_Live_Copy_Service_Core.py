@@ -14171,14 +14171,16 @@ class LiveCopyCore:
             with prof("send_lock:intent_build"):
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
-            if len(intents) > 1 and self._is_unreadable_truth_open(intent):
+            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
+            # A flip's opening leg waits for proven settlement of its own close, not send acceptance.
+            if len(intents) > 1 and not is_pre_cutover:
                 _pre = _parse_leader_start((fill.raw or {}).get("startPosition"))
                 _pre_sign = 1 if _pre > 0 else (-1 if _pre < 0 else 0)  # the leader's side before the flip
                 if not self._hold_flip_open_leg(intent, _pre_sign, intents[0].intent_id):  # durable BEFORE the close is sent and before the fill is confirmed
                     self._release_failed_flip_hold(fill.leader_fill_id, merged_ids, fill)
                     return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
-                intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
-            elif self._defer_unreadable_truth(fill, intent, merged_ids):
+                intents = intents[:-1]  # only the close enters the send loop; the held drainer owns the open
+            elif len(intents) == 1 and self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
             for _built in intents:
                 self.intents_by_id[_built.intent_id] = _built
@@ -14189,7 +14191,6 @@ class LiveCopyCore:
                     self.intents_by_id.pop(_iid, None)
             if summary is not None:
                 summary.leader_intents_written += 1
-            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
         # The audit rows are written AFTER the send lock is released (and still before any order can be sent): the
         # CSV append waits on the shared file lock, which a big audit read can hold for seconds, and held inside the
         # send lock that wait stopped every other worker from building its intent (replay throughput, run 6).
@@ -14203,17 +14204,8 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
-        # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. A flip's opening leg is sent only after its own close leg was accepted.
-        is_flip = len(intents) > 1
-        flip_close_sent = False  # Astra P1: a refused, raised, held or skipped close holds the opening leg durably
-        _pre_flip = _parse_leader_start((fill.raw or {}).get("startPosition")) if is_flip else 0.0
-        _pre_flip_sign = 1 if _pre_flip > 0 else (-1 if _pre_flip < 0 else 0)
-        for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
-            # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. The opening leg waits unless its own close was accepted.
-            if is_flip and intent is not intents[0] and not flip_close_sent:
-                self._hold_flip_open_leg(intent, _pre_flip_sign, intents[0].intent_id)  # fails closed with a CRITICAL row if not durable
-                continue
-            if _wallet_admission_holds_intent(admission, intent):
+        for intent in intents:  # flip openings are held durably before this loop
+            if not is_pre_cutover and _wallet_admission_holds_intent(admission, intent):
                 self._hold_wallet_admission(fill, admission)
                 self._hold_built_entry(fill, intent, admission)
                 if not result[0]:
@@ -14267,8 +14259,6 @@ class LiveCopyCore:
                         intent_id=intent.intent_id, coin=fill.coin, action="MANUAL_REVIEW_UNRECORDED_BLOCK",
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
-            if is_flip and intent is intents[0]:
-                flip_close_sent = bool(sent)  # INVARIANT: only a close the exchange accepted releases the opening leg
             result = (sent, send_status, intent)
         return result
 
@@ -14307,7 +14297,7 @@ class LiveCopyCore:
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
     def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0, close_intent_id: str = "") -> bool:
-        """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
+        """Flip opening leg deferred until its own close settles, kept as a durable held ENTRY on its own fill id.
         Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
         open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
         unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.

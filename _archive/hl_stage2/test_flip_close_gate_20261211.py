@@ -1,9 +1,12 @@
 """Astra P1 (PR #8, Reviewer A 7623026589): an ordinary flip must never submit the opening leg after its close leg
 failed, was refused, raised, or was held. The close is the only leg that may go first; the opening leg is held durably
-(never terminal-dropped) and waits for the close to settle. A successful close still lets the open go out in order.
+(never terminal-dropped) and waits for the close to settle. A settled, owned close releases the held open in order.
 Driven through the real replay caller (_process_leader_fill_inner) with the real DedupeStore and a fake wire.
 Run: python -m pytest -q -p no:cacheprovider test_flip_close_gate_20261211.py   (from _archive/hl_stage2)"""
-import os, tempfile, threading, unittest
+import csv, os, tempfile, threading, unittest
+from dataclasses import replace
+from unittest.mock import patch
+import _test_isolation  # noqa: F401 (network and test-data isolation)
 from pathlib import Path
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env", "HL_LIVE_SCOPE_SWEEP_THREAD": "0"})
 import json as _json, time as _time
@@ -100,17 +103,184 @@ class FlipCloseGate(unittest.TestCase):
         core._process_leader_fill_inner(fill, None, "")
         self.assertEqual(sent, [True], "the opening leg was sent after the close was audit-held")
 
-    def test_positive_control_successful_close_then_open(self):
-        core, fill, sent, _ = _flip_core("sent")
-        core._process_leader_fill_inner(fill, None, "")
-        self.assertEqual(sent, [True, False], "a successful close must still be followed by the opening leg")
+    def test_failed_durable_hold_never_confirms_or_sends_and_releases_for_replay(self):
+        with tempfile.TemporaryDirectory(prefix="flip_fail_") as tmp:
+            core, fill, sent, _ = _flip_core("sent")
+            core._held_path = Path(tmp) / "held.json"
+            core.dedupe = c.DedupeStore(state_dir=Path(tmp))
+            fill.raw["merged_fill_ids"] = ["merged-flip-gate"]
+            confirms = []
+            core.dedupe.confirm_leader = confirms.append
+            real_write = c.atomic_write_json
+
+            def fail_held(path, data):
+                if path == core._held_path:
+                    raise OSError("isolated disk-write failure")
+                return real_write(path, data)
+
+            with patch.object(c, "atomic_write_json", fail_held):
+                _, status, _ = core._process_leader_fill_inner(fill, None, "")
+            self.assertEqual(status, "FLIP_OPEN_NOT_DURABLE")
+            self.assertEqual(confirms, [])
+            self.assertEqual(sent, [])
+            self.assertFalse(core._held_path.exists())
+            self.assertTrue(core.dedupe.accept_leader(fill.leader_fill_id))
+            self.assertTrue(core.dedupe.accept_leader("merged-flip-gate"))
 
 
-if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(FlipCloseGate)
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    print(f"TOTAL={result.testsRun} FAILED={len(result.failures)+len(result.errors)}")
-    raise SystemExit(not result.wasSuccessful())
+class OrdinaryFlipSettlement(unittest.TestCase):
+    def _exercise(self, close_kind, directory):
+        root = Path(directory)
+        core, fill, _sent, _appended = _flip_core("sent")
+        core._held_path = root / "held.json"
+        core.dedupe = c.DedupeStore(state_dir=root)
+        ledger_path = root / "ledger.json"
+        ledger = c.ManualLedger(ledger_path)
+        ledger.sleeve(W, "BTC").update(signed_size=10.0, direction="LONG", position_id="p", opened_by_intent_id="i")
+        ledger.save(touched_sleeves=[(W, "BTC")])
+        core.ledger = ledger
+        builder = _pr.ProportionalReductionRegression().setup_builder(10)
+        builder.ledger = ledger
+        trace, legs = [], []
+        order_path, send_path = root / "order_intents.csv", root / "send_attempts.csv"
+        c.append_csv(send_path, c.SEND_ATTEMPT_FIELDS, {"intent_id": "unrelated"})
+        core.audit = c.AuditLogWriter()
+
+        def build(fill, reason=""):
+            legs[:] = builder.build_all(fill, reason)
+            return legs[:]
+
+        def held_on_disk():
+            if core._held_path.exists():
+                return _json.loads(core._held_path.read_text(encoding="utf-8"))
+            return []
+
+        confirm = core.dedupe.confirm_leader
+
+        def confirm_with_snapshot(fid):
+            trace.append(("confirm", fid, held_on_disk()))
+            return confirm(fid)
+
+        def book(led, intent, fid, size):
+            led.apply_copy_fill(intent, {"copy_fill_id": fid, "side": "SELL", "size": size, "price": 100})
+
+        def close_sender(intent, reason):
+            if not intent.reduce_only_intended:
+                trace.append(("premature-open", intent.intent_id))
+                return True, "SENT"
+            trace.append(("close", intent.intent_id, held_on_disk()))
+            response = {"status": "ok", "response": {"data": {"statuses": [{close_kind: {"oid": 101}}]}}}
+            sent, status, _oid, _error = c.SenderGateway._parse_hl_response(response)
+            size = intent.copy_size
+            ledger.reserve_close(intent.sleeve_id, intent.intent_id, size, ledger.wallet_coin_position(W, "BTC"))
+            if close_kind == "filled":
+                # Fake exchange producer: it supplies the exact half-quantity separately from the boolean parser.
+                # Keep the unfilled remainder under the same close ID; production ID-transfer lineage is out of scope.
+                book(ledger, intent, "owned-close-partial", size / 2)
+            return sent, status
+
+        core.intent_builder.build_all = build
+        core.dedupe.confirm_leader = confirm_with_snapshot
+        core.sender.send_if_allowed = close_sender
+        with patch.object(c, "ORDER_INTENTS_CSV", order_path), patch.object(c, "RECONCILIATION_CSV", root / "recon.csv"):
+            core._process_leader_fill_inner(fill, None, "")
+            close, opening = legs
+            self.assertGreater(close.copy_size, 0)
+            self.assertEqual(close.copy_size, 10)
+            self.assertEqual(opening.copy_side, "SELL")
+            expected = (opening.intent_id, opening.fill.leader_fill_id, W, "BTC", "SELL")
+            # All interaction traces are collected before asserting. Red proves both custody and premature open.
+            snapshots = [x[2] for x in trace if x[0] in {"confirm", "close"}]
+            actual = []
+            for rows in snapshots:
+                entries = []
+                for row in rows:
+                    i, f = row["intent"], row["fill"]
+                    entries.append((i["intent_id"], f["leader_fill_id"], f["leader_wallet"], f["coin"],
+                                    i["copy_side"], i["notes"]))
+                actual.append(entries)
+            issues = []
+            if [x[0] for x in trace] != ["confirm", "close"]:
+                issues.append(f"open-before-settlement or wrong order: {[(x[0], x[1]) for x in trace]}")
+            if len(actual) != 2 or any(len(rows) != 1 or rows[0][:5] != expected
+                                       or "lifecycle=ENTRY;" not in rows[0][5]
+                                       or f"flip_close={close.intent_id};" not in rows[0][5]
+                                       or "pre_flip_sign=1;" not in rows[0][5] for rows in actual):
+                issues.append(f"not in durable custody at confirm/close: {actual}")
+            self.assertFalse(issues, "; ".join(issues))
+
+            def fresh_holder():
+                h, calls, terminal, _alerts = _held.make_holder(core._held_path)
+                h.ledger = c.ManualLedger(ledger_path)
+                h.audit = c.AuditLogWriter()
+                h._send_attempts_path = send_path
+                h.intents_by_id = {}
+                def rebuild(f, _reason=""):
+                    return replace(opening, intent_id="rebuilt-opening", fill=f, copy_size=2.0,
+                                   copy_notional=200.0, decision="ENTRY_ALLOWED", reason="ENTRY",
+                                   notes="lifecycle=ENTRY")
+                h.intent_builder.build = rebuild
+                def send(intent, _reason):
+                    with order_path.open(newline="", encoding="utf-8") as fh:
+                        durable = [row for row in csv.DictReader(fh) if row["intent_id"] == intent.intent_id]
+                    trace.append(("opening-send", durable, h.intents_by_id.get(intent.intent_id) == intent))
+                    calls.append(intent)
+                    c.append_csv(send_path, c.SEND_ATTEMPT_FIELDS, {"intent_id": intent.intent_id})
+                    return True, "SENT"
+                h.sender.send_if_allowed = send
+                return h, calls, terminal, h._load_held_entries()
+
+            h, calls, terminal, restored = fresh_holder()
+            self.assertEqual(restored, 1)
+            self.assertIn(close.intent_id, h.ledger._close_reserved())
+            remainder = close.copy_size if close_kind == "resting" else close.copy_size / 2
+            self.assertEqual(h.ledger.wallet_coin_position(W, "BTC"), remainder)
+            for _ in range(2):
+                h._retry_held_entries()
+            self.assertEqual(calls, [])
+            self.assertEqual(terminal, [])
+            self.assertEqual(held_on_disk()[0]["intent"]["intent_id"], opening.intent_id)
+
+            foreign_wallet = "0x" + "b" * 40
+            other = replace(close, intent_id="foreign-close", fill=replace(close.fill, leader_wallet=foreign_wallet),
+                            sleeve_id=h.ledger.sleeve_id(foreign_wallet, "BTC"))
+            h.ledger.sleeve(foreign_wallet, "BTC").update(signed_size=1.0, direction="LONG")
+            h.ledger.save(touched_sleeves=[(foreign_wallet, "BTC")])
+            self.assertEqual(h.ledger.reserve_close(other.sleeve_id, other.intent_id, 1, 1), 1)
+            book(h.ledger, other, "foreign-close-fill", 1)
+            self.assertIn(other.intent_id, h.ledger._close_settled_records())
+            h._retry_held_entries()
+            self.assertEqual(calls, [])
+            self.assertEqual(held_on_disk()[0]["intent"]["intent_id"], opening.intent_id)
+
+            book(h.ledger, close, "owned-close-final", remainder)
+            h, calls, terminal, restored = fresh_holder()
+            self.assertEqual(restored, 1)
+            self.assertEqual(h.ledger.wallet_coin_position(W, "BTC"), 0)
+            self.assertNotIn(close.intent_id, h.ledger._close_reserved())
+            self.assertEqual(h.ledger._close_settled_records()[close.intent_id]["booked"], close.copy_size)
+            h._retry_held_entries()
+            h._retry_held_entries()
+            self.assertEqual([intent.intent_id for intent in calls], ["rebuilt-opening"])
+            opening_events = [e for e in trace if e[0] == "opening-send"]
+            self.assertEqual(len(opening_events), 1)
+            _, durable, registered = opening_events[0]
+            self.assertTrue(registered)
+            self.assertEqual(len(durable), 1)
+            row = durable[0]
+            self.assertEqual((row["leader_fill_id"], row["leader_wallet"], row["coin"], row["copy_side"], row["sleeve_id"]),
+                             (opening.fill.leader_fill_id, W, "BTC", "SELL", opening.sleeve_id))
+            self.assertEqual(terminal, [])
+            self.assertEqual(held_on_disk(), [])
+            h, calls, _terminal, restored = fresh_holder()
+            self.assertEqual(restored, 0)
+            h._retry_held_entries()
+            self.assertEqual(calls, [])
+
+    def test_resting_or_partially_filled_close_waits_for_own_durable_settlement(self):
+        for kind in ("resting", "filled"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="flip_settle_") as path:
+                self._exercise(kind, path)
 
 
 # Drainer (Dash PR #8 blocker 1): the re-sized held opening leg is on record and registered BEFORE it can be sent.
@@ -170,3 +340,7 @@ class FlipHeldOpenCustodyKept(unittest.TestCase):
         holder._retry_held_entries()
         self.assertEqual(calls, [], "a held flip open with send history was sent again")
         self.assertIn(held.intent_id, holder._held_entries, "a held flip open with send history lost its custody")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
