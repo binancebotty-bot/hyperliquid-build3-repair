@@ -243,6 +243,7 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
         cursor_before = c.copy_cursor_ms()
+        c.AuditLogWriter().append_order_intent(intent)  # persisted through the real writer before the crash
 
         with mock.patch.object(c, "atomic_write_json", side_effect=failing_write):
             core1 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
@@ -262,7 +263,7 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
             self.assertEqual(c.copy_cursor_ms(), cursor_before, "the copy cursor must be unchanged after the failed checkpoint")
 
             core2 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart from disk
-            core2.intents_by_id = {intent.intent_id: intent}  # the persisted intent (see the class note)
+            self.assertIn(intent.intent_id, core2.intents_by_id, "the restarted Core must reload the persisted intent from disk")
             core2.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
             summary = c.CycleSummary()
             core2.copy_poll_once(summary, hot=False)

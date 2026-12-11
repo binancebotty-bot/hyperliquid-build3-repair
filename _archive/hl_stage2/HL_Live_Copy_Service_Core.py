@@ -13194,7 +13194,9 @@ class LiveCopyCore:
         self._last_truth_refresh = 0.0
         self.state_writer = ServiceStateWriter()
         self.source_csv = source_csv or RAW_LEADER_FILLS_CSV
-        self.intents_by_id: Dict[str, Intent] = {}
+        # INVARIANT: hermes-gpt-control docs/invariants line 21. Attribution only: intents this engine placed are reloaded from disk
+        # so a fill after a restart can be attributed to them. Nothing is sent or re-sent by this load.
+        self.intents_by_id: Dict[str, Intent] = self._load_persisted_intents()
         self._entry_sends_blocked_reason: str = ""
         self._held_read_cursor: Dict[str, int] = {}  # leader read position while the saved cursor is held (key stop)
         self._copy_ingest_lock = threading.RLock()  # copy-fill ownership from the cycle and from limit withdrawals
@@ -14952,6 +14954,53 @@ class LiveCopyCore:
             return "SCOPE_SWEEP_PENDING" + (f": {last.get('status')}" if last and not last.get("ok") else "")
         return ""
 
+    def _load_persisted_intents(self) -> Dict[str, Intent]:
+        """INVARIANT: hermes-gpt-control docs/invariants line 21. Rebuild Intent records from ORDER_INTENTS_CSV for attribution
+        only. A row that does not parse is skipped, never guessed. No order is placed and nothing is re-sent here."""
+        out: Dict[str, Intent] = {}
+        for r in iter_audit_history(ORDER_INTENTS_CSV):
+            iid = str(r.get("intent_id") or "").strip()
+            fid = str(r.get("leader_fill_id") or "").strip()
+            if not iid or not fid:
+                continue
+            try:
+                ts = int(fnum(r.get("created_at_ms"), 0))
+                lf = LeaderFill(leader_fill_id=fid, leader_wallet=str(r.get("leader_wallet") or ""), coin=str(r.get("coin") or ""),
+                                side=str(r.get("leader_side") or ""), price=fnum(r.get("leader_price"), 0.0),
+                                size=fnum(r.get("leader_size"), 0.0), timestamp_ms=ts, source=str(r.get("source") or ""),
+                                ws_received_ms=0, raw={})
+                out[iid] = Intent(intent_id=iid, fill=lf, copy_side=str(r.get("copy_side") or ""),
+                                  copy_size=fnum(r.get("copy_size"), 0.0), copy_notional=fnum(r.get("copy_notional"), 0.0),
+                                  wallet_mode=str(r.get("wallet_mode") or ""), copy_mode=str(r.get("copy_mode") or ""),
+                                  decision=str(r.get("decision") or ""), reason=str(r.get("reason") or ""),
+                                  sleeve_id=str(r.get("sleeve_id") or ""), position_id=str(r.get("position_id") or ""),
+                                  position_direction_before=str(r.get("position_direction_before") or ""),
+                                  wallet_position_before=fnum(r.get("wallet_position_before"), 0.0),
+                                  coin_net_before=fnum(r.get("coin_net_before"), 0.0),
+                                  reduce_only_intended=bval(r.get("reduce_only_intended"), False),
+                                  reduce_only_sent_planned=bval(r.get("reduce_only_sent_planned"), False), created_at_ms=ts)
+            except Exception:
+                continue
+        return out
+
+    def _attribute_to_persisted_intents(self, copy_fills: List[Dict[str, Any]]) -> set:
+        """INVARIANT: hermes-gpt-control docs/invariants line 21. A fill that matches an intent this engine placed is booked
+        now, even inside the first baseline. Only fills at or after the earliest persisted intent are considered, so
+        historical fills never reach the matcher (which writes rows for what it sees)."""
+        done: set = set()
+        if not self.intents_by_id:
+            return done
+        floor = min(int(i.created_at_ms or 0) for i in self.intents_by_id.values()) - 60_000
+        with self._send_lock, self._copy_ingest_lock:
+            for raw in copy_fills:
+                fid = CopyAccountIngestor.copy_fill_id(raw)
+                if int(fnum(raw.get("timestamp_ms", raw.get("time")), 0)) < floor:
+                    continue
+                if self.matcher.match_and_apply(raw, self.intents_by_id):
+                    self.dedupe.accept_copy(fid)
+                    done.add(fid)
+        return done
+
     def copy_poll_once(self, summary: Optional[CycleSummary] = None, hot: bool = False) -> Dict[str, Any]:
         """Read the follower's fills and give each new one to the ledger. hot=True (the copy thread, run 5): read back
         only COPY_POLL_HOT_OVERLAP_MS (the full POLL_OVERLAP_MS once a sweep interval), leave fills whose order the
@@ -15010,7 +15059,10 @@ class LiveCopyCore:
             summary.copy_account_status = "COPY_ACCOUNT_POLL_PARTIAL"
         elif copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
             baseline_just_set = True
-            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(copy_fills)
+            # INVARIANT: hermes-gpt-control docs/invariants line 21. Own fills are attributed first; only the rest is history.
+            attributed = self._attribute_to_persisted_intents(copy_fills)
+            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(
+                [r for r in copy_fills if CopyAccountIngestor.copy_fill_id(r) not in attributed])
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
         elif not hot:
