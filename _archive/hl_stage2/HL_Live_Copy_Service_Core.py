@@ -552,7 +552,9 @@ def _chain_sorted(group: List["LeaderFill"]) -> List["LeaderFill"]:
     return out
 
 
-def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optional[Any] = None) -> Tuple[List["LeaderFill"], List[Tuple["LeaderFill", str]]]:
+# INVARIANT: hermes-gpt-control docs/invariants line 21 (per-leader ownership, any-age replay).
+def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optional[Any] = None,
+                        pre_enable: Optional[Any] = None) -> Tuple[List["LeaderFill"], List[Tuple["LeaderFill", str]]]:
     """Catch-up after a long gap (engine off for hours or days): a leader's stale fills in one coin are copied as the
     NET change they made, not one by one. A run is consecutive stale POLL fills whose startPosition chain is unbroken
     (each starts where the last ended) and that never crosses zero; the run ends at a fill that ends flat. The run becomes
@@ -570,7 +572,10 @@ def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optiona
                 or (f.raw or {}).get("startPosition") in (None, "") or (handled is not None and handled(f))):
             keep.append(f)
         else:
-            groups.setdefault((normalise_wallet(f.leader_wallet), canonical_coin_key(f.coin)), []).append(f)
+            # INVARIANT: hermes-gpt-control docs/invariants line 21. Astra P1(b): pre-enable and post-enable quantity
+            # never share a run (9 pre-enable + 1 post-enable must not become one post-enable order of 10).
+            side_of_enable = bool(pre_enable(f.leader_wallet, f.timestamp_ms)) if pre_enable is not None else False
+            groups.setdefault((normalise_wallet(f.leader_wallet), canonical_coin_key(f.coin), side_of_enable), []).append(f)
     zero_rows: List[Tuple["LeaderFill", str]] = []
     out: List["LeaderFill"] = list(keep)
 
@@ -13400,7 +13405,10 @@ class LiveCopyCore:
             runs = groups.setdefault((f.leader_wallet, canonical_coin_key(f.coin)), [])
             proportional = self.cfg.copy_mode(f.leader_wallet) != "fixed"
             add = self.intent_builder._copy_notional(f.leader_wallet, f) if room > 0 else 0.0
-            if (runs and mergeable_fills(runs[-1][-1], f, proportional)
+            # INVARIANT: hermes-gpt-control docs/invariants line 21. Astra P1(b): no merge across the enable boundary.
+            same_enable_side = bool(runs) and (self.dedupe.pre_enable(runs[-1][-1].leader_wallet, runs[-1][-1].timestamp_ms)
+                                               == self.dedupe.pre_enable(f.leader_wallet, f.timestamp_ms))
+            if (runs and same_enable_side and mergeable_fills(runs[-1][-1], f, proportional)
                     and (room <= 0 or run_notional.get(id(runs[-1]), 0.0) + add <= room)):
                 runs[-1].append(f)
                 run_notional[id(runs[-1])] = run_notional.get(id(runs[-1]), 0.0) + add
@@ -15376,7 +15384,8 @@ class LiveCopyCore:
                 summary.poll_loop_status = str(state_for_age.get("last_leader_poll_status") or "POLL_DISABLED") if isinstance(state_for_age, dict) else "POLL_DISABLED"
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
             summary.leader_fills_seen = len(fills)
-            fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled)
+            # INVARIANT: hermes-gpt-control docs/invariants line 21. Astra P1(b): enable boundary passed to the collapse.
+            fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled, self.dedupe.pre_enable)
             for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
                 if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
                     self.dedupe.processed.add(_zf.leader_fill_id)  # pre-enable history: cursor only, no rows
@@ -15677,6 +15686,16 @@ def run_self_test() -> None:
         core.copy_ingestor = FakeOwnFillCopyIngestor()
         summary = core.run_cycle(use_source_csv=False, poll_live=False, poll_copy=True, reconcile_exchange=False)
         _check("astra P1a: first own fill after an empty baseline is not baselined away", summary.copy_account_status != "COPY_ACCOUNT_BASELINED" and summary.copy_fills_baselined == 0, str(summary))
+
+        # INVARIANT: hermes-gpt-control docs/invariants line 21. Astra P1(b): 9 pre-enable units plus 1 post-enable
+        # unit must not collapse into one post-enable fill of 10.
+        _p1b_fills = [LeaderFill(f"astra-p1b-{i}", wallet_a, "ETH", "BUY", 1000.0, 1.0, 1000 + 100 * i, "POLL", 0,
+                                 {"dir": "Open Long", "startPosition": str(i)}) for i in range(9)]
+        _p1b_fills.append(LeaderFill("astra-p1b-9", wallet_a, "ETH", "BUY", 1000.0, 1.0, 2500, "POLL", 0,
+                                     {"dir": "Open Long", "startPosition": "9"}))
+        _p1b_out, _p1b_zero = collapse_stale_runs(_p1b_fills, 10_000_000, None, lambda w, ts: int(ts) < 2000)
+        _check("astra P1b: no post-enable fill carries pre-enable quantity",
+               all(abs(f.size) <= 1.0 + 1e-9 for f in _p1b_out if int(f.timestamp_ms) >= 2000), str([(f.size, f.timestamp_ms) for f in _p1b_out]))
 
         # Per-wallet sleeve isolation.
         ledger = ManualLedger()
