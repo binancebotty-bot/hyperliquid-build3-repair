@@ -96,6 +96,7 @@ def test_unadmitted_fill_is_held_before_dedupe():
         # reach the dedupe/processing step itself, so the processed set must stay untouched.
         dedupe=SimpleNamespace(pre_enable=lambda *_args: False, processed=set()),
     )
+    engine._hold_legacy_identity = lambda item: core.LiveCopyCore._hold_legacy_identity(engine, item)
     sent, status, intent = core.LiveCopyCore._process_leader_fill_inner(engine, fill)
     assert (sent, status, intent) == (False, "WALLET_ADMISSION_HELD", None)
     assert held == ["SENDER_ALIAS_UNRESOLVED"]
