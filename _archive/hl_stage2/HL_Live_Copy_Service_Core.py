@@ -14981,6 +14981,9 @@ class LiveCopyCore:
             copy_fills = list(by_id.values())
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
+        # INVARIANT: hermes-gpt-control docs/invariants line 21. A page-capped read taken before any baseline must
+        # neither complete the baseline nor book, and must not move the cursor (review of 8b1f1177).
+        partial_unbaselined = copy_status == "COPY_ACCOUNT_POLL_PARTIAL" and not self.dedupe.copy_account_baseline_set
         copy_resume_ms = 0
         if copy_status == "COPY_ACCOUNT_POLL_PARTIAL":
             copy_status = "COPY_ACCOUNT_POLLED"
@@ -15000,7 +15003,13 @@ class LiveCopyCore:
                 log_error("xyz_position_state_update", exc)
         # INVARIANT: hermes-gpt-control docs/invariants line 21 (per-leader ownership, any-age replay).
         # Astra P1(a): a successful EMPTY poll also completes the baseline, so the first real own fill is booked.
-        if copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
+        # INVARIANT: hermes-gpt-control docs/invariants line 21 (review of 8b1f1177: partial read holds, baseline checkpoints first).
+        baseline_just_set = False
+        if partial_unbaselined:
+            copy_fills = []
+            summary.copy_account_status = "COPY_ACCOUNT_POLL_PARTIAL"
+        elif copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
+            baseline_just_set = True
             summary.copy_fills_baselined = self.dedupe.baseline_copy_account(copy_fills)
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
@@ -15071,6 +15080,8 @@ class LiveCopyCore:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
             next_cursor = min(copy_resume_ms or poll_end_ms, deferred_cursor_ms or poll_end_ms)
+            if partial_unbaselined:  # INVARIANT: hermes-gpt-control docs/invariants line 21 (hold cursor, re-read next time)
+                next_cursor = last_poll_ms
             refresh_interval_ms = int(float(os.getenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "5")) * 1000)
             last_snapshot_refresh_ms = int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0))
             snapshot_ms = 0
@@ -15110,6 +15121,12 @@ class LiveCopyCore:
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
+            if baseline_just_set:  # INVARIANT: hermes-gpt-control docs/invariants line 21 (baseline durable before the cursor moves, hot or not)
+                with RUNTIME_STATE_LOCK:
+                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
+                    state_update = state_update if isinstance(state_update, dict) else {}
+                    state_update.update(self.dedupe.export())
+                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
             if not hot:  # the in-cycle poll (no copy thread) also checkpoints the de-dup sets, as before
