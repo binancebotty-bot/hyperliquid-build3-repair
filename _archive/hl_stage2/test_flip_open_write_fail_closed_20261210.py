@@ -85,11 +85,11 @@ class FlipOpenWriteFailClosed(unittest.TestCase):
 
     def test_split_branch_returns_before_any_close_when_hold_fails(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
-        at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
+        at = src.index("if is_flip and not is_pre_cutover:")
         check = src.index("if not self._hold_flip_open_leg(intent, _pre_sign, intents[0].intent_id):", at)
         ret = src.index("return False, \"FLIP_OPEN_NOT_DURABLE\", intent", check)
         drop = src.index("intents = intents[:-1]", at)
-        send = src.index("for intent in intents:  # send in build order", at)
+        send = src.index("for intent in intents:  # eligible flip openings were already held durably", at)
         self.assertTrue(at < check < ret < drop < send,
                         "the close can be sent before the flip open's held record is confirmed on disk")
 

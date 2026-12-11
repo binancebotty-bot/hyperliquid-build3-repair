@@ -52,14 +52,14 @@ def open_intent_sized(fill):
 
 
 def make_holder(path, truth_reason="", sender_ok=True):
-    calls, terminals, alerts = [], [], []
+    calls, terminals, alerts, recorded = [], [], [], []
     holder = SimpleNamespace(
         _held_path=path, _deferred_lock=threading.Lock(), _deferred_thread=None,
         _send_attempts_path=TMP / "no_history.csv",
         ledger=SimpleNamespace(wallet_coin_position=lambda w, co: 0.0),  # close settled (sleeve flat)
         intent_builder=SimpleNamespace(build=lambda fill, reason="": open_intent_sized(fill)),
         cfg=SimpleNamespace(wallet_admission=lambda wallet: None),
-        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append((a, k))),
+        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append((a, k)), append_order_intent=lambda intent: recorded.append(intent.intent_id)),
         # exchange truth lives on the sender, as in production (LiveCopyCore reads it through self.sender)
         sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY")),
                                _persisted_exchange_positions=lambda: ({}, truth_reason)),
@@ -124,10 +124,10 @@ class FlipOpenHeldDurable(unittest.TestCase):
 
     def test_split_branch_holds_open_leg_before_close_is_sent(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
-        at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
+        at = src.index("if is_flip and not is_pre_cutover:")
         hold = src.index("self._hold_flip_open_leg(intent, _pre_sign,", at)
         drop = src.index("intents = intents[:-1]", at)
-        send = src.index("for intent in intents:  # send in build order", at)
+        send = src.index("for intent in intents:  # eligible flip openings were already held durably", at)
         self.assertTrue(at < hold < drop < send, "flip open leg is not durably held before the close is sent")
 
 

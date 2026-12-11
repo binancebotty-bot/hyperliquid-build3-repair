@@ -75,7 +75,7 @@ def make_holder(path, led, builder, truth_reason="", sender_ok=True):
         _held_path=path, _deferred_lock=threading.Lock(), _deferred_thread=None, _idem_lock=threading.Lock(),
         _idem_accepted=set(), _send_attempts_path=TMP / "no_history.csv", ledger=led, intent_builder=builder,
         cfg=SimpleNamespace(wallet_admission=lambda wallet: None), dedupe=dedupe,
-        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append(k)),
+        audit=SimpleNamespace(append_reconciliation=lambda *a, **k: alerts.append(k), append_order_intent=lambda intent: None),
         sender=SimpleNamespace(send_if_allowed=lambda intent, reason: (calls.append(intent) or (sender_ok, "SENT" if sender_ok else "NOT_READY")),
             _persisted_exchange_positions=lambda: ({}, truth_reason)),  # exchange truth lives on the sender, as in production
         _append_send_terminal=lambda *a, **k: None,
@@ -165,7 +165,7 @@ class FailedWriteClearsLatch(unittest.TestCase):
 
     def test_split_branch_releases_every_merged_fill_on_failure(self):
         src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8")
-        at = src.index("if len(intents) > 1 and self._is_unreadable_truth_open(intent):")
+        at = src.index("if is_flip and not is_pre_cutover:")
         body = src[at:src.index("intents = intents[:-1]", at)]
         self.assertIn("self._release_failed_flip_hold(", body, "failure path does not clear the dedupe latch")
         self.assertIn("merged_ids", body, "failure path releases only the parent fill, not the merged fills")

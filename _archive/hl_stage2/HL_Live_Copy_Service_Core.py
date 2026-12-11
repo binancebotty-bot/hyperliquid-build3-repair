@@ -14320,14 +14320,17 @@ class LiveCopyCore:
             with prof("send_lock:intent_build"):
                 intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
             intent = intents[-1]
-            if len(intents) > 1 and self._is_unreadable_truth_open(intent):
+            is_flip = len(intents) > 1
+            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
+            # Hold the opening leg before the close can go out, even when truth is currently readable.
+            if is_flip and not is_pre_cutover:
                 _pre = _parse_leader_start((fill.raw or {}).get("startPosition"))
                 _pre_sign = 1 if _pre > 0 else (-1 if _pre < 0 else 0)  # the leader's side before the flip
                 if not self._hold_flip_open_leg(intent, _pre_sign, intents[0].intent_id):  # durable BEFORE the close is sent and before the fill is confirmed
                     self._release_failed_flip_hold(fill.leader_fill_id, merged_ids, fill)
                     return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
-                intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
-            elif self._defer_unreadable_truth(fill, intent, merged_ids):
+                intents = intents[:-1]  # only the close enters the send loop; the held drainer owns the open
+            elif not is_flip and self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
             for _built in intents:
                 self.intents_by_id[_built.intent_id] = _built
@@ -14338,7 +14341,6 @@ class LiveCopyCore:
                     self.intents_by_id.pop(_iid, None)
             if summary is not None:
                 summary.leader_intents_written += 1
-            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
         # The audit rows are written AFTER the send lock is released (and still before any order can be sent): the
         # CSV append waits on the shared file lock, which a big audit read can hold for seconds, and held inside the
         # send lock that wait stopped every other worker from building its intent (replay throughput, run 6).
@@ -14352,8 +14354,8 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
-        for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
-            if _wallet_admission_holds_intent(admission, intent):
+        for intent in intents:  # eligible flip openings were already held durably
+            if not (is_flip and is_pre_cutover) and _wallet_admission_holds_intent(admission, intent):
                 self._hold_wallet_admission(fill, admission)
                 self._hold_built_entry(fill, intent, admission)
                 if not result[0]:
@@ -14445,7 +14447,7 @@ class LiveCopyCore:
                 and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
 
     def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0, close_intent_id: str = "") -> bool:
-        """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
+        """Flip opening leg awaiting close settlement, kept as a durable held ENTRY on its own fill id.
         Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
         open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
         unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.
@@ -14476,11 +14478,12 @@ class LiveCopyCore:
 
     def _persist_held_entries_strict(self, path: Optional[Path] = None) -> bool:
         """Like _persist_held_entries, but reports failure: True only when the held records are on disk."""
-        with self._deferred_lock:
-            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
         target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
         try:
-            atomic_write_json(target, records)
+            # Keep snapshots ordered with their writes; an older snapshot must not erase a recorded reopen identity.
+            with self._deferred_lock:
+                records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+                atomic_write_json(target, records)
             return True
         except Exception as exc:
             log_error("held_entries_persist_strict", exc)
@@ -14571,11 +14574,12 @@ class LiveCopyCore:
 
     def _persist_held_entries(self, path: Optional[Path] = None) -> None:
         """Write every held entry to disk. A failed write is loud and the in-memory entry stays held."""
-        with self._deferred_lock:
-            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
         target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
         try:
-            atomic_write_json(target, records)
+            # Keep snapshots ordered with their writes; an older snapshot must not erase a recorded reopen identity.
+            with self._deferred_lock:
+                records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+                atomic_write_json(target, records)
         except Exception as exc:
             log_error("held_entries_persist", exc)
 
@@ -14599,9 +14603,8 @@ class LiveCopyCore:
         return len(restored)
 
     def _retry_held_entries(self) -> None:
-        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. An intent
-        that already has a send row is closed out, never sent twice. It leaves memory and disk only after its outcome is
-        on record, so a crash mid-send leaves it on disk."""
+        """Re-offer held entries after admission. Persist the rebuilt identity before sending a held flip open, so
+        on restart its own attempt journal (not just the original held identity) prevents a duplicate send."""
         with self._deferred_lock:
             items = list(self.__dict__.get("_held_entries", {}).items())
         path = getattr(self, "_send_attempts_path", None) or SEND_ATTEMPTS_CSV
@@ -14614,6 +14617,11 @@ class LiveCopyCore:
                 _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
                 continue  # stays held: an unreadable history is never guessed clean
             if history:
+                # INVARIANT: BOSS_RULES_CHECKLIST closes sacred. A held flip opening leg with an earlier send row is never
+                # re-sent and never terminal-dropped: its outcome may be ambiguous, so it stays held and visible.
+                if self._FLIP_OPEN_NOTE in str(intent.notes or ""):
+                    self._alert_flip_open_held(intent_id, fill, "earlier send row exists; outcome not proven, kept held")
+                    continue
                 try:
                     self.audit.append_reconciliation(
                         "SEND_TERMINAL", "HELD_ENTRY_ALREADY_SENT", leader_wallet=fill.leader_wallet,
@@ -14633,11 +14641,61 @@ class LiveCopyCore:
                     due[intent_id] = time.monotonic() + max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_RETRY_INTERVAL_MS"), 5000.0)) / 1000.0
                 flip_open = self._FLIP_OPEN_NOTE in str(intent.notes or "")
                 if flip_open:
+                    identity_key = "flip_rebuilt_intent="
+                    bound_ids = [p[len(identity_key):] for p in str(intent.notes or "").split(";")
+                                 if p.startswith(identity_key)]
+                    if bound_ids and (len(bound_ids) != 1 or not bound_ids[0]):
+                        _log_held_error(f"{intent_id}:identity", "held_flip_open_identity", ValueError("invalid rebuilt intent identity"))
+                        continue
+                    if bound_ids:
+                        rebuilt_history = _intent_send_history(bound_ids[0], path)
+                        if rebuilt_history is None:
+                            _log_held_error(f"{bound_ids[0]}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
+                            continue
+                        if rebuilt_history:
+                            self._alert_flip_open_held(intent_id, fill, "rebuilt entry has an earlier send row; outcome not proven, kept held")
+                            continue
                     fresh = self._resize_flip_open(intent)
                     if fresh is None:
                         self._alert_flip_open_held(intent_id, fill, "waiting: close not settled, truth unreadable, fill stale, or live size zero")
                         continue  # never terminal: stays held in memory and on disk
-                    intent = fresh  # re-sized from live truth, never the zero recorded at hold time
+                    rebuilt_id = bound_ids[0] if bound_ids else fresh.intent_id
+                    if not rebuilt_id or ";" in rebuilt_id:
+                        _log_held_error(f"{intent_id}:identity", "held_flip_open_identity", ValueError("invalid rebuilt intent identity"))
+                        continue
+                    if not bound_ids:
+                        held_intent = replace(intent, notes=f"{intent.notes};{identity_key}{rebuilt_id};")
+                        prior = (fill, intent, _reason)
+                        bound = (fill, held_intent, _reason)
+                        held = self.__dict__["_held_entries"]
+                        with self._deferred_lock:
+                            if held.get(intent_id) != prior:
+                                continue
+                            held[intent_id] = bound
+                        if not self._persist_held_entries_strict():
+                            with self._deferred_lock:
+                                if held.get(intent_id) is bound:
+                                    held[intent_id] = prior
+                            self._alert_flip_open_held(intent_id, fill, "rebuilt intent identity not durable")
+                            continue
+                        # A pre-upgrade attempt may already have used the first rebuilt identity.
+                        rebuilt_history = _intent_send_history(rebuilt_id, path)
+                        if rebuilt_history is None:
+                            _log_held_error(f"{rebuilt_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
+                            continue
+                        if rebuilt_history:
+                            self._alert_flip_open_held(intent_id, fill, "rebuilt entry has an earlier send row; outcome not proven, kept held")
+                            continue
+                    # Sizing is always rebuilt from current truth; the journal identity is stable across retries.
+                    intent = replace(fresh, intent_id=rebuilt_id)
+                    # INVARIANT: the re-sized opening leg is on record (audit row + intent registry) before it can be sent,
+                    # so the matcher can attribute its own fill exactly once (Dash PR #8 blocker 1).
+                    try:
+                        self.__dict__.setdefault("intents_by_id", {})[intent.intent_id] = intent
+                        self.audit.append_order_intent(intent)
+                    except Exception as exc:
+                        _log_held_error(f"{intent_id}:record", "held_flip_open_record", exc)
+                        continue  # not on record: never sent, stays held
                 try:
                     sent, status = self.sender.send_if_allowed(intent, "")
                 except Exception as exc:
