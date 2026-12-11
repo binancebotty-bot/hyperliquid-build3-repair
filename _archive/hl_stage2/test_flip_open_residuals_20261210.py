@@ -134,6 +134,9 @@ class SettlementGatesReadiness(unittest.TestCase):
 class StaleZeroSizeIsResized(unittest.TestCase):
     def test_send_uses_live_size_not_the_recorded_zero(self):
         led, builder = world(0.0)
+        # Seed this case's own positive close proof instead of relying on another test's tombstone.
+        led.reserve_close("sleeve-resize", "close-intent", 1.0, 1.0)
+        led.settle_close("close-intent", booked=1.0)
         h, calls, _alerts = make_holder(TMP / "resize.json", led, builder)
         h._hold_flip_open_leg(blocked_open_intent(open_fill()), -1, "close-intent")
         h._retry_held_entries()

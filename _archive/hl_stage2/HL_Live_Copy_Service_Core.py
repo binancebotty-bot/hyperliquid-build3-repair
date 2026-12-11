@@ -35,6 +35,7 @@ import io
 import inspect
 import json
 import math
+from contextlib import nullcontext
 import os
 import re
 import queue
@@ -4628,7 +4629,8 @@ class ManualLedger:
         with self._lock:
             res = self._close_reserved()
             row = res.get(intent_id)
-            if not isinstance(row, dict) or remainder_id in res or abs(remainder_size) <= POSITION_EPSILON:
+            if (not isinstance(row, dict) or remainder_id in res or row.get("remainder_child")
+                    or remainder_id in self._close_settled_records() or abs(remainder_size) <= POSITION_EPSILON):
                 return 0.0
             unbooked = max(0.0, float(row["size"]) - float(row.get("booked", 0.0)))
             rem = min(abs(remainder_size), unbooked)
@@ -4639,8 +4641,11 @@ class ManualLedger:
                 return 0.0
             new_row = dict(row)
             new_row["size"] = round(float(row.get("booked", 0.0)) + filled_part, 10)
+            # This reservation-file commit is the authority for both sides of the transfer, not an ID suffix.
+            new_row.update(remainder_child=remainder_id, remainder_required=new_row["size"])
             remainder_row = {"sleeve": row.get("sleeve"), "size": rem, "booked": 0.0,
-                             "ts_ms": utc_now_ms(), "transferred": True}
+                             "ts_ms": utc_now_ms(), "transferred": True,
+                             "remainder_parent": intent_id, "remainder_required": rem}
             new_res = dict(res)
             new_res[intent_id] = new_row
             new_res[remainder_id] = remainder_row
@@ -4699,7 +4704,13 @@ class ManualLedger:
             if row["size"] - row["booked"] <= POSITION_EPSILON:
                 new_res.pop(intent_id, None)
                 new_settled = dict(self._close_settled_records())
-                new_settled[intent_id] = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
+                settled = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
+                if row.get("remainder_child") or row.get("remainder_parent"):
+                    # Retain the original required amount, even when final_size reduced the mutable reservation.
+                    for key in ("sleeve", "remainder_child", "remainder_parent", "remainder_required"):
+                        if key in row:
+                            settled[key] = row[key]
+                new_settled[intent_id] = settled
                 atomic_write_json(self._settled_path, new_settled)  # settlement record first: a reservation without one is never proof
             atomic_write_json(self._reserve_path, new_res)  # the commit point
             self._reserved = new_res
@@ -14503,22 +14514,44 @@ class LiveCopyCore:
             return False
         # Proof per closing intent: the flip's own close must be off the reservation book AND have a durable settlement
         # record from its own exchange answer. A missing reservation alone, or a sleeve that crossed the sign, is not proof.
-        close_id = ""
-        for part in str(intent.notes or "").split(";"):
-            if part.startswith("flip_close="):
-                close_id = part.split("=", 1)[1]
-        if not close_id:
+        close_ids = [part.split("=", 1)[1] for part in str(intent.notes or "").split(";")
+                     if part.startswith("flip_close=")]
+        if len(close_ids) != 1 or not close_ids[0]:
             return False
+        close_id = close_ids[0]
+        remainder_id = f"{close_id}:remainder"
         try:
-            if close_id in self.ledger._close_reserved():
-                return False
-            if close_id not in self.ledger._close_settled_records():
-                return False  # no positive settlement record for this closing intent: fail closed
+            with getattr(self.ledger, "_lock", nullcontext()):
+                reservations = self.ledger._close_reserved()
+                if close_id in reservations or remainder_id in reservations:
+                    return False  # a settlement written before reservation removal is not yet release evidence
+                settlements = self.ledger._close_settled_records()
+                close = settlements.get(close_id)
+                if not isinstance(close, dict) or close.get("remainder_parent"):
+                    return False
+                booked = float(close.get("booked", 0.0))
+                if not math.isfinite(booked) or booked <= POSITION_EPSILON:
+                    return False
+                if close.get("remainder_child") or remainder_id in settlements:
+                    # A legacy suffix can reveal a transfer but cannot prove its ownership or original size.
+                    remainder = settlements.get(remainder_id)
+                    sleeve_id = ManualLedger.sleeve_id(intent.fill.leader_wallet, intent.fill.coin)
+                    if (close.get("remainder_child") != remainder_id
+                            or not isinstance(remainder, dict) or remainder.get("remainder_parent") != close_id
+                            or remainder.get("remainder_child") or close.get("sleeve") != sleeve_id
+                            or remainder.get("sleeve") != sleeve_id):
+                        return False
+                    for leg in (close, remainder):
+                        required = float(leg["remainder_required"])
+                        taken = float(leg["booked"])
+                        if (not math.isfinite(required) or not math.isfinite(taken) or required <= POSITION_EPSILON
+                                or taken <= POSITION_EPSILON or abs(taken - required) > POSITION_EPSILON):
+                            return False  # a cancelled or partially booked leg cannot be supplied by a foreign fill
+                sleeve = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)
+                return sleeve * pre <= POSITION_EPSILON
         except Exception as exc:
             log_error("flip_close_settled_reservations", exc)
             return False
-        sleeve = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)
-        return sleeve * pre <= POSITION_EPSILON
 
     def _flip_open_ready(self, intent: "Intent") -> bool:
         """Re-offer only when the fill is fresh (not a stale WS snapshot), exchange truth reads cleanly, and the close has
