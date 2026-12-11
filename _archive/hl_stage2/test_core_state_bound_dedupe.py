@@ -40,6 +40,12 @@ for i in range(N):
     dedupe.accept_leader("leader_fill_%d" % i)
 for i in range(N // 10):
     dedupe.accept_copy("copy_fill_%d" % i)
+# only durable ids are published: each id is confirmed and written before the export sees it
+for i in range(N):
+    dedupe.confirm_leader("leader_fill_%d" % i)
+for i in range(N // 10):
+    dedupe.confirm_copy("copy_fill_%d" % i)
+dedupe.flush_jsonl()
 
 t0 = time.process_time()
 exported = dedupe.export()

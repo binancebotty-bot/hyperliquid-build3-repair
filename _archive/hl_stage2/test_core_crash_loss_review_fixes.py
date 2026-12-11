@@ -34,37 +34,38 @@ class ExceptionAfterIntentWrite(unittest.TestCase):
         core._deferred = {}
         core._deferred_thread = threading.Thread(target=time.sleep, args=(60,), daemon=True)
         core._deferred_thread.start()
-        rows = []
-        def recording_append(kind, *a, **k):
-            if kind in ("SEND_TERMINAL", "REPLAY_DEFERRED"):
-                rows.append((kind, a[0] if a else ""))
+        recon = self.d / "reconciliation.csv"
+        attempts = self.d / "send_attempts.csv"
+        attempts.touch()  # an existing, empty attempt history: the pre-wire fault wrote no attempt row
+
+        def real_row_writer(kind, status, **kwargs):  # the same row shape as the audit writer, on disk
+            row = {k: "" for k in c.RECONCILIATION_FIELDS}
+            row.update({"created_at": c.utc_now_iso(), "created_at_ms": c.utc_now_ms(), "event": kind, "status": status})
+            row.update({k: ("" if v is None else str(v)) for k, v in kwargs.items() if k in c.RECONCILIATION_FIELDS})
+            c.append_csv(recon, c.RECONCILIATION_FIELDS, row)
+
         def boom(*a, **k):
             raise RuntimeError("boom after intent write")
         core.sender.send_if_allowed = boom
-        core.audit.append_reconciliation = recording_append
-        result = core._process_leader_fill_inner(fill, None, "")
-        self.assertEqual(result[1], "SEND_EXCEPTION", "the send step fails after the intent write and is handled, not raised")
-        self.assertIn(("SEND_TERMINAL", "BLOCKED_SEND_EXCEPTION"), rows,
-                      "a failed send after the intent write must leave a terminal row")
-        self.assertNotIn(("REPLAY_DEFERRED", "REPLAY_DEFERRED_PROCESS_EXCEPTION"), rows, "must not be deferred for re-offer")
-        self.assertIn(fill.leader_fill_id, core.dedupe.processed)
-        core.dedupe.flush_jsonl()
-        # a pre-attempt exception is not made durable in the dedupe store (reviewer B); the decision is on disk as a
-        # SEND_TERMINAL row, which the real startup guard reads back: the fill is never resent
-        orig_recon = c.RECONCILIATION_CSV
-        c.RECONCILIATION_CSV = self.d / "reconciliation.csv"
+        core.audit.append_reconciliation = real_row_writer
+        orig_recon, orig_att = c.RECONCILIATION_CSV, c.SEND_ATTEMPTS_CSV
+        c.RECONCILIATION_CSV, c.SEND_ATTEMPTS_CSV = recon, attempts
         try:
-            c.append_csv(c.RECONCILIATION_CSV, c.RECONCILIATION_FIELDS,
-                         {**{k: "" for k in c.RECONCILIATION_FIELDS}, "event": "SEND_TERMINAL",
-                          "status": "BLOCKED_SEND_EXCEPTION", "leader_fill_id": fill.leader_fill_id})
+            result = core._process_leader_fill_inner(fill, None, "")
+            self.assertEqual(result[1], "SEND_EXCEPTION", "the send step fails after the intent write and is handled, not raised")
+            rows = [(r.get("event"), r.get("status")) for r in c.iter_csv_rows(recon)]
+            self.assertIn(("SEND_TERMINAL", "BLOCKED_SEND_EXCEPTION"), rows, "a failed send after the intent write leaves a terminal row")
+            self.assertNotIn(("REPLAY_DEFERRED", "REPLAY_DEFERRED_PROCESS_EXCEPTION"), rows, "must not be deferred for re-offer")
+            self.assertIn(fill.leader_fill_id, core.dedupe.processed)
+            core.dedupe.flush_jsonl()
+            # a pre-wire fault is not a final disposition: it leaves the fill recoverable, and the restart sends it exactly once
             restarted = make_core(self.d, sent)
             restarted._idem_accepted = set()
             restarted._seed_idem_from_disk()
             restarted._process_leader_fill_inner(fill, None, "")
         finally:
-            c.RECONCILIATION_CSV = orig_recon
-        self.assertEqual(sent, [], "nothing sent: the terminal row blocks replay after restart")
-
+            c.RECONCILIATION_CSV, c.SEND_ATTEMPTS_CSV = orig_recon, orig_att
+        self.assertEqual(len(sent), 1, "a pre-wire fault is recoverable: exactly one send after restart")
 
 class ReleaseRules(unittest.TestCase):
     def setUp(self):

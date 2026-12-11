@@ -87,6 +87,7 @@ class LeaderIdPersistence(unittest.TestCase):
         st.accept_copy("cp1")
         st.accept_leader("p2")
         st.confirm_leader("p2")
+        st.flush_jsonl()  # published only once durable: p2 is written, p1 and cp1 are still undecided
         ex = st.export()
         self.assertEqual(ex["processed_leader_fill_ids"], ["p2"])
         self.assertEqual(ex["processed_copy_fill_ids"], [])
