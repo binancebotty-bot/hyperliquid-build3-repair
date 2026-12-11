@@ -4183,6 +4183,14 @@ class DedupeStore:
         self.wallet_enabled_ms: Dict[str, int] = {}  # explicit operator enable times from config (set_enable_times), not persisted here
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
         self._state_dir = Path(state_dir) if state_dir else None
+        self._legacy_quarantine_dir = self._state_dir / "legacy_leader_execution_quarantine" if self._state_dir else None
+        self._legacy_quarantined: set[str] = set()
+        if self._legacy_quarantine_dir:
+            try:
+                self._legacy_quarantined.update(p.stem for p in self._legacy_quarantine_dir.iterdir() if p.suffix == ".json")
+            except FileNotFoundError:
+                pass
+        self._legacy_quarantine_lock = threading.Lock()
         self._jsonl_new_leader: List[str] = []
         self._jsonl_new_copy: List[str] = []
         # accepted in memory but not yet durable: an id is only persisted once its work is on record (confirm_*), so a
@@ -4201,6 +4209,32 @@ class DedupeStore:
         self._jsonl_flush_failures: int = 0
         self._jsonl_lines: int = 0  # lines in the JSONL, tracked in memory: no file re-read per flush
         self._migrate_from_legacy_json(state)
+
+    def quarantine_legacy_execution(self, fill: "LeaderFill", key: str, legacy: str, ambiguous: bool) -> bool:
+        """Keep the exact observation for manual reconciliation before letting the poll cursor pass it."""
+        if not ambiguous and not self._legacy_quarantined:
+            return False
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        if digest in self._legacy_quarantined:
+            return True
+        if not ambiguous:
+            return False
+        if self._legacy_quarantine_dir is None:
+            raise OSError("legacy execution quarantine requires a durable state directory")
+        with self._legacy_quarantine_lock:
+            if digest not in self._legacy_quarantined:
+                atomic_write_json(self._legacy_quarantine_dir / (digest + ".json"), {
+                    "status": "LEGACY_LEADER_ID_REVIEW_REQUIRED",
+                    "leader_fill_id": key,
+                    "legacy_leader_fill_id": legacy,
+                    "leader_wallet": fill.leader_wallet,
+                    "coin": fill.coin,
+                    "timestamp_ms": fill.timestamp_ms,
+                    "source": fill.source,
+                    "raw": fill.raw,
+                })
+                self._legacy_quarantined.add(digest)
+        return True
 
     def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
         """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
@@ -11366,7 +11400,21 @@ def rotate_trace_file(path: Path, max_bytes: int, keep: int = 0) -> None:
 
 class LeaderFillIngestor:
     @staticmethod
+    def execution_key(wallet: str, raw: Dict[str, Any]) -> str:
+        # Hyperliquid tid is immutable per execution; hash and oid can each cover multiple executions.
+        tid = raw.get("tid")
+        digits = str(tid) if type(tid) in (int, str) else ""
+        if digits and digits.isascii() and digits.isdecimal():
+            return f"hl-execution:{normalise_wallet(wallet)}:{digits.lstrip('0') or '0'}"
+        return ""
+
+    @staticmethod
     def stable_leader_fill_id(wallet: str, raw: Dict[str, Any]) -> str:
+        return (LeaderFillIngestor.execution_key(wallet, raw)
+                or LeaderFillIngestor.legacy_leader_fill_id(wallet, raw))
+
+    @staticmethod
+    def legacy_leader_fill_id(wallet: str, raw: Dict[str, Any]) -> str:
         return str(raw.get("fill_id") or raw.get("hash") or raw.get("tid") or raw.get("oid") or stable_hash([
             wallet, raw.get("coin"), raw.get("side", raw.get("dir")), raw.get("px", raw.get("price")),
             raw.get("sz", raw.get("size")), raw.get("time", raw.get("timestamp_ms")), raw.get("startPosition", ""),
@@ -13291,6 +13339,8 @@ class LiveCopyCore:
         return int(hashlib.sha1(key).hexdigest()[:8], 16) % len(self._hot_queues)
 
     def _dispatch_fill(self, fill: LeaderFill) -> bool:
+        if self._hold_legacy_identity(fill):
+            return True  # accepted for reconciliation, never queued for execution
         # a fill already waiting is never queued again (run 4: the live feed and every backstop poll re-queued the
         # same unprocessed fills while the queue was long, which made it longer)
         key = self._guard_key(fill)
@@ -13407,11 +13457,25 @@ class LiveCopyCore:
         except Exception:
             return False
 
+    @staticmethod
+    def _distinct_execution_fills(fills: Iterable[LeaderFill]) -> List[LeaderFill]:
+        # Dedup observations before size aggregation; competing feeds can appear in the same cycle.
+        seen = set()
+        out = []
+        for fill in fills:
+            key = LeaderFillIngestor.execution_key(fill.leader_wallet, fill.raw or {})
+            if key and key == fill.leader_fill_id:
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(fill)
+        return out
+
     def _plan_batch(self, batch: List[LeaderFill]) -> List[LeaderFill]:
         """What one worker sends for the fills it took off its queue: already-handled fills dropped, a leader's
         consecutive same-direction fills in a coin merged into one copy, and closes of positions the engine holds
         sent first (an exit never waits behind entries); otherwise oldest first, each coin in its own order."""
-        fresh = [f for f in batch if not self._already_handled(f)]
+        fresh = self._distinct_execution_fills(f for f in batch if not self._already_handled(f))
         fresh.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
         groups: Dict[Tuple[str, str], List[List[LeaderFill]]] = {}
         run_notional: Dict[int, float] = {}
@@ -14071,6 +14135,45 @@ class LiveCopyCore:
         with self._send_lock:
             self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
 
+    def _hold_legacy_identity(self, fill: LeaderFill) -> bool:
+        raw = fill.raw or {}
+        key = LeaderFillIngestor.execution_key(fill.leader_wallet, raw)
+        if not key or key != str(fill.leader_fill_id):
+            return False
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            return False  # keep pre-enable history silent
+        legacy = LeaderFillIngestor.legacy_leader_fill_id(fill.leader_wallet, raw)
+        with self.dedupe._lock:
+            if key in self.dedupe.processed:
+                return False
+            processed = legacy in self.dedupe.processed
+        with self._idem_lock:
+            if key in self._idem_accepted:
+                return False
+            ambiguous = processed or legacy in self._idem_accepted
+        # An exact durable quarantine, not a cursor clamp, keeps this observation recoverable.
+        # Legacy IDs cannot prove which wallet/tid was handled. Never map them by guessing.
+        if not self.dedupe.quarantine_legacy_execution(fill, key, legacy, ambiguous):
+            return False
+        with self._idem_lock:
+            reported = self.__dict__.setdefault("_legacy_identity_reported", set())
+            first = key not in reported
+            if first:
+                reported.add(key)
+        if first:
+            try:
+                self.audit.append_reconciliation(
+                    "REPLAY_DEFERRED", "LEGACY_LEADER_ID_REVIEW_REQUIRED",
+                    leader_wallet=fill.leader_wallet, leader_fill_id=key, coin=fill.coin,
+                    action="MANUAL_REVIEW_LEGACY_EXECUTION_ID", engine_can_send="False",
+                    notes=f"legacy_leader_fill_id={legacy}; leader_fill_timestamp_ms={fill.timestamp_ms}",
+                )
+            except Exception:
+                with self._idem_lock:
+                    reported.discard(key)
+                raise
+        return True
+
     def _fill_already_handled(self, fill: LeaderFill) -> bool:
         """Processed, accepted, or in flight: such a fill must not cancel anything before it is rejected."""
         fid = str(fill.leader_fill_id)
@@ -14085,6 +14188,8 @@ class LiveCopyCore:
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
+        if self._hold_legacy_identity(fill):
+            return False, "LEGACY_LEADER_ID_REVIEW_REQUIRED", None
         admission = self.cfg.wallet_admission(fill.leader_wallet)
         self._admission_hold_logged.discard(self._guard_key(fill))
         if admission:
@@ -14139,8 +14244,7 @@ class LiveCopyCore:
         #   â€¢ same fill appearing twice in one WS message's fills array
         #   â€¢ concurrent threads racing to send the same fill
         # Uses a plain Lock (not RLock) so re-entrancy from the same thread is blocked.
-        # Guard key: exchange hash (leader_fill_id) is unique and stable; deterministic
-        # fallback covers edge cases where fill_id is absent.
+        # The shared ingest path supplies wallet + immutable execution tid where available.
         guard_key = self._guard_key(fill)
         with self._idem_lock:
             if guard_key in self._idem_accepted:
@@ -15396,6 +15500,8 @@ class LiveCopyCore:
                 summary.poll_loop_status = str(state_for_age.get("last_leader_poll_status") or "POLL_DISABLED") if isinstance(state_for_age, dict) else "POLL_DISABLED"
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
             summary.leader_fills_seen = len(fills)
+            # A quarantined fill is durably recoverable by exact identity; it cannot pin subsequent pages.
+            fills = self._distinct_execution_fills(f for f in fills if not self._hold_legacy_identity(f))
             fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled)
             for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
                 if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
