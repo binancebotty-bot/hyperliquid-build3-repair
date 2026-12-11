@@ -24,6 +24,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+# Liquidity floor (min_24h_notional_usd, default 10000) fails closed on unreadable volume. These tests
+# exercise other gates, so every coin reads as liquid here. The floor itself is covered by
+# test_core_liquidity_gate.py.
+class _LiquidEverything(dict):
+    def __init__(self):
+        super().__init__({'_': 1.0})
+    def get(self, key, default=None):
+        return 1e12
 RESULTS = []
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "d" * 40
@@ -116,7 +125,8 @@ print(json.dumps(calls))
                                      "HL_LIVE_AUDIT_DIR": str(Path(tempfile.mkdtemp()))}))
     check("N6_LEADER_FILLS_FROM_LEADER_NETWORK", isinstance(calls, list) and calls[0] == [M_INFO, "userFillsByTime"], str(calls))
     check("N6_FOLLOWER_FILLS_MIDS_AND_SNAPSHOT_FROM_FOLLOWER_NETWORK",
-          isinstance(calls, list) and calls[1:] == [[T_INFO, "userFillsByTime"], [T_INFO, "allMids"], [T_INFO, "clearinghouseState"]],
+          isinstance(calls, list) and all(u == T_INFO for u, _ in calls[1:])
+          and [t for _, t in calls[1:]][:3] == ["userFillsByTime", "allMids", "clearinghouseState"],
           str(calls))
 
     lock = "import sys, time, HL_Live_Copy_Service_Core as c; c.acquire_instance_lock(c.AUDIT_DIR); print('LOCKED', flush=True); time.sleep(float(sys.argv[1]))"
@@ -134,6 +144,40 @@ print(json.dumps(calls))
     check("N7_PARALLEL_ENGINES_ON_SEPARATE_STATE_RUN", other.returncode == 0 and "LOCKED" in other.stdout, other.stderr[-200:])
     check("N7_LOCK_RELEASED_WHEN_PROCESS_DIES", after.returncode == 0 and "LOCKED" in after.stdout, after.stderr[-200:])
 
+    path_probe = "import json, HL_Live_Copy_Service_Core as c; print(json.dumps(str(c._global_instance_lock_path())))"
+    program_data_a = str(Path(tempfile.mkdtemp(prefix="programdata_a_")))
+    program_data_b = str(Path(tempfile.mkdtemp(prefix="programdata_b_")))
+    first_env = {k: v for k, v in os.environ.items() if not k.startswith("HL_")}
+    first_env.update({"HL_LIVE_AUDIT_DIR": str(Path(tempfile.mkdtemp(prefix="global_a_"))),
+                      "HL_LIVE_ENV_FILE": "/nonexistent.env", "PROGRAMDATA": program_data_a,
+                      "HL_LIVE_GLOBAL_LOCK_FILE": str(Path(tempfile.mkdtemp(prefix="lock_a_")) / "engine.lock"),
+                      "LOCALAPPDATA": str(Path(tempfile.mkdtemp(prefix="user_a_")))})
+    second_env = {"PROGRAMDATA": program_data_b,
+                  "HL_LIVE_GLOBAL_LOCK_FILE": str(Path(tempfile.mkdtemp(prefix="lock_b_")) / "engine.lock"),
+                  "LOCALAPPDATA": str(Path(tempfile.mkdtemp(prefix="user_b_")))}
+    first_path = last_json(run_py(path_probe, first_env))
+    second_path = last_json(run_py(path_probe, second_env))
+    expected_lock_suffix = Path("HL_Live_Copy_Service_Core") / "engine-global.lock"
+    check("N7_GLOBAL_LOCK_PATH_MACHINE_PROGRAMDATA_SCOPE",
+          first_path == second_path and Path(first_path).parts[-2:] == expected_lock_suffix.parts,
+          str([first_path, second_path]))
+
+    global_lock = ("import sys, time, HL_Live_Copy_Service_Core as c; "
+                   "c._global_instance_lock_path = lambda: c.Path(sys.argv[2]); "
+                   "c.acquire_global_instance_lock(c.AUDIT_DIR); print('LOCKED', flush=True); time.sleep(float(sys.argv[1]))")
+    global_lock_path = str(Path(tempfile.mkdtemp(prefix="global_lock_")) / "engine.lock")
+    first_global = subprocess.Popen([sys.executable, "-c", global_lock, "30", global_lock_path], cwd=str(HERE), env=first_env,
+                                    stdout=subprocess.PIPE, text=True)
+    try:
+        first_global.stdout.readline()
+        second_global = run_py(global_lock, second_env, ["0", global_lock_path])
+    finally:
+        first_global.kill()
+        first_global.wait()
+    check("N7_GLOBAL_LOCK_SHARED_ACROSS_USERS",
+          second_global.returncode != 0 and "INSTANCE_ALREADY_RUNNING_GLOBAL" in second_global.stderr,
+          second_global.stderr[-200:])
+
     ui_probe = ("import HL_Copy_App_SSOT as u, json; print(json.dumps([u.LIVE_COPY_AUDIT_DIR.name, u.FOLLOWER_INFO_URL,"
                 " u.APP_PORT, u.LIVE_CONFIG_FILE == u.LIVE_COPY_CONFIG_FILE]))")
     ui_dir = Path(tempfile.mkdtemp(prefix="ui_")) / "state_testnet"
@@ -149,6 +193,15 @@ def global_controls_tests() -> None:
                        "HL_LIVE_ENV_FILE": str(tmp / "none.env"), "HL_FOLLOWER_DEXES": "xyz"})  # HIP-3 DEX in scope
     os.environ["HL_LIVE_CAP_SIZE_DOWN"] = "0"  # these tests pin the block-whole accounting; size-down has its own test file
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    _d = c.load_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})  # the stamp must name the on-disk snapshot (head d6fbd626)
+    _sid = str(_d.get("snapshot_id") or "harness-seed") if isinstance(_d, dict) else "harness-seed"
+    if not (isinstance(_d, dict) and _d.get("snapshot_id")):
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {**(_d if isinstance(_d, dict) else {}), "snapshot_id": _sid})
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": _sid}))
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
+    c.DAY_VOLUME_FETCHER = _LiquidEverything
     import HL_Copy_App_SSOT as ui
     from fastapi.testclient import TestClient
     ui.LIVE_COPY_CONFIG_FILE = c.LIVE_CONFIG_FILE
@@ -179,21 +232,23 @@ def global_controls_tests() -> None:
             mids["BTC"] = px
         c._FOLLOWER_MIDS.update(px={}, ms=0)
 
-    def config(**gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": gc, "wallets": {
+    def config(_armed=False, **gc):
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": _armed,
+                                                  "global_controls": {**({"send_mode": "ON"} if _armed else {}), **gc}, "wallets": {
             LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 
     seq = [0]
 
-    def fill(side="BUY", coin="BTC", price=100.0, size=1.0):
+    def fill(side="BUY", coin="BTC", price=100.0, size=1.0, start=None):
         seq[0] += 1
-        return c.LeaderFill(f"f{seq[0]}", LEADER, coin, side, price, size, c.utc_now_ms(), "TEST")
+        raw = {"startPosition": start} if start is not None else {}
+        return c.LeaderFill(f"f{seq[0]}", LEADER, coin, side, price, size, c.utc_now_ms(), "TEST", 0, raw)
 
-    def decide(gc, positions=(), side="BUY", coin="BTC", ledger=None, builder=None):
+    def decide(gc, positions=(), side="BUY", coin="BTC", ledger=None, builder=None, start=None):
         config(**gc)
         book["positions"] = list(positions)
         b = builder or c.IntentBuilder(c.ConfigManager(), ledger or c.ManualLedger(path=tmp / f"pos{seq[0]}.json"))
-        i = b.build(fill(side, coin))
+        i = b.build(fill(side, coin, start=start))
         return i.decision, i.reason
 
     eth = {"coin": "ETH", "szi": "5", "positionValue": "2000"}
@@ -211,6 +266,23 @@ def global_controls_tests() -> None:
     d = decide({"max_wallet_exposure_usd": 500})
     check("G3_WALLET_CAP_BLOCKS", d == ("SEND_BLOCKED_RISK", "max wallet exposure exceeded"), str(d))
     check("G4_BLOCKLIST_BLOCKS_ENTRY", decide({"symbol_blocklist": ["BTC"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_BLOCKED"))
+    # Symbol blocklist (Boss global control): a blocked symbol takes no new exposure; a close on it is never blocked
+    long_btc = [{"coin": "BTC", "szi": "6", "positionValue": "600"}]
+    check("G4_BLOCKLIST_BLOCKS_ADD", decide({"symbol_blocklist": ["BTC"]}, long_btc, side="BUY", start=6.0)[1] == "SYMBOL_BLOCKED",
+          str(decide({"symbol_blocklist": ["BTC"]}, long_btc, side="BUY", start=6.0)))
+    own_led = c.ManualLedger(path=tmp / "blocklist_close_led.json")
+    own_led.sleeve(LEADER, "BTC")["signed_size"] = 6.0   # we hold the leader's 6 long: a SELL is a close
+    own_led._recompute_net(own_led.data)
+    close_d = decide({"symbol_blocklist": ["BTC"]}, long_btc, side="SELL", ledger=own_led, start=6.0)
+    check("G4_BLOCKLIST_NEVER_BLOCKS_A_CLOSE", close_d[1] != "SYMBOL_BLOCKED" and close_d[0] != "SYMBOL_UNAVAILABLE", str(close_d))
+    # unreadable 24h volume: opens fail closed, a close still goes through
+    _seam = c.DAY_VOLUME_FETCHER
+    c.DAY_VOLUME_FETCHER = lambda: {}
+    add_unreadable = decide({}, long_btc, side="BUY", start=6.0)
+    close_unreadable = decide({}, long_btc, side="SELL", ledger=own_led, start=6.0)
+    c.DAY_VOLUME_FETCHER = _seam
+    check("G4_UNREADABLE_VOLUME_BLOCKS_ADD", add_unreadable[0] == "SYMBOL_UNAVAILABLE", str(add_unreadable))
+    check("G4_CLOSE_WITH_UNREADABLE_VOLUME_GOES_THROUGH", close_unreadable[0] != "SYMBOL_UNAVAILABLE", str(close_unreadable))
     check("G5_ALLOWLIST_BLOCKS_OTHERS", decide({"symbol_allowlist": ["ETH"]}) == ("SYMBOL_UNAVAILABLE", "SYMBOL_NOT_ALLOWED"))
     check("G5_ALLOWLISTED_PASSES", decide({"symbol_allowlist": ["ETH", "BTC"]})[0] == "ENTRY_ALLOWED")
     check("G6_MAX_ORDER_NOTIONAL_BLOCKS", decide({"max_order_notional_usd": 500}) == ("SEND_BLOCKED_RISK", "max order notional exceeded"))
@@ -232,7 +304,7 @@ def global_controls_tests() -> None:
     ledger.sleeve(LEADER, "BTC")["signed_size"] = 10.0
     d = decide({"symbol_blocklist": ["BTC"], "symbol_allowlist": ["ETH"], "max_total_live_exposure_usd": 1,
                 "max_asset_directional_exposure_usd": 1, "max_wallet_exposure_usd": 1, "max_order_notional_usd": 1},
-               side="SELL", ledger=ledger)
+               side="SELL", ledger=ledger, start="1.0")
     check("G9_CLOSE_NEVER_BLOCKED_BY_ENTRY_CONTROLS", d[0] == "EXIT_ALLOWED", str(d))
 
     config()
@@ -257,7 +329,7 @@ def global_controls_tests() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             self.calls.append({"coin": coin, "size": size, "px": px, "reduce_only": reduce_only})
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
                 {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
@@ -266,13 +338,19 @@ def global_controls_tests() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def send(gc, side="BUY", mid=93.0, sleeve=0.0):
-        config(**gc)
+        config(_armed=True, **gc)  # Triage C: sends need sending armed (send_mode ON); missing send_mode is OFF
         led = c.ManualLedger(path=tmp / f"send{seq[0]}.json")
         if sleeve:
             led.sleeve(LEADER, "BTC")["signed_size"] = sleeve
-        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side))
+            led._recompute_net(led.data)
+        previous_positions = list(book["positions"])
+        if side == "SELL" and sleeve:
+            book["positions"] = [{"coin": "BTC", "szi": str(sleeve),
+                                  "positionValue": str(abs(sleeve) * 100)}]
+        # a SELL with a sleeve is a close: the leader fill flattens the leader, so the start proves it
+        intent = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, start="1.0" if (side == "SELL" and sleeve) else None))
         fake = FakeExchange()
-        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), led)
         gw._resolve_coin = lambda coin: dict(resolved)
         gw._get_exchange_client = lambda *a, **k: fake
         gw._exchange_client_has_symbol = lambda *a, **k: True
@@ -287,6 +365,7 @@ def global_controls_tests() -> None:
         finally:
             c.HLAccount, c.HLExchange = saved
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
+            book["positions"] = previous_positions
         return status, fake.calls, intent
 
     status, calls, intent = send({"marketable_bps": 10})
@@ -296,12 +375,31 @@ def global_controls_tests() -> None:
     status, calls, _ = send({}, mid=0.0)
     check("G12_CROSS_NETWORK_NO_FOLLOWER_PRICE_NO_ORDER", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and not calls, status)
     status, calls, _ = send({"marketable_bps": 50, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
-    check("G13_CLOSE_DIFF_GUARD_BLOCKS_CLOSE_TOO_FAR_THROUGH_MID",
-          status == "SEND_NOT_ATTEMPTED_CLOSE_ADVERSE_DIFF" and not calls, f"{status} {calls}")
+    check("G13_CLOSE_DIFF_ALERT_DOES_NOT_BLOCK_CLOSE",
+          len(calls) == 1, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.2}, side="SELL", mid=100.0, sleeve=10.0)
-    check("G13_CLOSE_WITHIN_DIFF_SENT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is True, f"{status} {calls}")
+    # Triage C: checklist line 9 - closes are not reduce-only unless the exchange requires it; expectation was stale
+    check("G13_CLOSE_WITHIN_DIFF_SENT_NOT_REDUCE_ONLY", len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     status, calls, _ = send({"marketable_bps": 50}, side="SELL", mid=100.0, sleeve=10.0)
     check("G13_ZERO_CLOSE_DIFF_IS_OFF", len(calls) == 1, f"{status} {calls}")
+
+    # A positive threshold changes the engine alert, not close permission.
+    before_alerts = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                     if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    alert_status, alert_calls, _ = send({"marketable_bps": 50, "max_close_adverse_diff_pct": 0.2},
+                                        side="SELL", mid=100.0, sleeve=10.0)
+    alert_rows = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                  if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    no_alert_status, no_alert_calls, _ = send({"marketable_bps": 10, "max_close_adverse_diff_pct": 0.0},
+                                               side="SELL", mid=100.0, sleeve=10.0)
+    after_rows = [row for row in c.iter_csv_rows(c.RECONCILIATION_CSV)
+                  if row.get("event") == "CLOSE_PRICE_ALERT" and row.get("status") == "CLOSE_DIFF_VS_MID"]
+    check("G13_CLOSE_THRESHOLD_CHANGES_ALERT", len(alert_rows) > len(before_alerts)
+          and len(after_rows) == len(alert_rows)
+          and len(alert_calls) == 1 and len(no_alert_calls) == 1
+          and alert_status != "SEND_NOT_ATTEMPTED_RISK_BLOCKED"
+          and no_alert_status != "SEND_NOT_ATTEMPTED_RISK_BLOCKED",
+          f"alerts={len(alert_rows)}->{len(after_rows)} calls={len(alert_calls)}/{len(no_alert_calls)}")
 
     # ---- review fixes (PR #4 independent review) --------------------------------------------
     # R1: limits are checked at the follower price the order fills at, not the leader price
@@ -323,7 +421,7 @@ def global_controls_tests() -> None:
 
     # R2 (ENG-016): never net into inventory the engine does not own
     def armed(**gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": gc, "wallets": {
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON", **gc}, "wallets": {
             LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
     set_mid(100.0)
     armed()
@@ -338,7 +436,7 @@ def global_controls_tests() -> None:
     check("R2_UNREADABLE_POSITIONS_FAIL_CLOSED", i.decision == "SEND_BLOCKED_RISK" and "UNOWNED_INVENTORY" in i.reason, i.reason)
     led = c.ManualLedger(path=tmp / "r2d.json")
     led.sleeve(LEADER, "BTC")["signed_size"] = 10.0
-    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL"))
+    i = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", start="1.0"))
     check("R2_EXITS_NOT_GATED", i.decision == "EXIT_ALLOWED", i.reason)
     book["down"] = False
     book["positions"] = []
@@ -367,13 +465,17 @@ def global_controls_tests() -> None:
     check("R3_STALE_MIDS_COUNT_AS_NONE", c.follower_mid("BTC") == 0.0)
     book["positions"] = [{"coin": "BTC", "szi": "10", "positionValue": "990"}]
     status, calls, _ = send({"marketable_bps": 10}, side="SELL", mid=0.0, sleeve=10.0)
+    # Close crossing rule (commit 72167888: close_base_bps = max(marketable_bps + 1, HL_LIVE_CLOSE_OFFSET_BPS=50)):
+    # a SELL close from base 100 rests 50 bps through the book = 99.5. Stale expectation 98.9 (10 bps) removed.
     check("R3_EXIT_PRICED_FROM_OWN_POSITION_WHEN_NO_MID",
-          len(calls) == 1 and calls[0]["reduce_only"] is True and abs(calls[0]["px"] - 98.9) < 0.01, f"{status} {calls}")
+          len(calls) == 1 and calls[0]["reduce_only"] is False and abs(calls[0]["px"] - 99.5) < 0.01, f"{status} {calls}")
     book["positions"] = []
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     status, calls, _ = send({}, side="SELL", mid=0.0, sleeve=10.0)
-    check("R3_EXIT_WITH_NO_PRICE_AT_ALL_GOES_RED", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and not calls
-          and c.classify_integrity_severity("MANUAL_EXIT_RECOVERY_REQUIRED") == "RED", status)
+    # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price): an EXIT with
+    # no follower price at all is sent reduce-only at the leader's price and is never refused as unpriced.
+    check("R3_EXIT_WITH_NO_PRICE_AT_ALL_IS_SENT_AT_LEADER_PRICE", status != "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE"
+          and len(calls) == 1 and calls[0]["reduce_only"] is False, f"{status} {calls}")
     c.MIDS_FETCHER = mids_fetcher
 
     # F (OD-01, Boss ruling 2026-10-09): entries are priced from a FRESH follower-market mid on any network
@@ -397,7 +499,8 @@ def global_controls_tests() -> None:
         check("F3_STALE_MID_BLOCKS_ENTRY_DECISION", d[0] == "SEND_BLOCKED_RISK" and "no fresh follower" in d[1], str(d))
         c.MIDS_FETCHER = mids_fetcher
         status, calls, _ = send({"marketable_bps": 20}, side="SELL", mid=120.0, sleeve=10.0)
-        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.8) < 1e-9, f"{status} {calls}")
+        # Close crossing rule (commit 72167888): base 100, offset max(20 + 1, 50) = 50 bps -> 99.5. Stale expectation 99.8 removed.
+        check("F4_SAME_NETWORK_EXIT_UNCHANGED_LEADER_PRICE", len(calls) == 1 and abs(calls[0]["px"] - 99.5) < 1e-9, f"{status} {calls}")
     finally:
         c.LEADER_NETWORK = saved_leader
         c.MIDS_FETCHER = mids_fetcher

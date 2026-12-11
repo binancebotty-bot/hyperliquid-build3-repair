@@ -19,6 +19,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 tmp = Path(tempfile.mkdtemp(prefix="outlock_"))
+import json as _json, time as _time  # a live cycle always has a fresh validated follower stamp; seed one (fail-closed gate)
+with open(os.path.join(str(tmp), 'exchange_account_snapshot.json'), 'w') as _f:
+    _json.dump({'snapshot_id': 'snap-seed'}, _f)
+with open(os.path.join(str(tmp), 'copy_poll_state.json'), 'w') as _f:
+    _json.dump({'last_copy_poll_ms': int(_time.time() * 1000), 'last_exchange_snapshot_refresh_ms': int(_time.time() * 1000), 'last_exchange_snapshot_id': 'snap-seed'}, _f)
 os.environ.update({"HL_LIVE_AUDIT_DIR": str(tmp), "HL_LEADER_NETWORK": "testnet", "HL_FOLLOWER_NETWORK": "testnet",
                    "HL_LIVE_ENV_FILE": str(tmp / "none.env"), "HL_LIVE_SCOPE_SWEEP_THREAD": "0", "HL_LIVE_MOCK_SEND": "1"})
 import HL_Live_Copy_Service_Core as c
@@ -40,7 +45,7 @@ c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(EXP)
 c.LEADER_FETCHER = c.EXPOSURE_FETCHER
 c.atomic_write_json(c.LIVE_CONFIG_FILE, {
     "auto_send_enabled": False, "global_controls": {"min_notional": 1},
-    "wallets": {LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}}})
+    "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}}})
 core = c.LiveCopyCore(source_csv=tmp / "none.csv")
 core._hot_stop_event.set()
 for t in core._hot_threads:

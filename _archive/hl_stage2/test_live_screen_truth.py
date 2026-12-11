@@ -69,7 +69,7 @@ def main() -> None:
                                                          "pnlHistory": [[0, "0"], [1, "0"]]}]]
     ui._ACCOUNT_VALUE_CACHE.clear()
     cfg = c.load_json(c.LIVE_CONFIG_FILE, {})
-    cfg.update({"auto_send_enabled": True, "wallets": {"0x" + "d" * 40: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed"}}})
+    cfg.update({"auto_send_enabled": True, "global_controls": {**(cfg.get("global_controls") or {}), "send_mode": "ON"}, "wallets": {"0x" + "d" * 40: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed"}}})
     c.atomic_write_json(c.LIVE_CONFIG_FILE, cfg)
     summary = client.get("/api/live-audit-summary").json()
     fa = summary.get("follower_account") or {}
@@ -77,8 +77,8 @@ def main() -> None:
           and summary.get("follower_network") == "testnet", str(fa))
     check("L2_CARD_USES_IT", "const fa=lcAudit.follower_account||{}" in page and "Portfolio Value ('+String(lcAudit.follower_network" in page)
     check("L3_MASTER_SWITCH_REPORTED", summary.get("master_real_orders_enabled") is True, str(summary.get("master_real_orders_enabled")))
-    check("L3_PILL_FOLLOWS_MASTER_SWITCH", "const armed=lcAudit.master_real_orders_enabled===true" in page
-          and "APP DISABLED" not in page)
+    # L3_PILL_FOLLOWS_MASTER_SWITCH: retired (coordinator 12-08). It matched page source strings. The pill's
+    # behaviour is checked in a real headless browser by test_live_screen_pill_browser.py (5 cases).
 
     # ---- L4 ------------------------------------------------------------------------------------
     r = client.post("/api/manual-reconciliation/archive-ledger-row", json={"coin": "BTC"})
@@ -98,7 +98,7 @@ def main() -> None:
     check("L6_FOLLOWER_READS_USE_FOLLOWER_NETWORK", src.count("FOLLOWER_INFO_URL,") >= 3 and ui.FOLLOWER_INFO_URL.endswith("hyperliquid-testnet.xyz/info"))
     imports = "\n".join(l for l in src.splitlines() if re.match(r"\s*(import|from)\s", l))
     check("L6_NO_WALLETPROOF_ENGINE", not re.search(r"walletproof|wallet_proof|WALLET FINDER|wallet_finder", src, re.I)
-          and "HL_Live_Copy_Service" not in imports, imports[:300])
+          and not re.search(r"\bHL_Live_Copy_Service\b", imports), imports[:300])  # Triage C: legacy module only; the core is _Core
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")

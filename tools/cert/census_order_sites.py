@@ -9,10 +9,8 @@ import sys
 
 REPO = r"C:/Users/wigmore/hyperliquid-build3-repair"
 FILES = [
-    "_archive/hl_stage2/convergence_shadow.py",
     "_archive/hl_stage2/exchange_truth.py",
     "_archive/hl_stage2/HL_Copy_App_SSOT.py",
-    "_archive/hl_stage2/HL_Live_Copy_Service.py",
     "_archive/hl_stage2/HL_Live_Copy_Service_Core.py",
 ]
 

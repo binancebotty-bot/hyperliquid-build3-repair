@@ -54,4 +54,11 @@ note, led, _ = run({W: 0.0}, 0.0)
 check("NO_SLEEVE_CHANGES_NOTHING", not note and not led.closed)
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
-raise SystemExit(1 if failed else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if failed else 0)
+
+
+def test_recorded_checks_pass():
+    # pytest: the checks ran at import; any recorded FAIL is a test failure. Script mode keeps its exit code.
+    bad = [n for n, ok in R if not ok]
+    assert not bad, "failed checks: %s" % bad

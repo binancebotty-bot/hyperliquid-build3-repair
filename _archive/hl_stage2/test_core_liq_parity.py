@@ -51,6 +51,7 @@ def main() -> None:
                        "HL_LIVE_MOCK_SEND": "1", "HL_LIVE_LIQ_PARITY": "1", "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")
@@ -61,7 +62,7 @@ def main() -> None:
     c.LEADER_MIDS_FETCHER = c.MIDS_FETCHER
 
     def write_cfg(gc=None, auto=True):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": auto, "global_controls": gc or {},
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": auto, "global_controls": {"send_mode": "ON", **(gc or {})},
             "wallets": {A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}}})
 
     write_cfg()
@@ -81,7 +82,7 @@ def main() -> None:
                 raise RuntimeError("exchange refused update_leverage")
             return {"status": "ok"}
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK order() takes cloid=
             self.calls.append(("order", coin, is_buy, size, px, tif["limit"]["tif"], reduce_only))
             return {"status": "ok", "response": {"type": "order", "data": {"statuses": [
                 {"filled": {"totalSz": str(size), "avgPx": str(px), "oid": 1}}]}}}
@@ -136,6 +137,10 @@ def main() -> None:
     # margin mode refused by the exchange: an ENTRY must be refused (MARGIN_MODE_UNSET); a CLOSE still goes
     fake_bad = FakeExchange(raise_on_leverage=True)
     gb = gateway(fake_bad, c.ManualLedger(path=tmp / "l3.json"))
+    # TRIAGE 12-08: the close needs an owned sleeve and a readable exchange position to close. Without them the close is
+    # refused as CLOSE_AT_TARGET (flat), which is not a margin failure, so L3 never exercised the margin rule for closes.
+    gb.ledger.sleeve(A, "BTC")["signed_size"] = 1.0
+    gb._fresh_exchange_net = lambda coin: 1.0
     ent_ok, ent_status, _ = send_real(gb, mk_intent("ENTRY_ALLOWED", "ENTRY"))
     cl_ok, cl_status, _ = send_real(gb, mk_intent("EXIT_ALLOWED", "EXIT", "SELL", 1.0, 1.0))
     check("L3_MARGIN_MODE_FAILURE_BLOCKS_ENTRY_NOT_CLOSE",

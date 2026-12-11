@@ -46,14 +46,33 @@ first = opens["n"]
 for i in range(50):
     c.append_csv(p, F, {"a": i, "b": 2, "c": 3})
 check("H1_NO_HEADER_READ_AFTER_FIRST_APPEND", opens["n"] == first, "reads %d -> %d" % (first, opens["n"]))
+# A cached header must also avoid rescanning every prior CSV row just to check
+# whether the append boundary is safe.
+real_read_bytes = Path.read_bytes
+tail_reads = {"n": 0}
+
+
+def counting_read_bytes(path):
+    tail_reads["n"] += 1
+    return real_read_bytes(path)
+
+
+Path.read_bytes = counting_read_bytes
+try:
+    for i in range(5):
+        c.append_csv(p, F, {"a": i, "b": 2, "c": 3})
+finally:
+    Path.read_bytes = real_read_bytes
+check("H12_APPEND_DOES_NOT_READ_WHOLE_AUDIT_FILE", tail_reads["n"] == 0,
+      "whole-file reads %d" % tail_reads["n"])
 rows = list(real_reader(p.open(encoding="utf-8")))
-check("H2_ALL_ROWS_WRITTEN", len(rows) == 51 and rows[-1]["a"] == "49", str(len(rows)))
+check("H2_ALL_ROWS_WRITTEN", len(rows) == 56 and rows[-1]["a"] == "4", str(len(rows)))
 
 # new columns appended later: the header is migrated once, rows kept
 F2 = F + ["d"]
 c.append_csv(p, F2, {"a": 7, "d": 9})
 rows = list(real_reader(p.open(encoding="utf-8")))
-check("H3_NEW_COLUMN_MIGRATES_ONCE_ROWS_KEPT", len(rows) == 52 and rows[0]["d"] == "" and rows[-1]["d"] == "9", str(rows[-1]))
+check("H3_NEW_COLUMN_MIGRATES_ONCE_ROWS_KEPT", len(rows) == 57 and rows[0]["d"] == "" and rows[-1]["d"] == "9", str(rows[-1]))
 n0 = opens["n"]
 c.append_csv(p, F2, {"a": 8, "d": 10})
 check("H4_NO_READ_AFTER_MIGRATION", opens["n"] == n0)

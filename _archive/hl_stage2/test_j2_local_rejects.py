@@ -78,7 +78,7 @@ c._LEADER_MIDS.update(px=dict(MIDS), ms=c.utc_now_ms(), scope=[""])
 
 c.atomic_write_json(c.LIVE_CONFIG_FILE, {
     "auto_send_enabled": True,
-    "global_controls": {"symbol_blocklist": [], "min_notional": 1, "marketable_bps": 20},
+    "global_controls": {"send_mode": "ON", "symbol_blocklist": [], "min_notional": 1, "marketable_bps": 20},
     "wallets": {LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
 })
 
@@ -95,7 +95,8 @@ class FakeExchange:
         self.cancels = []
         self.replies = list(replies or [])
 
-    def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+    def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+        # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
         EXCHANGE_CALLS.append({
             "coin": coin, "is_buy": is_buy, "size": size, "px": px,
             "tif": (tif.get("limit") or {}).get("tif"), "reduce_only": reduce_only
@@ -203,8 +204,10 @@ gw1b = make_gateway(fake1b, ledger1b)
 intent1b = make_intent("EXIT", "SELL", 0.001, wallet_pos_before=1.0, coin_net_before=1.0, reduce_only_intended=True)
 ok1b, status1b, result1b, calls1b = send_via_send_real(gw1b, intent1b)
 
-check("J2_1D_SIZE_AT_STEP_PASSES_LOCAL", ok1b or (not ok1b and len(calls1b) > 0),
-      f"ok={ok1b}, status={status1b}, calls={calls1b} (exchange call expected)")
+# This wallet has a recorded owned sleeve; aggregate flatness does not veto its close.
+check("J2_1D_FLAT_NET_OWNED_CLOSE_IS_SENT", ok1b and len(calls1b) == 1
+      and abs(calls1b[0]["size"] - 0.001) < 1e-12 and not calls1b[0]["reduce_only"],
+      f"ok={ok1b}, status={status1b}, calls={calls1b}")
 
 
 # ============================================================================

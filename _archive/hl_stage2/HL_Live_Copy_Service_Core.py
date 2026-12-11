@@ -1,4 +1,4 @@
-﻿"""
+"""
 HL_Live_Copy_Service_Core.py
 
 Clean Hyperliquid live copy core for a small leader-wallet set.
@@ -14,7 +14,6 @@ Design contract:
   no send_attempt rows, leader_sends_attempted remains zero.
 - No live_positions.json and no would_send_orders.csv.
 
-This file is intentionally independent of the legacy HL_Live_Copy_Service.py flow.
 It is safe to compile and run --self-test without network or orders.
 """
 from __future__ import annotations
@@ -22,7 +21,10 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import contextlib
+import copy
 import csv
+import errno
 
 # Audit rows can hold fields over the 128 KB csv default (Q22 classifier, Q23 engine startup both died on it).
 csv.field_size_limit(2**31 - 1)
@@ -36,13 +38,18 @@ import math
 import os
 import re
 import queue
+try:  # keep-alive pool helpers; a missing module only means cold connections, never a failed start
+    import connection_warm
+except Exception:  # pragma: no cover
+    connection_warm = None
 import signal
 import sys
 import threading
 import time
 import traceback
 import tempfile
-from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING, InvalidOperation
 import collections
 from datetime import datetime, timezone
@@ -121,8 +128,48 @@ ENGINE_OUTPUT_DIR = BASE_DIR / "hl_copy_output"
 AUDIT_DIR = Path(os.getenv("HL_LIVE_AUDIT_DIR") or str(_NETWORK_AUDIT_DIR))
 APPEND_ONLY_DIR = AUDIT_DIR / "append_only"
 
-LIVE_CONFIG_FILE = AUDIT_DIR / "live_config.json"
+LIVE_CONFIG_FILE = Path(os.getenv("HL_LIVE_CONFIG_FILE") or str(BASE_DIR / "live_config.json"))
+# D4: config must survive the state folder. Migrate a legacy in-state config ONCE, never overwriting.
+if not LIVE_CONFIG_FILE.exists():
+    _legacy_config = AUDIT_DIR / "live_config.json"
+    if _legacy_config.exists() and _legacy_config.resolve() != LIVE_CONFIG_FILE.resolve():
+        try:
+            LIVE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LIVE_CONFIG_FILE.write_bytes(_legacy_config.read_bytes())
+        except Exception as _mig_exc:  # pragma: no cover - surfaced, never silent
+            print(f"WARNING: live_config migration failed: {_mig_exc}", file=sys.stderr)
 SERVICE_STATE_FILE = AUDIT_DIR / "live_service_state.json"
+_CYCLE_MS_RECENT: List[int] = []  # per-cycle wall time in ms, rolling; written as cycle_ms_* in the service state
+_CYCLE_STARTED_MONO = None  # set while a cycle runs; the heartbeat reads it
+_CYCLE_LAST_COMPLETED_MS = 0  # wall clock of the last completed cycle
+
+
+def _cycle_telemetry() -> Dict[str, Any]:
+    """Truthful in-progress and last-completed cycle telemetry for the heartbeat.
+
+    While a cycle runs its elapsed time is reported; a slow cycle is never presented as fast.
+    """
+    started = _CYCLE_STARTED_MONO
+    last_ms = _CYCLE_MS_RECENT[-1] if _CYCLE_MS_RECENT else 0
+    budget_ms = int(fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0) * 1000)
+    in_progress_ms = int(max(0.0, (time.monotonic() - started) * 1000)) if started is not None else 0
+    # a cycle that is STILL running past the budget is already over budget; reporting the previous fast cycle
+    # here would describe a slow engine as healthy
+    return {
+        "cycle_in_progress": started is not None,
+        "cycle_in_progress_ms": in_progress_ms,
+        "last_cycle_ms": last_ms,
+        "last_cycle_completed_at_ms": _CYCLE_LAST_COMPLETED_MS,
+        "cycle_over_budget": bool((last_ms and last_ms > budget_ms) or in_progress_ms > budget_ms),
+        "cycle_budget_ms": budget_ms,
+    }
+
+
+def _cycle_ms_stats(samples: List[int]) -> Dict[str, int]:
+    if not samples:
+        return {"cycle_ms_max": 0, "cycle_ms_p95": 0, "cycle_ms_samples": 0}
+    s = sorted(samples)
+    return {"cycle_ms_max": s[-1], "cycle_ms_p95": s[(95 * len(s) + 99) // 100 - 1], "cycle_ms_samples": len(s)}  # nearest rank
 CORE_RUNTIME_STATE_FILE = AUDIT_DIR / "clean_core_runtime_state.json"
 # the copy thread's cursor and lag record (run 5): a few KB, so each poll no longer re-reads and rewrites the
 # multi-MB runtime state (its de-dup sets) and holds the file lock that every audit append waits for
@@ -131,7 +178,8 @@ LIVE_WS_HEALTH_FILE = AUDIT_DIR / "live_ws_health.json"
 MANUAL_LIVE_POSITIONS_FILE = AUDIT_DIR / "manual_live_positions.json"
 EXCHANGE_ACCOUNT_SNAPSHOT_FILE = AUDIT_DIR / "exchange_account_snapshot.json"
 RESTING_ENTRY_ORDERS_FILE = AUDIT_DIR / "resting_entry_orders.json"  # missed-entry limits resting at the leader's price
-STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # reduce-only recovery closes resting, by sleeve
+STANDING_CLOSES_FILE = AUDIT_DIR / "standing_recovery_closes.json"  # recovery closes resting, by sleeve
+PENDING_CLOSE_FILE = AUDIT_DIR / "pending_close_balance.json"  # follower closes held below the minimum or lot size
 EXCHANGE_ACCOUNT_SNAPSHOT_APP_FILE = AUDIT_DIR / "exchange_account_snapshot_app.json"
 LIVE_INTEGRITY_STATUS_FILE = AUDIT_DIR / "live_integrity_status.json"
 ASSET_UNIVERSE_SNAPSHOT_FILE = AUDIT_DIR / "asset_universe_snapshot.json"
@@ -160,11 +208,6 @@ FORBIDDEN_WOULD_SEND_ORDERS_CSV = APPEND_ONLY_DIR / "would_send_orders.csv"
 HL_INFO_URL = NETWORKS["follower"]["info"]          # follower: meta, mids, copy fills, clearinghouseState
 HL_LEADER_INFO_URL = NETWORKS["leader"]["info"]     # leader fill polling only
 HL_WS_URL = os.getenv("HL_LIVE_WS_URL") or NETWORKS["leader"]["ws"]
-# Headroom monitor: counts this process's /info weight per host and writes alert events (alerts/headroom_events.jsonl).
-from headroom import HeadroomMonitor, CountingRequests, scan_foreign_ws  # noqa: E402
-HEADROOM = HeadroomMonitor(alerts_dir=AUDIT_DIR / "alerts")
-if requests is not None:
-    requests = CountingRequests(requests, HEADROOM, [HL_INFO_URL, HL_LEADER_INFO_URL])
 HL_EXCHANGE_URL = os.getenv("HL_LIVE_ORDER_ENDPOINT") or NETWORKS["follower"]["exchange"]
 # Real mainnet orders need the --confirm-mainnet-follower command-line flag (set only by main()); the order call
 # itself refuses otherwise, whoever imports this module.
@@ -172,6 +215,12 @@ MAINNET_ORDERS_CONFIRMED = False
 EXPOSURE_FETCHER = None  # test seam for follower exposure reads; production uses HTTP
 LEADER_FETCHER = None  # test seam for leader equity reads; production uses HTTP
 MIDS_FETCHER = None  # test seam for follower mid reads; production uses HTTP
+DAY_VOLUME_FETCHER = None  # test seam for 24h notional per coin (dict of coin -> USD); production reads metaAndAssetCtxs
+_DAY_NOTIONAL_CACHE: Dict[str, Any] = {"ms": 0, "vals": {}}
+_DAY_NOTIONAL_ALERT_LOCK = threading.Lock()
+_DAY_NOTIONAL_UNREADABLE_ALERTED: set[str] = set()
+DAY_NOTIONAL_TTL_MS = 3_600_000
+BOOK_SIDES_FETCHER = None  # test seam for the one-sided book guard's l2Book read; production uses HTTP
 USER_WALLET = os.getenv("HL_USER_WALLET", "").strip().lower()
 _FOLLOWER_MIDS: Dict[str, Any] = {"px": {}, "ms": 0}
 _FOLLOWER_MIDS_REFRESH_LOCK = threading.Lock()  # concurrent workers wait for one refresh instead of each fetching
@@ -196,24 +245,28 @@ _FOLLOWER_DEX_DROPPED: set = set()
 
 def _follower_dex_names() -> Optional[set]:
     """Names of the perp DEXes that exist on the FOLLOWER network (perpDexs), cached 5 min (30 s while unknown); None when
-    unknown or when a test fetcher is injected. A leader on another network trades markets ("io:...") whose DEX the
+    unknown. A leader on another network trades markets ("io:...") whose DEX the
     follower network does not have: reading its state fails every time, which failed every entry closed as
     "follower positions unavailable" (outage tests Q8-Q16: zero copies). The refresh never blocks a reader."""
-    if EXPOSURE_FETCHER is not None or MIDS_FETCHER is not None:
-        return None
+
     cache, now = _FOLLOWER_DEX_NAMES, utc_now_ms()
+    if EXPOSURE_FETCHER is not None:
+        return cache["names"]
     if now - cache["ms"] <= (300000 if cache["names"] is not None else 30000):
         return cache["names"]
     if not _FOLLOWER_DEX_LOCK.acquire(blocking=False):
         return cache["names"]
     try:
-        res = _XNET.list_perp_dexes(None, HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        res = _XNET.list_perp_dexes(fetcher=EXPOSURE_FETCHER or MIDS_FETCHER, info_url=HL_INFO_URL, timeout=HTTP_TIMEOUT_SEC)
         cache["ms"] = utc_now_ms()
         got = {str(d).strip().lower() for d in res.get("dexes", []) if str(d).strip()} if res.get("ok") else set()
-        if got:  # an empty answer (error body, throttled) is "unknown", never "no DEX exists": dropping every learned DEX would under-count exposure
+        if res.get("ok") and got:
             cache["names"] = got
+        else:
+            cache["names"] = None
     except Exception as exc:
         cache["ms"] = utc_now_ms()
+        cache["names"] = None
         log_error("follower_dex_names", exc)
     finally:
         _FOLLOWER_DEX_LOCK.release()
@@ -225,9 +278,11 @@ def follower_dex_scope() -> List[str]:
     HIP-3 DEX a leader has traded or the follower holds (learned), plus any named in HL_FOLLOWER_DEXES.
     Testnet lists hundreds of DEXes; reading all of them every few seconds cannot keep prices fresh,
     so the rest are covered by the slow full sweep, which adds any DEX the follower holds."""
+    known = _follower_dex_names()
+    if known is None:
+        return []
     names = {n.strip().lower() for n in str(os.getenv("HL_FOLLOWER_DEXES") or "").split(",") if n.strip()}
     learned = set(_LEARNED_DEXES)
-    known = _follower_dex_names()
     if known is not None:  # a learned DEX the follower network does not have cannot hold a position there: leave it out
         gone = {d for d in learned if d not in known and d not in names}
         for d in sorted(gone - _FOLLOWER_DEX_DROPPED):
@@ -235,6 +290,107 @@ def follower_dex_scope() -> List[str]:
             log_error("follower_dex_missing", RuntimeError(f"DEX '{d}' (from a leader market) does not exist on the follower network; not read"))
         learned -= gone
     return [""] + sorted(names | learned)
+
+
+# Symbol blocklist (Boss global control, header Global Controls). Saved list blocks opens and adds only; closes are
+# never blocked. Unset means no list. The 10k 24h volume filter is the testnet liquidity control, not this list.
+def effective_symbol_blocklist(gc: Any) -> List[str]:
+    gc = gc or {}
+    raw = gc.get("symbol_blocklist")
+    if raw is None:
+        raw = gc.get("block_symbols") if gc.get("block_symbols") is not None else gc.get("blocklist")
+    return [str(x).strip().upper() for x in raw] if isinstance(raw, list) else []
+
+
+DAY_NOTIONAL_STALE_MS = 3_900_000  # a cached 24h volume older than this reads as unreadable (opens fail closed)
+_DAY_NOTIONAL_LOCK = threading.Lock()
+_DAY_NOTIONAL_THREAD: Optional[threading.Thread] = None
+
+
+def _fetch_day_notional_vals() -> Dict[str, float]:
+    """One read of 24h notional per coin across the default and learned perp DEXes."""
+    if DAY_VOLUME_FETCHER is not None:
+        return DAY_VOLUME_FETCHER() or {}
+    vals: Dict[str, float] = {}
+    for dex in [""] + sorted(_LEARNED_DEXES):
+        try:
+            payload = {"type": "metaAndAssetCtxs"}
+            if dex:
+                payload["dex"] = dex
+            r = requests.post(HL_INFO_URL, json=payload, timeout=HTTP_TIMEOUT_SEC)
+            body = r.json() if r.status_code == 200 else None
+            if not isinstance(body, list) or len(body) != 2:
+                raise RuntimeError("metaAndAssetCtxs is not a 2-element list")
+            names = [str((u or {}).get("name", "")) for u in (body[0] or {}).get("universe", [])]
+            prefix = (dex + ":") if dex else ""
+            # Builder-dex universes already carry the dex prefix (live: "xyz:NVDA"); never double it.
+            vals.update({canonical_coin_key(n if ":" in n else prefix + n): fnum((ctx or {}).get("dayNtlVlm"), -1.0)
+                         for n, ctx in zip(names, body[1] or [])})
+        except Exception:
+            continue  # one unavailable DEX leaves only its own coins unreadable
+    return vals
+
+
+def _refresh_day_notional_once() -> None:
+    vals = _fetch_day_notional_vals()
+    if not vals:
+        return
+    with _DAY_NOTIONAL_LOCK:
+        _DAY_NOTIONAL_CACHE["ms"], _DAY_NOTIONAL_CACHE["vals"] = utc_now_ms(), vals
+    with _DAY_NOTIONAL_ALERT_LOCK:
+        for coin, value in vals.items():
+            try:
+                readable = value is not None and not (float(value) < 0)
+            except (TypeError, ValueError, OverflowError):
+                readable = False
+            if readable:
+                _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(canonical_coin_key(coin))
+
+
+def _day_notional_refresher() -> None:
+    while True:
+        try:
+            _refresh_day_notional_once()
+        except Exception:
+            pass  # keep the last good read; once it is older than DAY_NOTIONAL_STALE_MS, opens fail closed
+        time.sleep(DAY_NOTIONAL_TTL_MS / 1000.0)
+
+
+def _ensure_day_notional_refresher() -> None:
+    global _DAY_NOTIONAL_THREAD
+    with _DAY_NOTIONAL_LOCK:
+        if _DAY_NOTIONAL_THREAD is None or not _DAY_NOTIONAL_THREAD.is_alive():
+            _DAY_NOTIONAL_THREAD = threading.Thread(target=_day_notional_refresher, name="day-notional-refresher", daemon=True)
+            _DAY_NOTIONAL_THREAD.start()
+
+
+def day_notional_usd(coin: str) -> Optional[float]:
+    """24h notional (USD) of a follower perp (dayNtlVlm). Hot path: reads the cache only and never waits on the
+    network; a background thread refreshes the cache every DAY_NOTIONAL_TTL_MS. None when unreadable or stale:
+    the caller blocks opens (fail closed). The test seam DAY_VOLUME_FETCHER is read synchronously."""
+    key = canonical_coin_key(coin)
+    try:
+        if DAY_VOLUME_FETCHER is not None:
+            v = (DAY_VOLUME_FETCHER() or {}).get(key)
+            if v is None or float(v) < 0:
+                return None
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(key)
+            return float(v)
+        _ensure_day_notional_refresher()
+        with _DAY_NOTIONAL_LOCK:
+            ms = int(_DAY_NOTIONAL_CACHE.get("ms") or 0)
+            vals = _DAY_NOTIONAL_CACHE.get("vals") or {}
+        if not vals or utc_now_ms() - ms > DAY_NOTIONAL_STALE_MS:
+            return None
+        v = vals.get(key)
+        if v is None or float(v) < 0:
+            return None
+        with _DAY_NOTIONAL_ALERT_LOCK:
+            _DAY_NOTIONAL_UNREADABLE_ALERTED.discard(key)
+        return float(v)
+    except Exception:
+        return None
 
 
 def follower_mid(coin: str) -> float:
@@ -312,6 +468,11 @@ def leader_mid(coin: str, use_cached: bool = False) -> float:
     if not m["ms"] or now - m["ms"] > int(fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000):
         return 0.0
     return fnum(m["px"].get(text.upper()), 0.0)
+
+
+def close_diff_alert_bps(pct: float) -> float:
+    """Alert-only close-vs-mid threshold in bps: the UI percent when set (0.2% = 20 bps), else HL_LIVE_CLOSE_DIFF_ALERT_BPS (100)."""
+    return pct * 100.0 if pct > 0 else fnum(os.getenv("HL_LIVE_CLOSE_DIFF_ALERT_BPS"), 100.0)
 
 
 def missed_entry_decision(side: str, leader_px: float, market_px: float, follower_px: float,
@@ -506,6 +667,7 @@ DEFAULT_MARKETABLE_BPS = float(os.getenv("HL_LIVE_MARKETABLE_BPS", "25"))
 DEFAULT_SLIPPAGE_BPS = 20.0  # Global Controls slippage when unset: Boss's 0.2 % (2026-10-09)
 DEFAULT_MAX_CLOSE_ADVERSE_DIFF_PCT = float(os.getenv("HL_LIVE_MAX_CLOSE_ADVERSE_DIFF_PCT", "0.25"))
 HTTP_TIMEOUT_SEC = float(os.getenv("HL_LIVE_HTTP_TIMEOUT_SEC", "3"))
+_PROCESS_START_MS = int(time.time() * 1000)  # this process booted; a send started after this instant is not ours to judge
 POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_POLL_OVERLAP_MS", "300000"))
 # run 5: the copy poll runs on its own thread every second; each read goes back only this far (fills are de-duplicated
 # by id), and the full POLL_OVERLAP_MS window is re-read once a sweep interval as the backstop
@@ -607,6 +769,23 @@ def _lock_for(path: Path) -> "threading.RLock":
 
 _LOCK_DIAG_SEC = float(os.getenv("HL_LIVE_LOCK_DIAG_SEC", "0.15"))  # an audit append that waits longer than this logs who held the lock (0 = off)
 _LOCK_DIAG = {"last": 0.0, "n": 0}
+# Audit-append lock wait, path-specific (ruling 12-10). A close prepare waits at most _CLOSE_PREPARE_LOCK_WAIT_SEC and fails
+# closed (AUD-005: closes never wait long). Every other audit row waits up to HL_LIVE_AUDIT_LOCK_WAIT_SEC (default 2 s) so a row
+# is never lost behind another writer. Contention is logged once past the diagnostic threshold, then the wait continues.
+_CLOSE_PREPARE_LOCK_WAIT_SEC = 0.3
+_ORDINARY_LOCK_WAIT_SEC = float(os.getenv("HL_LIVE_AUDIT_LOCK_WAIT_SEC", "2.0"))
+_LOCK_BOUND_CTX = threading.local()
+
+
+@contextlib.contextmanager
+def close_prepare_lock_bound(enabled: bool = True):
+    """Within this block, audit appends on this thread use the close-prepare bound (fail closed, AUD-005)."""
+    prev = getattr(_LOCK_BOUND_CTX, "close", False)
+    _LOCK_BOUND_CTX.close = bool(enabled)
+    try:
+        yield
+    finally:
+        _LOCK_BOUND_CTX.close = prev
 
 
 def _note_lock_contention(path: Path, waited_sec: float) -> None:
@@ -692,7 +871,22 @@ LIVE_FILL_FIELDS = [
     "sleeve_id", "position_id", "coin", "side", "fill_price", "fill_size", "fill_notional",
     "fee", "source", "exchange_hash", "exchange_order_id", "ledger_action", "wallet_position_before",
     "wallet_position_after", "coin_net_after", "notes",
+    "leader_fill_timestamp_ms", "leader_ws_received_ms", "live_fill_written_ms", "leader_to_live_fill_ms",
 ]
+
+
+def leader_timing_columns(fill: Any, written_ms: int) -> Dict[str, Any]:
+    """Latency audit only: the leader fill's own timestamp and websocket receipt, and the lag to this live_fills row.
+    Blank (never a guessed value) when the fill has no leader timestamp. Never read for a decision."""
+    ts = int(fnum(getattr(fill, "timestamp_ms", 0), 0))
+    recv = int(fnum(getattr(fill, "ws_received_ms", 0), 0))
+    lag = int(written_ms) - ts if ts > 0 else ""
+    return {
+        "leader_fill_timestamp_ms": ts if ts > 0 else "",
+        "leader_ws_received_ms": recv if recv > 0 else "",
+        "live_fill_written_ms": int(written_ms),
+        "leader_to_live_fill_ms": lag,
+    }
 
 RECONCILIATION_FIELDS = [
     "created_at", "created_at_ms", "event", "status", "leader_wallet", "leader_fill_id", "intent_id",
@@ -719,6 +913,78 @@ def fnum(value: Any, default: float = 0.0) -> float:
         return out if math.isfinite(out) else default
     except Exception:
         return default
+
+
+_CLOSE_RECOVERY_KICK_LOCK = threading.Lock()
+STANDING_FILLS_ALERT_AFTER = 3   # unreadable fills after a confirmed cancel: CRITICAL alert from this attempt on
+STANDING_FILLS_RETRY_CAP = 12    # then retries stop (bounded); the row stays registered and the alert stays visible
+CLOSE_RECOVERY_MIN_INTERVAL_SEC = 30.0
+
+
+def _strict_size(value: Any) -> float:
+    """A finite, non-negative size from exchange evidence. Anything else raises, so it can never release a reservation
+    (fnum() would silently turn garbage into 0, which reads as 'no fill')."""
+    if value is None or isinstance(value, bool) or not str(value).strip():
+        raise RuntimeError("close order size evidence missing")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("close order size evidence not numeric") from exc
+    if not math.isfinite(out) or out < 0:
+        raise RuntimeError("close order size evidence not finite or negative")
+    return out
+
+
+def _leader_flat_proven(fill) -> bool:
+    """True only when the fill itself carries proof that the leader is flat after it."""
+    raw = fill.raw or {}
+    if raw.get("leader_flat") is True:
+        return True
+    after = raw.get("leader_position_after")
+    if after is None or isinstance(after, bool):
+        return False
+    try:
+        value = float(after)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(value) and abs(value) <= POSITION_EPSILON
+
+
+def _wallet_admission_holds_intent(admission: str, intent: "Intent") -> bool:
+    """An alias failure blocks entries, but cannot hold a reduce against this leader's owned sleeve."""
+    return bool(admission) and not (
+        intent.reduce_only_intended
+        and abs(intent.wallet_position_before) > POSITION_EPSILON
+    )
+
+
+def _order_cap_refusal(lifecycle: str, raw_cap: Any, wire_notional: float) -> str:
+    """Refusal reason for an ENTRY/ADD over the order cap, or "" when the send may go on.
+    0 (or unset) means the cap is off, as the app default says. A present value that cannot be read as a
+    finite non-negative number fails closed for ENTRY/ADD. Closes are never blocked here."""
+    if lifecycle not in {"ENTRY", "ADD"} or raw_cap is None:
+        return ""
+    if isinstance(raw_cap, bool):
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    try:
+        cap = float(raw_cap)
+    except (OverflowError, TypeError, ValueError):
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    if not math.isfinite(cap) or cap < 0:
+        return "MAX_ORDER_NOTIONAL_UNAVAILABLE"
+    if cap > 0 and wire_notional > cap + 1e-9:
+        return "MAX_ORDER_NOTIONAL_EXCEEDED_AT_WIRE"
+    return ""
+
+
+def _parse_leader_start(value: Any) -> float:
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else math.nan
+    except (OverflowError, TypeError, ValueError):
+        return math.nan
 
 
 def bval(value: Any, default: bool = False) -> bool:
@@ -765,6 +1031,15 @@ def classify_reject_category(error_text: str = "", exchange_response: Any = None
 
 def reject_category_from_text(text: str) -> str:
     return classify_reject_category(text, None)
+
+
+def send_block_needs_unclassified_terminal(send_status: str) -> bool:
+    """True when a send-allowed intent's block status has no terminal row of its own, so the catch-all must write one."""
+    own_terminal = {"ORDER_REJECTED", "ORDER_FILLED", "ORDER_RESTING", "ORDER_UNKNOWN", "EXCHANGE_ERROR",
+                    "MOCK_ORDER_SUPPRESSED", "PENDING_EXIT_GUARD_ACTIVE", "LIQ_PARITY_BLOCKED", "PENDING_CLOSE_DEFERRED"}
+    return (send_status not in own_terminal
+            and not send_status.startswith("OWNERSHIP_GATE_")
+            and not send_status.startswith("SEND_NOT_ATTEMPTED_"))
 
 
 def classify_send_lifecycle(intent: Any) -> str:
@@ -924,7 +1199,9 @@ def classify_operator_action(status: str, reject_category: str = "", lifecycle: 
     return "REVIEW_REQUIRED"
 
 
-def classify_integrity_severity(terminal_state: str) -> str:
+def classify_integrity_severity(terminal_state: str, severity: str = "") -> str:
+    if str(severity or "").upper() == "CRITICAL":
+        return "RED"
     state = str(terminal_state or "").upper()
     if not state or state in {"ORDER_REJECTED_TERMINAL", "EXCHANGE_ERROR_TERMINAL", "SEND_STATUS_UNKNOWN"}:
         return "RED"
@@ -934,9 +1211,11 @@ def classify_integrity_severity(terminal_state: str) -> str:
         return "AMBER"
     if state.startswith("MISSED_ENTRY") or state.startswith("MISSED_ADD"):
         return "AMBER"
-    if state in {"EXIT_RECOVERY_REQUIRED", "EXIT_RECOVERY_QUEUED", "EXIT_RECOVERY_ACTIVE", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
-        return "AMBER"
-    if state == "MANUAL_EXIT_RECOVERY_REQUIRED":
+    if state == "EXIT_RECOVERY_REQUIRED":
+        return "RED"
+    if state in {"EXIT_RECOVERY_QUEUED", "EXIT_RECOVERY_ACTIVE", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
+        return "RED" if str(severity or "").upper() == "CRITICAL" else "AMBER"
+    if state in {"MANUAL_EXIT_RECOVERY_REQUIRED", "MANUAL_REVIEW"}:
         return "RED"
     if state.startswith("CLOSE_"):
         return "RED"
@@ -957,16 +1236,92 @@ def send_terminal_state(status: str) -> str:
     return classify_terminal_state(status, "", "UNKNOWN_LIFECYCLE", True)
 
 
+def _defer_max_sec() -> float:
+    """Held fills: 0 (default) = hold until readable, never a terminal block; negative = no hold (tests only)."""
+    return fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)
+
+
+def _validated_truth_stale_reason() -> str:
+    """COPY_POLL_STALE unless the validated follower snapshot stamp is fresh. Same source as the cycle gate: the copy
+    poll stamp, falling back to the core runtime state when that key is absent. Missing or zero fails closed."""
+    copy_state = load_json(COPY_POLL_STATE_FILE, {})
+    core_state = load_json(CORE_RUNTIME_STATE_FILE, {})
+    raw = copy_state.get("last_exchange_snapshot_refresh_ms") if isinstance(copy_state, dict) else None
+    if raw is None and isinstance(core_state, dict):
+        raw = core_state.get("last_exchange_snapshot_refresh_ms")
+    stamp = int(fnum(raw, 0))
+    limit_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
+    if not stamp or utc_now_ms() - stamp > limit_ms:
+        return "COPY_POLL_STALE"
+    stamped_id = str(copy_state.get("last_exchange_snapshot_id") or "") if isinstance(copy_state, dict) else ""
+    disk = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
+    disk_id = str(disk.get("snapshot_id") or "") if isinstance(disk, dict) else ""
+    if not stamped_id:  # missing stamp id fails closed
+        return "COPY_POLL_STALE"
+    if stamped_id != disk_id:
+        # The engine writes the snapshot file and the stamp separately, so a replacement snapshot is briefly
+        # unstamped. Only a replacement that stays unstamped beyond the grace window is stale.
+        disk_ms = int(fnum(disk.get("created_at_ms") if isinstance(disk, dict) else None, 0))
+        grace_ms = int(os.getenv("HL_LIVE_SNAPSHOT_ID_GRACE_MS", "20000"))
+        age_ms = utc_now_ms() - disk_ms
+        if not disk_id or not disk_ms or age_ms > grace_ms or age_ms < -grace_ms:  # future-dated snapshot fails closed
+            return "COPY_POLL_STALE"
+    return ""
+
+
+def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0,
+                         enabled_at_ms: int = 0) -> int:
+    """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
+    age, so there is no catch-up clamp. With no cursor (never polled, or cleared), a wallet with an enable record
+    replays from its enable time (fills before enabling are never copied); a wallet without one backfills the window."""
+    if cursor_ms > 0:
+        return max(0, int(cursor_ms) - int(overlap_ms))
+    if int(enabled_at_ms or 0) > 0:
+        return max(0, int(enabled_at_ms) - int(first_overlap_ms))
+    return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
+
+
+def read_leader_poll_cursors(state: Any) -> Dict[str, int]:
+    """Per-wallet leader poll cursors from the runtime state. They are saved, so they survive a restart."""
+    raw = state.get("last_leader_poll_cursor_ms") if isinstance(state, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): int(fnum(v, 0)) for k, v in raw.items()}
+
+
+def persist_leader_poll_cursors(state_path: Path, cursor_updates: Dict[str, int], active_wallets: Iterable[str],
+                                poll_status: str, now_ms: int) -> None:
+    """Save the leader poll cursors (active wallets only) and the poll status, under the runtime state lock."""
+    with RUNTIME_STATE_LOCK:
+        _cs = load_json(state_path, {})
+        if not isinstance(_cs, dict):
+            _cs = {}
+        _active = {str(w).lower() for w in active_wallets}
+        _ec = _cs.get("last_leader_poll_cursor_ms")
+        _ec = {str(w).lower(): v for w, v in _ec.items() if str(w).lower() in _active} if isinstance(_ec, dict) else {}
+        if cursor_updates:
+            _ec.update(cursor_updates)
+        _cs["last_leader_poll_cursor_ms"] = _ec
+        _cs["last_leader_poll_status"] = poll_status
+        _cs["last_leader_poll_status_ms"] = now_ms
+        atomic_write_json(state_path, _cs)
+
+
+STALE_WS_SNAPSHOT_DEFERRED = "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR"
+
+
 def stale_snapshot_replay_reason(fill: "LeaderFill", core_started_at_ms: int = PROCESS_STARTED_AT_MS) -> str:
+    """Non-empty only for a stale WS snapshot copy. That copy is never a terminal drop: the same fill is in the
+    durable leader poll from the cursor and is processed there. Durable REBUILD/REPLAY fills are never stale."""
     source = str(getattr(fill, "source", "") or "").upper()
-    if not any(marker in source for marker in ("SNAPSHOT", "REPLAY", "REBUILD")):
+    if "SNAPSHOT" not in source:
         return ""
     raw = getattr(fill, "raw", {}) if isinstance(getattr(fill, "raw", {}), dict) else {}
     leader_ts = int(fnum(getattr(fill, "timestamp_ms", 0), 0))
     raw_created_at_ms = int(fnum(raw.get("created_at_ms"), 0))
     stale_before_ms = max(0, int(core_started_at_ms) - max(0, STALE_REPLAY_GRACE_MS))
     if any(ts > 0 and ts < stale_before_ms for ts in (leader_ts, raw_created_at_ms)):
-        return "STALE_WS_SNAPSHOT_IGNORED" if source == "WS_SNAPSHOT" else "STALE_REPLAY_IGNORED"
+        return STALE_WS_SNAPSHOT_DEFERRED
     return ""
 
 
@@ -1212,6 +1567,16 @@ def load_json(path: Path, default: Any) -> Any:
     return default
 
 
+def load_json_strict(path: Path, default: Any) -> Any:
+    """Load settings without hiding failures; only a missing file uses the default."""
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: {exc}") from exc
+
+
 _HEADER_OK: Dict[str, Tuple[Tuple[str, ...], int, int, int]] = {}  # path -> (columns checked, st_dev, st_ino, size after OUR last append): the header is read once per file, not per append
 
 
@@ -1373,34 +1738,74 @@ def audit_write_failure_count() -> int:
     return n
 
 
+_APPEND_STATE: Dict[str, Tuple[Tuple[int, int], int, bool]] = {}  # path -> (dev, ino), size, ends_inside_quote
+
+
+def _ends_inside_quote(path: Path) -> bool:
+    """Quote parity after the last framed boundary (or file start). One read per file per process, done on the first
+    append; later appends use the state kept by append_csv."""
+    raw = path.read_bytes()
+    tail = raw.rsplit(_RECOVERY_FRAME, 1)[-1]
+    return tail.count(b'"') % 2 == 1
+
+
+def _csv_tail_needs_boundary(path: Path) -> bool:
+    """True when the next record must be isolated: the last line is unterminated, or the file ends inside a quoted
+    field (a torn quoted multiline record that ends in LF would otherwise swallow the next row)."""
+    st = path.stat()
+    if st.st_size <= 0:
+        return False
+    key = str(path)
+    cached = _APPEND_STATE.get(key)
+    if cached and cached[0] == (st.st_dev, st.st_ino) and cached[1] == st.st_size:
+        inside = cached[2]
+    else:
+        inside = _ends_inside_quote(path)
+    with path.open("rb") as fh:
+        fh.seek(-1, os.SEEK_END)
+        last_byte = fh.read(1)
+    return inside or last_byte not in (b"\n", b"\r")
+
+
 def append_csv(path: Path, fieldnames: List[str], row: Dict[str, Any]) -> None:
-    ensure_csv_header(path, fieldnames)
     buf = io.StringIO()
     csv.DictWriter(buf, fieldnames=fieldnames).writerow({k: row.get(k, "") for k in fieldnames})
     lock = _lock_for(path)
     with prof("file_lock_wait"):
         _t0 = time.monotonic()
-        if _LOCK_DIAG_SEC <= 0:
-            lock.acquire()
-        elif not lock.acquire(timeout=_LOCK_DIAG_SEC):  # slow: say who holds it, then wait as before
-            _note_lock_contention(path, time.monotonic() - _t0)
-            lock.acquire()
+        # A close is never dropped on a short lock timeout (closes never blocked): it gets the full ordinary window and
+        # one retry window, each logged, before a loud TimeoutError. The 0.3 s fail-closed bound is retired.
+        wait_s = max(0.01, _ORDINARY_LOCK_WAIT_SEC)
+        if 0 < _LOCK_DIAG_SEC < wait_s:
+            if not lock.acquire(timeout=_LOCK_DIAG_SEC):
+                _note_lock_contention(path, time.monotonic() - _t0)  # logged once past the threshold; the wait continues
+                if not lock.acquire(timeout=max(0.01, wait_s - (time.monotonic() - _t0))):
+                    if not (getattr(_LOCK_BOUND_CTX, "close", False) and lock.acquire(timeout=wait_s)):
+                        raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
+        elif not lock.acquire(timeout=wait_s):
+            if not (getattr(_LOCK_BOUND_CTX, "close", False) and lock.acquire(timeout=wait_s)):
+                raise TimeoutError(f"audit append lock timed out for {path.name} after {wait_s:.3f}s")
     try:
-        if not path.exists() or path.stat().st_size <= 0:  # rotated away since the header check above
-            ensure_csv_header(path, fieldnames)
-        size_before = path.stat().st_size if path.exists() else 0
         try:
+            ensure_csv_header(path, fieldnames)
+            if not path.exists() or path.stat().st_size <= 0:  # rotated away since the header check above
+                ensure_csv_header(path, fieldnames)
             with prof(f"append:{path.name}"), path.open("a", newline="", encoding="utf-8") as f:
+                # The sentinel lets readers drop a failed logical record even inside a quoted multiline field.
+                if path.stat().st_size and _csv_tail_needs_boundary(path):
+                    boundary = "\n\x1eAUDIT_RECOVERY_BOUNDARY\x1e\n"
+                    if f.write(boundary) != len(boundary):
+                        raise OSError("short audit recovery boundary write")
                 written = f.write(buf.getvalue())
+                if written != len(buf.getvalue()):  # a short write stores fewer characters and does NOT raise
+                    raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} characters")
                 f.flush()
-            if written != len(buf.getvalue()):  # a short write stores fewer bytes and does NOT raise
-                raise OSError(f"short audit append: wrote {written} of {len(buf.getvalue())} bytes")
+                os.fsync(f.fileno())
+                fst = os.fstat(f.fileno())
+            # A complete record ends outside quotes, and a boundary (when written) closes any torn one.
+            _APPEND_STATE[str(path)] = ((fst.st_dev, fst.st_ino), fst.st_size, False)
         except OSError as exc:
-            try:
-                if path.exists() and path.stat().st_size > size_before:
-                    os.truncate(path, size_before)  # drop a half-written row so the next append cannot glue onto it
-            except Exception:
-                pass
+            _APPEND_STATE.pop(str(path), None)  # the file's end state is unknown now: re-derive it next time
             note_audit_write_failure(path, exc)  # durable + loud; the caller still sees the failure
             raise
         _note_append(path, fieldnames)  # our own append changed the size: keep the header cache in step
@@ -1455,6 +1860,68 @@ class _BoundedRaw(io.RawIOBase):
 CSV_BAD_ROWS = 0
 
 
+_RECOVERY_MARKER = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+_RECOVERY_FRAME = b"\n" + _RECOVERY_MARKER + b"\n"  # exactly what the writer appends as a boundary
+
+
+def _csv_bytes_have_recovery_marker(data: bytes) -> bool:
+    # Only the framed form is a boundary. The writer always writes it on its own line, so a bare occurrence
+    # inside a value is data. (The old parse-based test let a torn row before a boundary hide the boundary.)
+    return _RECOVERY_FRAME in data
+
+
+def _split_recovery_segments(data: bytes) -> List[bytes]:
+    """Splits at framed recovery boundaries. A framed marker is a boundary unless it sits inside a quoted multiline
+    value that closes later in the data (then it is data). Quote parity decides: since the last boundary an even
+    count means the record is closed, so the marker is a boundary. An odd count means the record is open; the marker
+    is data only if the quote count from the last boundary to the end is even (the value closes). Each boundary
+    segment keeps the LF that ends or starts it, so line structure matches the writer's boundary."""
+    parts = data.split(_RECOVERY_FRAME)
+    if len(parts) == 1:
+        return [data]
+    counts = [part.count(b'"') for part in parts]
+    after = [0] * (len(parts) + 1)  # after[i] = quotes in parts[i:]
+    for i in range(len(parts) - 1, -1, -1):
+        after[i] = after[i + 1] + counts[i]
+    segments: List[bytes] = []
+    cur, cur_quotes = parts[0], counts[0]  # cur_quotes: quotes since the last accepted boundary
+    for i in range(len(parts) - 1):
+        nxt = parts[i + 1]
+        literal = cur_quotes % 2 == 1 and (cur_quotes + after[i + 1]) % 2 == 0
+        if literal:
+            cur, cur_quotes = cur + _RECOVERY_FRAME + nxt, cur_quotes + counts[i + 1]
+        else:
+            segments.append(cur + b"\n")
+            cur, cur_quotes = b"\n" + nxt, counts[i + 1]
+    segments.append(cur)
+    return segments
+
+
+def _parse_csv_rows_with_recovery(data: bytes) -> List[Dict[str, str]]:
+    segments = _split_recovery_segments(data)
+    header: Optional[List[str]] = None
+    out: List[Dict[str, str]] = []
+    for index, segment in enumerate(segments):
+        reader = csv.reader(io.StringIO(segment.decode("utf-8-sig" if index == 0 else "utf-8", errors="replace"),
+                                         newline=""), strict=True)
+        parsed: List[List[str]] = []
+        malformed_tail = False
+        try:
+            parsed.extend(reader)
+        except csv.Error:
+            malformed_tail = True
+        if header is None:
+            if not parsed:
+                continue
+            header = parsed.pop(0)
+        elif parsed and parsed[0] == header:
+            parsed.pop(0)
+        if not malformed_tail and (index < len(segments) - 1 or (segment and not segment.endswith((b"\n", b"\r")))):
+            parsed = parsed[:-1]
+        out.extend(dict(zip(header, values)) for values in parsed if len(values) == len(header))
+    return out
+
+
 def iter_csv_rows(path: Path) -> Iterator[Dict[str, str]]:
     """Rows of an audit CSV one at a time (no whole-file bytes, text or row list in memory). The size is taken
     under the file lock, so a row being appended is either wholly in the scan or wholly out of it."""
@@ -1464,6 +1931,22 @@ def iter_csv_rows(path: Path) -> Iterator[Dict[str, str]]:
         size = path.stat().st_size
     if size <= 0:
         return
+    # Recovery markers are rare. Scan in bounded chunks, then share the bulk reader's recovery
+    # parsing only for those files; the normal iterator remains streaming.
+    marker = b"\x1eAUDIT_RECOVERY_BOUNDARY\x1e"
+    overlap = b""
+    with path.open("rb") as fh:
+        remaining = size
+        while remaining > 0:
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            if marker in overlap + chunk:
+                fh.seek(0)
+                yield from _parse_csv_rows_with_recovery(fh.read(size))
+                return
+            overlap = (overlap + chunk)[-(len(marker) - 1):]
+            remaining -= len(chunk)
     with path.open("rb") as fh:
         text = io.TextIOWrapper(io.BufferedReader(_BoundedRaw(fh, size)), encoding="utf-8-sig", newline="")
         try:
@@ -1493,6 +1976,55 @@ def iter_audit_history(path: Path) -> Iterator[Dict[str, str]]:
             continue  # rotated or pruned between the listing and the open
 
 
+_TAIL_START_TRIES = 256
+
+
+def _csv_fragment_starts_record(fragment: bytes, width: int) -> bool:
+    """True when fragment, a window cut at an unknown place, begins with one complete record of the writer's shape
+    (QUOTE_MINIMAL: a quote is only ever the first character of a field, doubled inside a quoted field, or the
+    closing quote). csv.reader alone accepts a bare quote in an unquoted field, so `second,3,4",X` would pass."""
+    state, fields = "start", 1  # start | unq | q (inside quotes) | qq (quote seen inside quotes) | qclose
+    for ch in fragment[:1 << 20]:
+        if state == "q":
+            if ch == 0x22:
+                state = "qq"
+            continue
+        if state == "qq":
+            if ch == 0x22:  # doubled quote: an escaped quote inside the field
+                state = "q"
+                continue
+            state = "qclose"
+        if ch == 0x2C:  # comma
+            fields += 1
+            state = "start"
+        elif ch in (0x0A, 0x0D):  # record end (a quoted line break was handled above)
+            return fields == width
+        elif state == "qclose":
+            return False  # text after a closing quote
+        elif state == "start":
+            state = "q" if ch == 0x22 else "unq"
+        elif state == "unq" and ch == 0x22:
+            return False  # a bare quote in an unquoted field: this window starts inside a quoted field
+    return False
+
+
+def _csv_window_record_start(data: bytes, width: int, aligned: bool) -> int:
+    """Offset in data where the first whole record begins. aligned says the byte before the window is a LF, so
+    offset 0 may already be a record start; otherwise the window begins mid-record and only a later LF can be one.
+    A cut inside a quoted multiline field, or inside a record, fails the shape check (see the fragment check)."""
+    if aligned and _csv_fragment_starts_record(data, width):
+        return 0
+    start, tries = 0, 0
+    while tries < _TAIL_START_TRIES:
+        nl = data.find(b"\n", start)
+        if nl < 0:
+            break
+        start, tries = nl + 1, tries + 1
+        if _csv_fragment_starts_record(data[start:], width):
+            return start
+    return len(data)
+
+
 def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
     """Rows in roughly the last max_bytes of an audit CSV (whole rows only, header from the file start), so a status
     report over a multi-hundred-MB append-only file parses a bounded slice. max_bytes <= 0 reads the whole file."""
@@ -1509,16 +2041,19 @@ def read_csv_tail_rows(path: Path, max_bytes: int) -> List[Dict[str, str]]:
             return []
         if max_bytes <= 0 or size <= max_bytes:
             data = fh.read(size)
-            return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig", errors="replace"), newline="")))
+            return _parse_csv_rows_with_recovery(data)
         header = fh.readline()
-        fh.seek(size - max_bytes)
+        fh.seek(size - max_bytes - 1)
+        aligned = fh.read(1) == b"\n"  # a window starting right after a LF may begin on a record boundary
         data = fh.read(max_bytes)
     finally:
         fh.close()
-    nl = data.find(b"\n")
-    data = data[nl + 1:] if nl >= 0 else b""
-    text = (header.decode("utf-8-sig", errors="replace").rstrip("\r\n") + "\n") + data.decode("utf-8", errors="replace")
-    return list(csv.DictReader(io.StringIO(text, newline="")))
+    try:
+        width = len(next(csv.reader(io.StringIO(header.decode("utf-8-sig", errors="replace"), newline=""))))
+    except (StopIteration, csv.Error):
+        return []
+    data = data[_csv_window_record_start(data, width, aligned):]
+    return _parse_csv_rows_with_recovery(header + b"\n" + data)
 
 
 def read_csv_rows(path: Path) -> List[Dict[str, str]]:
@@ -1535,7 +2070,7 @@ def read_csv_rows(path: Path) -> List[Dict[str, str]]:
     finally:
         fh.close()
     with prof(f"parse:{path.name}"):
-        return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")))
+        return _parse_csv_rows_with_recovery(data)
 
 
 _SEND_ROWS_CACHE: Dict[str, Any] = {"path": None, "ino": None, "size": 0, "mtime": None, "tail": b"", "rows": None, "fields": None,
@@ -1573,8 +2108,24 @@ def _send_cache_add(cache: Dict[str, Any], row: Dict[str, Any]) -> None:
             by_oid.move_to_end(norm)
             while len(by_oid) > _SEND_OID_INDEX_MAX:
                 by_oid.popitem(last=False)
-    if slim["terminal_state"] == "EXIT_RECOVERY_REQUIRED":
+    if slim["terminal_state"] in {
+        "EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+    }:
         cache["recovery"].append(slim)
+
+
+def _csv_record_end(segment: bytes) -> int:
+    """Offset just past the last LF that ends a complete record in segment (quote parity from its start, which is a
+    record boundary). A record still being written, or torn inside a quoted multiline field, is not consumed."""
+    end, quotes, pos = 0, 0, 0
+    while True:
+        nl = segment.find(b"\n", pos)
+        if nl < 0:
+            return end
+        quotes += segment.count(b'"', pos, nl)
+        pos = nl + 1
+        if quotes % 2 == 0:
+            end = pos
 
 
 def _send_cache_refresh() -> Dict[str, Any]:
@@ -1601,22 +2152,42 @@ def _send_cache_refresh() -> Dict[str, Any]:
             with path.open("rb") as fh:
                 fh.seek(cache["size"])
                 chunk = fh.read(size - cache["size"])
-            end = chunk.rfind(b"\n") + 1  # a row still being written is read next time
-            if end <= 0:
-                return cache
-            chunk, size = chunk[:end], cache["size"] + end
-            text = chunk.decode("utf-8")
-            if cache["fields"] is None:
-                text = text.lstrip("\ufeff")
-                reader = csv.DictReader(io.StringIO(text, newline=""))
-                for row in reader:
-                    _send_cache_add(cache, row)
-                cache["fields"] = list(reader.fieldnames or [])
-                if not cache["fields"]:
-                    cache["fields"] = None
+            marker = _RECOVERY_MARKER
+            # Same rule as the bulk reader.
+            segments = _split_recovery_segments(chunk)
+            if len(segments) == 1:
+                end = _csv_record_end(chunk)  # a record still being written is read next time
+                segments = [chunk[:end]]
             else:
-                for row in csv.DictReader(io.StringIO(text, newline=""), fieldnames=cache["fields"]):
-                    _send_cache_add(cache, row)
+                # A torn record before a marker is complete as far as the file is concerned: consume it.
+                # Only the final segment can still be growing, so only it is cut at a record end.
+                segments[-1] = segments[-1][:_csv_record_end(segments[-1])]
+            consumed = sum(len(seg) for seg in segments) + len(marker) * (len(segments) - 1)
+            if consumed <= 0:
+                return cache
+            chunk, size = chunk[:consumed], cache["size"] + consumed
+            for index, segment in enumerate(segments):
+                text = segment.decode("utf-8-sig" if cache["fields"] is None else "utf-8", errors="replace")
+                reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+                parsed: List[List[str]] = []
+                malformed_tail = False
+                try:
+                    parsed.extend(reader)
+                except csv.Error:
+                    malformed_tail = True
+                if cache["fields"] is None:
+                    if not parsed:
+                        continue
+                    cache["fields"] = parsed.pop(0)
+                elif parsed and parsed[0] == cache["fields"]:
+                    parsed.pop(0)
+                if index < len(segments) - 1 and not malformed_tail and parsed:
+                    parsed.pop()  # the recovery marker separates a possibly incomplete final record
+                for values in parsed:
+                    if len(values) == len(cache["fields"]):
+                        _send_cache_add(cache, dict(zip(cache["fields"], values)))
+            if not cache["fields"]:
+                cache["fields"] = None
             cache["tail"] = (cache["tail"] + chunk)[-64:]
             cache["size"], cache["mtime"] = size, mtime
         return cache
@@ -1636,7 +2207,6 @@ def send_attempt_by_oid(norm_oid: str) -> Optional[Dict[str, str]]:
 def send_attempt_recovery_rows() -> List[Dict[str, str]]:
     cache = _send_cache_refresh()
     return list(cache["recovery"] or [])
-
 
 _CANONICAL_SYMBOL_OVERRIDES = {
     "KBONK": "KBONK",
@@ -1673,6 +2243,36 @@ def _coin_key_map() -> Dict[str, str]:
         mapping = {}
     _COIN_KEY_CACHE = (sig, mapping)
     return mapping
+
+
+def _fetch_xyz_dex_positions(account: Optional[str] = None) -> Optional[Dict[str, float]]:
+    if requests is None:
+        return None
+    try:
+        response = requests.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": account or USER_WALLET, "dex": "xyz"}, timeout=min(5.0, HTTP_TIMEOUT_SEC))
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or "error" in data:
+            return None
+        asset_positions = data.get("assetPositions")
+        if not isinstance(asset_positions, list):
+            return None
+        positions: Dict[str, float] = {}
+        for entry in asset_positions:
+            if not isinstance(entry, dict):
+                return None
+            pos = entry.get("position") if isinstance(entry.get("position"), dict) else entry
+            if "szi" not in pos and "signed_size" not in pos:
+                return None  # no size field: unverified, not an empty read
+            coin = canonical_coin_key("XYZ:" + str(pos.get("coin") or "").split(":")[-1].upper())
+            if not coin.startswith("XYZ:") or coin == "XYZ:":
+                return None
+            size = fnum(pos.get("szi", pos.get("signed_size")), 0.0)
+            if abs(size) > POSITION_EPSILON:
+                positions[coin] = size
+        return positions
+    except Exception:
+        return None
 
 
 def canonical_coin_key(coin: Any) -> str:
@@ -1906,6 +2506,23 @@ def build_live_integrity_status() -> Dict[str, Any]:
     _tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))  # newest rows only (it ran every cycle on whole files)
     intents = read_csv_tail_rows(ORDER_INTENTS_CSV, _tail)
     sends = read_csv_tail_rows(SEND_ATTEMPTS_CSV, _tail)
+    # A send_attempts row still at pending_send is a send whose completion row never arrived: the process died, or the
+    # call hung. Nothing else in this function can see it - it is neither terminal nor "awaiting copy poll" - so before
+    # this check existed an abandoned send was invisible forever, with no red row and no alert.
+    newest_by_attempt: Dict[str, Dict[str, str]] = {}
+    for _r in sends:
+        _aid = str(_r.get("attempt_id") or "").strip()
+        if not _aid:
+            continue
+        _prev = newest_by_attempt.get(_aid)
+        if _prev is None or fnum(_r.get("created_at_ms"), 0) >= fnum(_prev.get("created_at_ms"), 0):
+            newest_by_attempt[_aid] = _r
+    unresolved_grace_ms = int(fnum(os.getenv("HL_LIVE_PENDING_SEND_GRACE_SEC"), 120.0) * 1000)
+    sends_without_outcome = [
+        r for r in newest_by_attempt.values()
+        if str(r.get("status") or "") == "pending_send"
+        and now - int(fnum(r.get("created_at_ms"), now)) > unresolved_grace_ms
+    ]
     fills = read_csv_tail_rows(LIVE_FILLS_CSV, _tail)
     recon = read_csv_tail_rows(RECONCILIATION_CSV, _tail)
     audit_proof_missing = [
@@ -2098,6 +2715,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "DUPLICATE_BLOCKED",
             "DEDUPED",
             "STALE_WS_SNAPSHOT_IGNORED",
+            STALE_WS_SNAPSHOT_DEFERRED,
             "STALE_REPLAY_IGNORED",
             "PENDING_EXIT_GUARD_ACTIVE",
             "PENDING_EXIT_GUARD",
@@ -2166,9 +2784,23 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 return True
         return False
 
+    def _resting_join_filled(rows: List[Dict[str, str]]) -> bool:
+        # shortcut: the resting oid and size are parsed from the gap row's notes; upgrade to a stored intent-to-oid key when one exists
+        for p in rows:
+            if str(p.get("terminal_state") or "").strip().upper() == "MISSED_ENTRY_ALREADY_RESTING":
+                m = re.search(r"(?:resting order|\(order) (\d+)[ ,(]+([\d.]+) @", str(p.get("notes") or ""))
+                if not m:
+                    continue
+                size = fnum(m.group(2), 0.0)
+                filled = sum(fnum(f.get("fill_size"), 0.0) for f in fills if str(f.get("exchange_order_id") or "").strip() == m.group(1))
+                if size > 0 and filled >= size * (1 - 1e-6):
+                    return True
+        return False
+
+    # pre-restart rows are classified too: a red one is carried forward as historical red, never dropped by the restart cutoff
+    historical_unresolved_active_red: List[Dict[str, str]] = []
     for row in intents:
-        if restart_ms and row_ms(row) < restart_ms:
-            continue
+        pre_restart = bool(restart_ms and row_ms(row) < restart_ms)
         wallet = _intent_wallet(row)
         if wallet not in live_wallets:
             continue
@@ -2237,6 +2869,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
             else:
                 classification = "ACTIVE_RED"
                 reason = "send_attempt exists but is not proven copied and reconciled"
+        elif decision == "SYMBOL_UNAVAILABLE":
+            classification = "VALID_EXCLUDED_SYMBOL_UNAVAILABLE"
+            reason = "this symbol cannot be traded on the follower account, so no order was sent"
         elif decision in {"EXCLUDED_BY_CONFIG", "SKIPPED_BY_CONFIG", "COPY_DISABLED_BY_CONFIG"}:
             classification = "EXPLICITLY_EXCLUDED_BY_CONFIG"
             reason = "intent decision proves config exclusion"
@@ -2285,6 +2920,22 @@ def build_live_integrity_status() -> Dict[str, Any]:
             elif _has_ownership_gate_terminal_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_OWNERSHIP_GATE"
                 reason = "ownership gate wrote terminal no-send proof before exchange call"
+            elif any(str(r.get("terminal_state") or "").strip().upper() == "LIQ_PARITY_BLOCKED" for r in row_recon):
+                classification = "VALID_BLOCKED_BY_LIQ_PARITY"
+                reason = "liquidation parity check blocked the copy; a deliberate protective block, not a fault"
+            elif lifecycle in {"ENTRY", "ADD"} and _local_terminal_classification(row_recon)[0]:
+                # sub-minimum, invalid-size or risk-blocked entry/add: the terminal row is the proof (closes stay strict)
+                classification, reason = _local_terminal_classification(row_recon)
+            elif lifecycle in {"ENTRY", "ADD"} and _resting_join_filled(row_recon):
+                classification = "VALID_BLOCKED_ALREADY_RESTING_FILLED"
+                reason = "entry blocked: the resting order it cites filled and matched a live fill"
+            elif lifecycle in {"CLOSE", "REDUCE"} and any(
+                    str(r.get("terminal_state") or "") == "PENDING_CLOSE_DEFERRED"
+                    and PendingCloseLedger().balance(r.get("leader_wallet"), r.get("coin")) > POSITION_EPSILON
+                    for r in row_recon):
+                # held in the persisted pending-close balance and sent later: the designed no-send proof (only while the balance is live)
+                classification = "VALID_PENDING_CLOSE_HELD"
+                reason = "close below minimum held in the pending-close balance; not dropped, sent when the balance is large enough"
             elif lifecycle in {"CLOSE", "REDUCE"} and _has_pending_exit_guard_proof(row_recon):
                 classification = "VALID_BLOCKED_BY_DUPLICATE_OR_REPLAY"
                 reason = "pending-exit guard blocked duplicate close while prior reduce-only close was in flight"
@@ -2308,6 +2959,14 @@ def build_live_integrity_status() -> Dict[str, Any]:
         else:
             classification = "UNCLASSIFIED"
             reason = "no hard-copy invariant outcome applies"
+        if pre_restart:
+            if classification == "ACTIVE_RED":
+                historical_unresolved_active_red.append({
+                    "created_at": str(row.get("created_at") or ""), "intent_id": intent_id, "leader_wallet": wallet,
+                    "coin": coin, "decision": decision, "leader_lifecycle": lifecycle,
+                    "classification": "HISTORICAL_UNRESOLVED_ACTIVE_RED", "reason": reason,
+                })
+            continue
         hard_copy_counts[classification] = hard_copy_counts.get(classification, 0) + 1
         if classification in {"ACTIVE_RED", "UNCLASSIFIED"}:
             out = {
@@ -2335,36 +2994,6 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 "classification": classification,
                 "reason": reason,
             })
-    # Historical ACTIVE_RED carry-forward: pre-restart ORDER_FILLED sends with no live_fills
-    # match are not silently dropped — they remain visible as historical_unresolved_active_red.
-    # Reporting only; does not block sends.
-    historical_unresolved_active_red: List[Dict[str, str]] = []
-    if restart_ms:
-        for row in intents:
-            if row_ms(row) >= restart_ms:
-                continue
-            wallet = _intent_wallet(row)
-            if wallet not in live_wallets:
-                continue
-            intent_id_h = str(row.get("intent_id") or "").strip()
-            decision_h = str(row.get("decision") or "").strip()
-            if decision_h not in copy_required_decisions:
-                continue
-            send_h = send_by_intent.get(intent_id_h)
-            if not send_h:
-                continue
-            oid_h = str(send_h.get("exchange_order_id") or "").strip()
-            if str(send_h.get("status") or "") == "ORDER_FILLED" and not (oid_h and oid_h in live_oids and recon_by_intent.get(intent_id_h)):
-                historical_unresolved_active_red.append({
-                    "created_at": str(row.get("created_at") or ""),
-                    "intent_id": intent_id_h,
-                    "leader_wallet": wallet,
-                    "coin": str(row.get("coin") or ""),
-                    "decision": decision_h,
-                    "leader_lifecycle": _leader_lifecycle(row),
-                    "classification": "HISTORICAL_UNRESOLVED_ACTIVE_RED",
-                    "reason": "pre-restart ORDER_FILLED send has no live_fills reconciliation",
-                })
 
     pending_filled: List[Dict[str, str]] = []
     stale_filled: List[Dict[str, str]] = []
@@ -2390,7 +3019,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
     ]
     generic_terminal_rows = [
         r for r in active_terminal_rows
-        if classify_integrity_severity(str(r.get("terminal_state") or "")) == "RED"
+        if classify_integrity_severity(str(r.get("terminal_state") or ""), str(r.get("severity") or "")) == "RED"
         and str(r.get("terminal_state") or "") in {"ORDER_REJECTED_TERMINAL", "EXCHANGE_ERROR_TERMINAL", "SEND_STATUS_UNKNOWN", ""}
     ]
     audit_only_rejects = [
@@ -2409,7 +3038,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         if (r.get("event") == "OWNERSHIP_GATE" or str(r.get("status") or "").startswith("OWNERSHIP_GATE_"))
         and is_current_core_row(r)
     ]
-    terminal_severities = [classify_integrity_severity(str(r.get("terminal_state") or r.get("status") or "")) for r in active_terminal_rows]
+    terminal_severities = [classify_integrity_severity(str(r.get("terminal_state") or r.get("status") or ""), str(r.get("severity") or "")) for r in active_terminal_rows]
     close_rejects = [
         r for r in active_terminal_rows
         if str(r.get("terminal_state") or "").startswith("CLOSE_")
@@ -2452,10 +3081,15 @@ def build_live_integrity_status() -> Dict[str, Any]:
         else:
             if is_current_core_row(r):
                 service_created_unledgered.append(r)
+    xyz_exchange = None  # no exchange snapshot means the XYZ read is unverified (amber), not an unbound name
     exchange_positions = exchange_snapshot.get("positions_by_coin") if isinstance(exchange_snapshot, dict) else {}
     if isinstance(exchange_positions, dict):
         exchange_positions = dict(exchange_positions)
         exchange_positions.update(xyz_state_positions(include_zero=False))
+        xyz_exchange = _fetch_xyz_dex_positions()
+        if xyz_exchange is not None:
+            exchange_positions = {k: v for k, v in exchange_positions.items() if not canonical_coin_key(k).startswith("XYZ:")}
+            exchange_positions.update(xyz_exchange)
     xyz_state = load_xyz_position_state()
     xyz_known = xyz_state.get("positions_by_coin") if isinstance(xyz_state.get("positions_by_coin"), dict) else {}
     manual_by_coin = manual.get("by_coin_net") if isinstance(manual.get("by_coin_net"), dict) else {}
@@ -2478,8 +3112,15 @@ def build_live_integrity_status() -> Dict[str, Any]:
                 coin_key = str(coin).upper()
                 target[coin_key] = target.get(coin_key, 0.0) + signed
     exchange_manual_mismatches: List[Dict[str, Any]] = []
+    # coins the operator has listed as held by the copy account but not opened by the engine: shown, never adopted or closed
+    known_external = {canonical_coin_key(c) for c in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
     archived_manual_residuals: List[Dict[str, Any]] = []
     if isinstance(exchange_positions, dict) and isinstance(manual_by_coin, dict):
+        if xyz_exchange is not None:
+            for coin, pos in xyz_known.items():
+                coin_key = canonical_coin_key(coin)
+                if coin_key.startswith("XYZ:") and coin_key in xyz_exchange and isinstance(pos, dict):
+                    manual_by_coin[coin_key] = {"signed_size": fnum(pos.get("signed_size"), 0.0)}
         for coin in sorted(set(exchange_positions) | set(manual_by_coin)):
             coin_key = canonical_coin_key(coin)
             if coin_key.startswith("XYZ:") and coin_key not in exchange_positions and coin_key not in xyz_known:
@@ -2504,6 +3145,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
                         "delta": delta,
                         "action": "NO_ACTION_ARCHIVED_LEDGER_RESIDUAL_ACCOUNTED",
                     })
+                    continue
+                if coin_key in known_external and abs(manual_size) <= POSITION_EPSILON:  # engine-opened size in a listed coin stays a mismatch
+                    archived_manual_residuals.append({"coin": coin, "exchange": exchange_size, "manual": manual_size, "delta": delta, "action": "KNOWN_EXTERNAL_NOT_OPENED_BY_ENGINE_LEFT_ALONE"})
                     continue
                 exchange_manual_mismatches.append({
                     "coin": coin,
@@ -2533,6 +3177,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         "filled_without_exchange_order_id": len(filled_without_oid),
         "rejected_missing_terminal_state": len(rejected_missing_terminal),
         "unmatched_without_terminal_state": len(unmatched_without_terminal),
+        "sends_without_outcome": len(sends_without_outcome),
         "generic_terminal_state": len(generic_terminal_rows),
         "audit_only_rejected_send": len(audit_only_rejects),
         "missed_entry": max(len(missed_entries), hard_copy_counts.get("MISSED_ENTRY_TERMINAL", 0), len(hard_copy_missed_entry_rows)),
@@ -2555,6 +3200,9 @@ def build_live_integrity_status() -> Dict[str, Any]:
     }
     risk = "GREEN"
     reasons: List[str] = []
+    if xyz_exchange is None:
+        risk = "AMBER"
+        reasons.append("XYZ positions unverified")
     if issues["filled_awaiting_copy_poll"] or issues["missed_entry"] or issues["missed_add"] or issues["entry_add_recovery_active"] or issues["latency_warnings"] or issues["copy_poll_network_warnings"]:
         risk = "AMBER"
     if issues["filled_awaiting_copy_poll"]:
@@ -2570,6 +3218,7 @@ def build_live_integrity_status() -> Dict[str, Any]:
         "filled_without_exchange_order_id",
         "rejected_missing_terminal_state",
         "unmatched_without_terminal_state",
+        "sends_without_outcome",
         "generic_terminal_state",
         "audit_only_rejected_send",
         "close_reject_or_recovery_required",
@@ -2588,6 +3237,16 @@ def build_live_integrity_status() -> Dict[str, Any]:
         reasons.append(f"stale append-only audit proof files: {','.join(audit_proof_stale)}")
     if ownership_gate_blocks:
         reasons.append("ownership gate terminal blocks present; sends safely suppressed")
+    if sends_without_outcome:
+        _coins = sorted({str(r.get("coin") or "?") for r in sends_without_outcome})
+        reasons.append(
+            f"SEND_OUTCOME_UNKNOWN for {len(sends_without_outcome)} send(s): {chr(44).join(_coins[:10])}; started but "
+            "never completed (process died or call hung) - exchange state unknown, nothing was re-sent")
+
+    with _DAY_NOTIONAL_ALERT_LOCK:
+        unreadable_notional_coins = sorted(_DAY_NOTIONAL_UNREADABLE_ALERTED)
+    for coin in unreadable_notional_coins:
+        reasons.append(f"24H_NOTIONAL_UNREADABLE for {coin}; opens/adds safely suppressed")
     if exchange_manual_mismatches:
         reasons.append("exchange/manual position mismatch requires assignment or repair")
     if risk == "RED":
@@ -2621,10 +3280,12 @@ def build_live_integrity_status() -> Dict[str, Any]:
             "live_wallet_intents_checked": sum(hard_copy_counts.values()),
             "counts": hard_copy_counts,
             "active_red_rows": hard_copy_red_rows[-25:],
+            "active_red_rows_all": hard_copy_red_rows,  # the full red list with class; the page shows the last 25
             "unclassified_rows": hard_copy_unclassified_rows[-25:],
             "missed_terminal_rows": hard_copy_missed_terminal_rows[-25:],
             "historical_unresolved_active_red_count": len(historical_unresolved_active_red),
             "historical_unresolved_active_red_rows": historical_unresolved_active_red[-25:],
+            "historical_unresolved_active_red_rows_all": historical_unresolved_active_red,  # full list for the Clear control
         },
         "reasons": reasons,
         "pending_grace_ms": pending_grace_ms,
@@ -2654,8 +3315,10 @@ class _LatestStatusWriteWorker:
         with _STATUS_WRITE_WORKERS_LOCK:
             _STATUS_WRITE_WORKERS.append(self)
 
-    def submit(self, fn: Callable[..., Any], *args: Any) -> None:
+    def submit(self, fn: Callable[..., Any], *args: Any, stop_event: Optional[threading.Event] = None) -> None:
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return  # heartbeat admission is closed, including a delayed submit
             self._pending = (fn, args)
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -2687,8 +3350,12 @@ class _LatestStatusWriteWorker:
             pass
 
     def join_until(self, deadline: float) -> bool:
-        with self._lock:
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
             thread = self._thread
+        finally:
+            self._lock.release()
         if thread is None:
             return True
         if thread is threading.current_thread():
@@ -2697,10 +3364,13 @@ class _LatestStatusWriteWorker:
         return not thread.is_alive()
 
     def report_shutdown_timeout(self) -> None:
-        with self._lock:
-            if self._shutdown_timeout_reported_thread is self._thread:
-                return
-            self._shutdown_timeout_reported_thread = self._thread
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._shutdown_timeout_reported_thread is self._thread:
+                    return
+                self._shutdown_timeout_reported_thread = self._thread
+            finally:
+                self._lock.release()
         self.report_failure(TimeoutError("status worker did not stop before shutdown deadline"))
 
 
@@ -2709,6 +3379,7 @@ _LIVE_INTEGRITY_WRITER = _LatestStatusWriteWorker("live-integrity-status")
 
 def _drain_status_write_workers() -> None:
     """Drain all status writers against one shared deadline; safe to repeat at shutdown."""
+    stop_all_heartbeats()
     with _STATUS_WRITE_SHUTDOWN_LOCK:
         deadline = time.monotonic() + _STATUS_WRITE_SHUTDOWN_TIMEOUT_SEC
         with _STATUS_WRITE_WORKERS_LOCK:
@@ -2779,6 +3450,14 @@ except Exception:  # SDK absent (tests, dry environments): the raw hex string is
     _SDKCloid = None  # type: ignore
 
 
+def _send_exception_state(exc: BaseException) -> Tuple[str, str]:
+    """Name what a failed send exception means. A timeout is a distinct, louder fact than a generic error: the
+    call was BOUNDED and we still do not know whether the order reached the exchange."""
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "SEND_TIMEOUT_UNPROVEN", "SEND_TIMEOUT"
+    return "BLOCKED_SEND_EXCEPTION", "SEND_EXCEPTION"
+
+
 def _sdk_cloid(raw: str) -> Any:
     """Wrap the raw hex cloid for the SDK's cloid= keyword when the SDK is present; otherwise pass it through."""
     if not raw:
@@ -2795,20 +3474,19 @@ _CLOID_SUPPORT_CACHE: Dict[Any, bool] = {}
 
 
 def _exchange_accepts_cloid(exchange: Any) -> bool:
-    """The real HL SDK Exchange.order takes a cloid= keyword; a minimal fake/adaptor may not. Cached per type, so
-    the hot path costs nothing after the first order. Unknown/unsignatured callables are treated as accepting it."""
+    """Require a callable signature that explicitly accepts the SDK cloid keyword."""
     key = type(exchange)
     hit = _CLOID_SUPPORT_CACHE.get(key)
     if hit is not None:
         return hit
     fn = getattr(exchange, "order", None)
-    ok = True
+    ok = False
     if fn is not None:
         try:
             params = inspect.signature(fn).parameters
             ok = ("cloid" in params) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         except (TypeError, ValueError):
-            ok = True
+            ok = False
     _CLOID_SUPPORT_CACHE[key] = ok
     return ok
 
@@ -2855,9 +3533,9 @@ def _fill_dir(fill: "LeaderFill") -> str:
 
 def mergeable_fills(a: "LeaderFill", b: "LeaderFill", proportional: bool) -> bool:
     """Two consecutive fills of one leader in one coin copy as ONE order when they are the same side and the same
-    direction ("Open Long", "Close Short", ...). The amount is the same either way: proportional sizes the summed
-    fill, fixed sizing copies the fixed amount once per merged fill (run 5: one $12 exchange order per leader fill
-    offered ~6 orders a second, more than the engine can send)."""
+    direction ("Open Long", "Close Short", ...). Proportional sizing uses the summed fill; fixed sizing uses one
+    fixed amount for the merged intent (run 5: one $12 exchange order per fill offered ~6 orders a second, more
+    than the engine can send)."""
     if (a.leader_wallet != b.leader_wallet or canonical_coin_key(a.coin) != canonical_coin_key(b.coin)
             or a.side != b.side or _fill_dir(a) != _fill_dir(b)):
         return False
@@ -2943,6 +3621,8 @@ class CycleSummary:
     ws_status: str = "WS_DISABLED"
     exchange_recon_status: str = "SNAPSHOT_UNAVAILABLE"
     budget_exceeded: bool = False
+    oldest_active_exit_guard_age_ms: int = 0
+    oldest_active_exit_guard_label: str = ""
     network_errors: int = 0
     fatal_errors: int = 0
 
@@ -2950,9 +3630,29 @@ class CycleSummary:
 class ConfigManager:
     def __init__(self, config_path: Optional[Path] = None):
         self.config_path = config_path or LIVE_CONFIG_FILE
-        self._switch_mtime = self._mtime()
-        self.config = self._load()
+        self._switch_lock = threading.RLock()  # re-entrant: a nested read on the same thread must not self-deadlock
+        self._switch_state: Tuple[int, Optional[str]] = (self._mtime(), None)  # (mtime, mode) published as one value
+        # Boss ruling (8 Dec): an unreadable settings file must NOT stop the engine starting. It starts in
+        # CLOSES-ONLY degraded mode: entries blocked, closes still sent, the fault named loudly, and entries
+        # resume on their own once the file reads clean again.
+        self.settings_fault = ""
+        try:
+            self.config = self._load()
+        except RuntimeError as exc:
+            self.settings_fault = str(exc)
+            self.config = {"wallets": {}, "global_controls": {}}
         self._switch_on = True
+
+    def retry_settings(self) -> bool:
+        """Re-read the settings strictly. Returns True (and clears the fault) once the file reads clean."""
+        try:
+            cfg = self._load()
+        except RuntimeError as exc:
+            self.settings_fault = str(exc)
+            return False
+        self.config = cfg
+        self.settings_fault = ""
+        return True
 
     def _mtime(self) -> int:
         try:
@@ -2968,23 +3668,14 @@ class ConfigManager:
 
     @staticmethod
     def _send_mode_of(cfg: Dict[str, Any]) -> str:
-        """OFF / CLOSE / ON. global_controls.send_mode wins when present; otherwise the legacy auto_send_enabled
-        (false -> OFF, true -> ON; absent -> the HL_LIVE_AUTO_SEND_ENABLED env)."""
+        """Resolve global_controls.send_mode to OFF, CLOSE, or ON; missing or invalid values fail closed."""
         gc = cfg.get("global_controls") if isinstance(cfg.get("global_controls"), dict) else {}
-        raw = str(gc.get("send_mode") or "").upper().strip().replace("_", " ").replace("-", " ")
-        if raw in {"OFF", "ON"}:
+        raw = gc.get("send_mode")
+        if raw == "OFF" or raw == "ON":
             return raw
-        if raw in {"CLOSE", "CLOSE ONLY", "CLO"}:
+        if raw == "CLOSE" or raw == "CLOSE ONLY":
             return "CLOSE"
-        # Fail closed: a present-but-unrecognised send_mode never falls through to a looser source.
-        if raw:
-            return "OFF"
-        # No send_mode and no explicit auto_send_enabled key: OFF. A stray env var must not arm sending.
-        if "auto_send_enabled" not in cfg:
-            return "OFF"
-        legacy = cfg.get("auto_send_enabled")
-        # An explicit ON arms; anything else (absent, false, junk) is OFF.
-        return "ON" if legacy is True or str(legacy).strip().lower() in {"1", "true", "yes", "y", "on"} else "OFF"
+        return "OFF"
 
     @property
     def send_mode(self) -> str:
@@ -3010,18 +3701,29 @@ class ConfigManager:
         start of the cycle. OFF on disk stops the next order at once; arming (from OFF) still waits for the next cycle."""
         if self.send_mode == "OFF":
             return "OFF"
+        # INVARIANT: review of dbc5f3ee (1), coordinator 20261211 14:32Z. The cached (mtime, mode) pair is published as ONE
+        # tuple under one lock, and a refresh only replaces it with a generation at least as new as the one held. A
+        # reader that finds the cached mtime equal to the file's mtime takes the cache; anything else refreshes under the lock.
         mtime = self._mtime()
-        if mtime and mtime != self._switch_mtime:
-            fresh = load_json(self.config_path, None)
-            if isinstance(fresh, dict):
-                self._switch_mtime = mtime
-                self._switch_mode = self._send_mode_of(fresh)
-        return getattr(self, "_switch_mode", None) or self.send_mode
+        state = self._switch_state
+        if mtime and mtime != state[0]:
+            with self._switch_lock:
+                state = self._switch_state
+                mtime = self._mtime()  # re-stat under the lock: a refresh that won the race has already published it
+                if mtime and mtime != state[0]:
+                    fresh = load_json_strict(self.config_path, None)
+                    if isinstance(fresh, dict) and mtime >= state[0]:  # a stale generation never replaces a newer one
+                        self._switch_state = (mtime, self._send_mode_of(fresh))
+                    state = self._switch_state
+        return state[1] or self.send_mode
 
     def _load(self) -> Dict[str, Any]:
-        cfg = load_json(self.config_path, {})
+        cfg = load_json_strict(self.config_path, {})
         if not isinstance(cfg, dict):
-            cfg = {}
+            # Valid JSON that is not an object used to be silently coerced to {} -> send_mode "OFF" -> closes held with
+            # no fault anywhere. A settings file that parses but is not settings is a fault, and must say so (D1).
+            raise RuntimeError(
+                f"SETTINGS_UNREADABLE: {self.config_path}: settings must be a JSON object, got {type(cfg).__name__}")
         cfg.setdefault("wallets", {})
         cfg.setdefault("global_controls", {})
         return cfg
@@ -3091,8 +3793,31 @@ class ConfigManager:
             mode = "ON"
         return mode if mode in {"ON", "CLO", "OFF"} else "OFF"
 
+    def enabled_at_ms(self, wallet: str) -> int:
+        """Operator's enable timestamp for this wallet (written when it is enabled); 0 = none recorded."""
+        return int(fnum(self.wallet_cfg(wallet).get("enabled_at_ms"), 0))
+
     def wallet_enabled(self, wallet: str) -> bool:
         return bval(self.wallet_cfg(wallet).get("enabled"), True)
+
+    def resolve_sender_alias(self, alias: str) -> Optional[str]:
+        """Resolve only a configured sender_alias; names and wallet fragments are never inferred."""
+        alias = str(alias or "")
+        if not alias:
+            return None
+        matches = [wallet for wallet, cfg in self.wallets().items()
+                   if str(cfg.get("sender_alias") or "") == alias]
+        return matches[0] if len(matches) == 1 else None
+
+    def wallet_admission(self, wallet: str) -> str:
+        wallet = normalise_wallet(wallet)
+        cfg = self.wallet_cfg(wallet)
+        if not cfg or not self.wallet_enabled(wallet) or self.wallet_mode(wallet) == "OFF":
+            return "WALLET_DISABLED"
+        alias = str(cfg.get("sender_alias") or "")
+        if not alias or self.resolve_sender_alias(alias) != wallet:
+            return "SENDER_ALIAS_UNRESOLVED"
+        return ""
 
     def copy_mode(self, wallet: str) -> str:
         mode = str(self.wallet_cfg(wallet).get("copy_mode", "fixed")).lower().strip()
@@ -3182,14 +3907,30 @@ class ConfigManager:
     def max_close_adverse_diff_pct(self) -> float:
         return max(0.0, fnum(self.global_controls.get("max_close_adverse_diff_pct"), 0.0))  # 0/missing = OFF
 
+    def liquidity_block(self, coin: str) -> Tuple[bool, str]:
+        """Testnet liquidity floor (Boss: block any market under 10k). Opens and adds only; a close is never blocked here.
+        Threshold is the global control min_24h_notional_usd (default 10000; 0 turns it off). Unknown volume fails closed."""
+        raw = self.global_controls.get("min_24h_notional_usd")
+        if raw is None or raw == "":
+            # unset: testnet floor is 10k (Boss's temp testnet control); mainnet is off unless the key is set
+            threshold = 0.0 if FOLLOWER_NETWORK == "mainnet" else 10000.0
+        else:
+            threshold = fnum(raw, 0.0)
+        if threshold <= 0:
+            return True, ""
+        vol = day_notional_usd(coin)
+        if vol is None:
+            return False, f"24H_NOTIONAL_UNREADABLE for {canonical_coin_key(coin)}; opens blocked (fail closed)"
+        if vol < threshold:
+            return False, f"ILLIQUID_BELOW_24H_NOTIONAL {vol:.0f} < {threshold:.0f} USD"
+        return True, ""
+
     def is_symbol_allowed(self, coin: str) -> Tuple[bool, str]:
         coin = str(coin or "").upper()
         allow = (self.global_controls.get("symbol_allowlist") or
                  self.global_controls.get("allow_symbols") or
                  self.global_controls.get("allowlist"))
-        block = (self.global_controls.get("symbol_blocklist") or
-                 self.global_controls.get("block_symbols") or
-                 self.global_controls.get("blocklist"))
+        block = effective_symbol_blocklist(self.global_controls)
         if isinstance(block, list) and coin in {str(x).upper() for x in block}:
             return False, "SYMBOL_BLOCKED"
         if isinstance(allow, list) and allow and coin not in {str(x).upper() for x in allow}:
@@ -3201,25 +3942,199 @@ def _safe_marker_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or ""))[:180]
 
 
-def claim_copy_fill_process_marker(copy_fill_id: str) -> bool:
-    """COPY_FILL_XPROC_DEDUPE_WINAGENT: cross-process copy fill claim guard."""
+_INFLIGHT_CLAIMS: set = set()  # copy fill ids this process is applying right now
+_INFLIGHT_CLAIM_TOKENS: Dict[str, str] = {}
+_INFLIGHT_CLAIM_OWNERS: Dict[str, int] = {}  # copy fill id -> thread ident of the claimant
+_INFLIGHT_CLAIMS_LOCK = threading.Lock()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = None
+        close_handle = None
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            open_process.restype = ctypes.c_void_p
+            wait_for_single_object = kernel32.WaitForSingleObject
+            wait_for_single_object.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+            wait_for_single_object.restype = ctypes.c_ulong
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (ctypes.c_void_p,)
+            close_handle.restype = ctypes.c_int
+            handle = open_process(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:  # ERROR_INVALID_PARAMETER: the PID is positively absent
+                    return False
+                if error != 5:  # ERROR_ACCESS_DENIED proves a process exists; other errors are unknown
+                    log_error("pid_liveness_unknown", OSError(error, "OpenProcess failed"))
+                return True
+            wait = wait_for_single_object(handle, 0)
+            if wait == 0:  # WAIT_OBJECT_0: the process is terminated
+                return False
+            if wait == 0x102:  # WAIT_TIMEOUT: the process is still running
+                return True
+            error = ctypes.get_last_error()
+            log_error("pid_liveness_unknown", OSError(error, f"WaitForSingleObject returned {wait}"))
+            return True
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return True
+        finally:
+            if handle and close_handle is not None:
+                try:
+                    close_handle(handle)
+                except Exception as exc:
+                    log_error("pid_handle_close_failed", exc)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        log_error("pid_liveness_unknown", exc)
+        return True
+
+
+def commit_copy_fill_process_marker(copy_fill_id: str, owner_token: Optional[str] = None) -> bool:
+    """The fill is fully applied and recorded: its owned claim becomes permanent (a .done sidecar)."""
+    try:
+        marker_dir = AUDIT_DIR / "copy_fill_claims"
+        marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        marker_token = ""
+        if marker.exists():
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    marker_token = line[len("owner_token="):]
+                    break
+        with _INFLIGHT_CLAIMS_LOCK:
+            active_token = _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "")
+        expected_token = owner_token if owner_token is not None else active_token
+        if marker_token and expected_token != marker_token:
+            return False
+        if expected_token and not marker_token:
+            return False
+        done = marker_dir / (_safe_marker_name(copy_fill_id) + ".done")
+        fd = os.open(str(done), os.O_CREAT | os.O_WRONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with _INFLIGHT_CLAIMS_LOCK:
+            # release only this claimant's own token: a sibling's live claim on the same fill stays in flight
+            if _INFLIGHT_CLAIM_TOKENS.get(copy_fill_id, "") in ("", expected_token):
+                _INFLIGHT_CLAIMS.discard(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS.pop(copy_fill_id, None)
+                _INFLIGHT_CLAIM_OWNERS.pop(copy_fill_id, None)
+        return True
+    except Exception as exc:
+        log_error("commit_copy_fill_process_marker", exc)
+        return False
+
+
+def _stale_claim_released(marker: Path, copy_fill_id: str, applied_check: Optional[Callable[[str], bool]]) -> bool:
+    """A claim with no .done that nobody is working on (its process died, or this process failed mid-apply) must not
+    drop the fill. If the ledger already holds the fill the claim is finished (never applied twice); otherwise the claim
+    is released so the fill replays. Returns True when the caller may take the claim."""
+    done = marker.with_suffix(".done")
+    if done.exists():
+        return False
+    with _INFLIGHT_CLAIMS_LOCK:
+        if copy_fill_id in _INFLIGHT_CLAIMS:
+            return False
+    pid = 0
+    try:
+        for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("pid="):
+                pid = int(fnum(line[4:], 0))
+    except Exception:
+        return False
+    if pid != os.getpid():
+        try:
+            if _pid_alive(pid):
+                return False  # another live process is working on it
+        except Exception as exc:
+            log_error("pid_liveness_unknown", exc)
+            return False
+    if applied_check is not None and applied_check(copy_fill_id):
+        try:
+            owner_token = ""
+            for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("owner_token="):
+                    owner_token = line[len("owner_token="):]
+                    break
+            commit_copy_fill_process_marker(copy_fill_id, owner_token)  # saved ledger: finish the claim, never apply twice
+        except Exception:
+            pass
+        return False
+    try:
+        os.rename(str(marker), str(marker) + f".stale.{os.getpid()}.{utc_now_ms()}")  # atomic: one taker wins
+    except OSError:
+        return False
+    return True
+
+
+class CopyFillClaimRetry(Exception):
+    """The claim could not be established or disproved; leave the fill eligible for another poll."""
+
+
+def _claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+    """COPY_FILL_XPROC_DEDUPE_WINAGENT: cross-process copy fill claim guard. Two-phase: a claim is only permanent once
+    commit_copy_fill_process_marker ran; an uncommitted claim left by a crash is recovered (see _stale_claim_released)."""
     try:
         marker_dir = AUDIT_DIR / "copy_fill_claims"
         marker_dir.mkdir(parents=True, exist_ok=True)
         marker = marker_dir / (_safe_marker_name(copy_fill_id) + ".claim")
+        if marker.with_suffix(".done").exists():
+            return False
         # a marker written while the poll doubled the tid (hash:tid:tid) also claims hash:tid
         tid = str(copy_fill_id).rsplit(":", 1)[-1] if str(copy_fill_id).count(":") >= 1 else ""
         if tid and (marker_dir / (_safe_marker_name(f"{copy_fill_id}:{tid}") + ".claim")).exists():
-            return False
-        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n")
-        return True
+            raise CopyFillClaimRetry(copy_fill_id)
+        for _attempt in (0, 1):
+            try:
+                fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if _attempt == 0 and _stale_claim_released(marker, copy_fill_id, applied_check):
+                    continue
+                if marker.with_suffix(".done").exists() or (applied_check is not None and applied_check(copy_fill_id)):
+                    return False
+                raise CopyFillClaimRetry(copy_fill_id)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                owner_token = os.urandom(16).hex()
+                f.write(f"copy_fill_id={copy_fill_id}\nclaimed_at={utc_now_iso()}\npid={os.getpid()}\n"
+                        f"owner_token={owner_token}\n")
+                f.flush()
+                os.fsync(f.fileno())
+            with _INFLIGHT_CLAIMS_LOCK:
+                _INFLIGHT_CLAIMS.add(copy_fill_id)
+                _INFLIGHT_CLAIM_TOKENS[copy_fill_id] = owner_token
+                _INFLIGHT_CLAIM_OWNERS[copy_fill_id] = threading.get_ident()
+            return True
+        raise CopyFillClaimRetry(copy_fill_id)
+    except CopyFillClaimRetry:
+        raise
     except FileExistsError:
-        return False
+        raise CopyFillClaimRetry(copy_fill_id)
     except Exception as exc:
         log_error("claim_copy_fill_process_marker", exc)
-        return True
+        raise CopyFillClaimRetry(copy_fill_id) from exc
+
+
+def claim_copy_fill_process_marker(copy_fill_id: str, applied_check: Optional[Callable[[str], bool]] = None) -> bool:
+    """Boolean compatibility API; matchers use the retry-aware form above."""
+    try:
+        return _claim_copy_fill_process_marker(copy_fill_id, applied_check)
+    except CopyFillClaimRetry:
+        return False
 
 
 DEDUPE_IDS_JSONL_NAME = "dedupe_ids.jsonl"
@@ -3229,6 +4144,28 @@ DEDUPE_TAIL_LIMIT = 5000
 # would otherwise treat every id the tail dropped as unseen and re-copy it on a CLOSE_ONLY lane)
 DEDUPE_STATE_SCHEMA = 2
 DEDUPE_JSONL_COMPACT_LINES = 500_000
+
+
+def apply_enable_flip(old_cfg: dict, new_cfg: dict, now_ms: int) -> dict:
+    result = dict(new_cfg)
+    old_enabled = bool(old_cfg.get("enabled"))
+    new_enabled = bool(result.get("enabled"))
+    if not old_enabled and new_enabled:
+        result["enabled_at_ms"] = int(now_ms)
+    elif old_enabled and not new_enabled and "enabled_at_ms" in old_cfg:
+        result["enabled_at_ms"] = old_cfg["enabled_at_ms"]
+    return result
+
+
+def backfill_enable_times(wallet_cfgs: dict, earliest_audit_ms: dict, run_start_ms: int) -> dict:
+    result = {}
+    for wallet, cfg in wallet_cfgs.items():
+        updated = dict(cfg)
+        if not int(fnum(updated.get("enabled_at_ms"), 0)):
+            updated["enabled_at_ms"] = int(fnum(earliest_audit_ms.get(wallet), run_start_ms) or run_start_ms)
+        result[wallet] = updated
+    return result
+
 
 _CAP_TLS = threading.local()  # exposure-cap size-down fraction handed from _decision to build() on the same thread
 
@@ -3243,10 +4180,16 @@ class DedupeStore:
         self.copy_account_baseline_fill_count: int = int(fnum(state.get("copy_account_baseline_fill_count"), 0))
         self.copy_account_baseline_max_ts_ms: int = int(fnum(state.get("copy_account_baseline_max_ts_ms"), 0))
         self.live_start_ms: int = int(fnum(state.get("live_start_ms"), 0))
+        self.wallet_enabled_ms: Dict[str, int] = {}  # explicit operator enable times from config (set_enable_times), not persisted here
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
         self._state_dir = Path(state_dir) if state_dir else None
         self._jsonl_new_leader: List[str] = []
         self._jsonl_new_copy: List[str] = []
+        # accepted in memory but not yet durable: an id is only persisted once its work is on record (confirm_*), so a
+        # crash between acceptance and the intent/ledger write replays the fill on restart instead of losing it
+        self._pending_leader: set = set()
+        self._confirmed_leader: set = set()  # ids whose intent is on record: never released for a re-offer
+        self._pending_copy: set = set()
         # insertion-order recency windows: the JSON tail must keep the MOST RECENT ids, and an
         # exchange fill id does not sort by time, so sorted()[-N:] was an arbitrary subset
         self._recent_leader: "collections.deque" = collections.deque(maxlen=DEDUPE_TAIL_LIMIT)
@@ -3259,25 +4202,78 @@ class DedupeStore:
         self._jsonl_lines: int = 0  # lines in the JSONL, tracked in memory: no file re-read per flush
         self._migrate_from_legacy_json(state)
 
+    def pre_enable(self, wallet: Any, ts_ms: Any) -> bool:
+        """True if a leader fill predates this wallet's enable time, falling back to engine start only when no enable record exists; it is history, never copied."""
+        with self._lock:
+            ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0) or self.live_start_ms  # enabled_at takes precedence; engine start is the fallback
+        return ms > 0 and int(fnum(ts_ms, 0)) < ms
+
+    def set_enable_times(self, times: Dict[str, int]) -> None:
+        """Explicit per-wallet enable times from the wallet config (enabled_at_ms). The config is the durable record, so
+        nothing is kept here. No timestamp = no silence beyond the engine start."""
+        with self._lock:
+            self.wallet_enabled_ms = {normalise_wallet(w): int(v) for w, v in times.items() if int(fnum(v, 0)) > 0}
+
     def accept_leader(self, fill_id: str) -> bool:
         with self._lock:
             if fill_id in self.processed:
                 return False
             self.processed.add(fill_id)
+            self._pending_leader.add(fill_id)
+            return True
+
+    def confirm_leader(self, fill_id: str) -> None:
+        """The fill's order intent is durably on record: now (and only now) the id is persisted."""
+        with self._lock:
+            if fill_id not in self._pending_leader:
+                return
+            self._pending_leader.discard(fill_id)
+            self._confirmed_leader.add(fill_id)
             self._recent_leader.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
-            return True
+
+    def release_leader(self, fill_id: str) -> None:
+        """Offer the fill again (nothing reached the exchange): forget it everywhere, including the persist queue."""
+        with self._lock:
+            if fill_id in self._confirmed_leader:  # its intent is on record: never offered again (exits/reduces are not confirmed, so they are re-offered)
+                return
+            self.processed.discard(fill_id)
+            self._pending_leader.discard(fill_id)
+            try:
+                self._jsonl_new_leader.remove(fill_id)
+            except ValueError:
+                pass
 
     def accept_copy(self, fill_id: str, allow_retry: bool = False) -> bool:
         with self._lock:
             if fill_id in self.processed_copy:
                 return bool(allow_retry)
             self.processed_copy.add(fill_id)
+            self._pending_copy.add(fill_id)
+            return True
+
+    def release_copy(self, fill_id: str) -> None:
+        """Return an unconfirmed copy fill to the poll after a transient claim refusal."""
+        with self._lock:
+            if fill_id not in self._pending_copy:
+                return
+            self.processed_copy.discard(fill_id)
+            self._pending_copy.discard(fill_id)
+            try:
+                self._jsonl_new_copy.remove(fill_id)
+            except ValueError:
+                pass
+
+    def confirm_copy(self, fill_id: str) -> None:
+        """The copy fill was applied/recorded: now (and only now) the id is persisted."""
+        with self._lock:
+            if fill_id not in self._pending_copy:
+                return
+            self._pending_copy.discard(fill_id)
             self._recent_copy.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_copy.append(fill_id)
-            return True
 
     def baseline_copy_account(self, copy_fills: List[Dict[str, Any]]) -> int:
         with self._lock:
@@ -3302,7 +4298,8 @@ class DedupeStore:
 
     def export(self) -> Dict[str, Any]:
         with self._lock:
-            leader_ids, copy_ids = list(self.processed), list(self.processed_copy)
+            leader_total = len(self.processed) - len(self._pending_leader)  # pending ids are always members of processed
+            copy_total = len(self.processed_copy) - len(self._pending_copy)
             recent_leader = sorted(self._recent_leader)
             recent_copy = sorted(self._recent_copy)
             skipped = self._jsonl_skipped_lines
@@ -3315,8 +4312,8 @@ class DedupeStore:
             "processed_copy_fill_ids": recent_copy,
             "processed_leader_fill_ids_is_partial": True,
             "processed_copy_fill_ids_is_partial": True,
-            "processed_leader_fill_ids_total": len(leader_ids),
-            "processed_copy_fill_ids_total": len(copy_ids),
+            "processed_leader_fill_ids_total": leader_total,
+            "processed_copy_fill_ids_total": copy_total,
             "dedupe_jsonl_skipped_lines": skipped,
             "dedupe_load_failed": load_failed,
             "dedupe_jsonl_flush_failures": flush_failures,
@@ -3325,6 +4322,7 @@ class DedupeStore:
             "copy_account_baseline_fill_count": self.copy_account_baseline_fill_count,
             "copy_account_baseline_max_ts_ms": self.copy_account_baseline_max_ts_ms,
             "live_start_ms": self.live_start_ms,
+
         }
 
     def flush_jsonl(self) -> None:
@@ -3371,8 +4369,8 @@ class DedupeStore:
         # dedupe + bound the file: one line per id in a stable order, written via tmp + os.replace
         # so a crash mid-rewrite can never leave a half-written JSONL (os.replace is atomic)
         with self._lock:
-            leader_ids = [i for i in sorted(self.processed) if i] + [i for i in pending_leader if i]
-            copy_ids = [i for i in sorted(self.processed_copy) if i] + [i for i in pending_copy if i]
+            leader_ids = [i for i in sorted(self.processed - self._pending_leader) if i] + [i for i in pending_leader if i]
+            copy_ids = [i for i in sorted(self.processed_copy - self._pending_copy) if i] + [i for i in pending_copy if i]
         leader_ids = list(dict.fromkeys(leader_ids))
         copy_ids = list(dict.fromkeys(copy_ids))
         tmp_path = jsonl_path.with_name(jsonl_path.name + ".compact.tmp")
@@ -3521,7 +4519,12 @@ class ManualLedger:
         })
 
     def wallet_coin_position(self, wallet: str, coin: str) -> float:
-        return fnum(self.sleeve(wallet, coin).get("signed_size"), 0.0)
+        w = normalise_wallet(wallet)
+        c = canonical_coin_key(coin)
+        by_wallet = self.data.get("by_wallet") or {}
+        wallet_map = by_wallet.get(w) or {}
+        sleeve = wallet_map.get(c) or {}
+        return fnum(sleeve.get("signed_size"), 0.0)
 
     def coin_net(self, coin: str) -> float:
         return fnum((self.data.get("by_coin_net") or {}).get(canonical_coin_key(coin), {}).get("signed_size"), 0.0)
@@ -3556,6 +4559,144 @@ class ManualLedger:
             return "EXIT", True
         return "ADD", False
 
+    def _close_reserved(self) -> Dict[str, Dict[str, Any]]:
+        """Closes planned or sent whose fill is not yet booked, by intent id. Persisted: a restart must not sell twice."""
+        if not hasattr(self, "_reserved"):
+            self._reserve_path = self.path.with_name(self.path.stem + ".close_reservations.json")
+            raw = load_json(self._reserve_path, {})
+            self._reserved = raw if isinstance(raw, dict) else {}
+        return self._reserved
+
+    def _close_settled_records(self) -> Dict[str, Dict[str, Any]]:
+        """Closes whose reservation was resolved by the exchange answer (booked in full, or final with nothing more to fill),
+        by intent id. Durable and positive: a missing reservation alone is never proof of settlement (10 Dec ruling)."""
+        if not hasattr(self, "_settled"):
+            self._settled_path = self.path.with_name(self.path.stem + ".close_settled.json")
+            raw = load_json(self._settled_path, {})
+            self._settled = raw if isinstance(raw, dict) else {}
+        return self._settled
+
+    def release_close_for_remainder(self, intent_id: str) -> None:
+        """A part-filled IOC close is terminal (an IOC never rests), so its reservation is no longer live on the exchange.
+        Its remainder is re-reserved on its own: the reservation is dropped here so the remainder is not blocked by the
+        size the IOC already took (the remainder re-reserve refuses an intent id it still holds). Only called once the
+        IOC's response is in hand; a live order is never released this way."""
+        with self._lock:
+            res = self._close_reserved()
+            if res.pop(intent_id, None) is not None:
+                atomic_write_json(self._reserve_path, res)
+
+    def transfer_close_remainder(self, intent_id: str, remainder_id: str, remainder_size: float, available: float) -> float:
+        """Item (a): a part-filled IOC keeps protection for its filled, unbooked part under intent_id, and its unfilled
+        remainder moves to remainder_id. One locked, atomic write is the commit point: either both rows change or
+        neither does (a crash before it leaves the original reservation). Refused (returns 0.0, nothing changes) unless
+        the whole remainder fits beside every other unbooked close on the sleeve."""
+        with self._lock:
+            res = self._close_reserved()
+            row = res.get(intent_id)
+            if not isinstance(row, dict) or remainder_id in res or abs(remainder_size) <= POSITION_EPSILON:
+                return 0.0
+            unbooked = max(0.0, float(row["size"]) - float(row.get("booked", 0.0)))
+            rem = min(abs(remainder_size), unbooked)
+            filled_part = unbooked - rem
+            taken_others = sum(max(0.0, float(r["size"]) - float(r.get("booked", 0.0)))
+                               for k, r in res.items() if k != intent_id and r.get("sleeve") == row.get("sleeve"))
+            if rem <= POSITION_EPSILON or round(available - taken_others - filled_part, 10) < rem - POSITION_EPSILON:
+                return 0.0
+            new_row = dict(row)
+            new_row["size"] = round(float(row.get("booked", 0.0)) + filled_part, 10)
+            remainder_row = {"sleeve": row.get("sleeve"), "size": rem, "booked": 0.0,
+                             "ts_ms": utc_now_ms(), "transferred": True}
+            new_res = dict(res)
+            new_res[intent_id] = new_row
+            new_res[remainder_id] = remainder_row
+            atomic_write_json(self._reserve_path, new_res)  # the commit point
+            res[intent_id] = new_row
+            res[remainder_id] = remainder_row
+            return rem
+
+    def transferred_close_size(self, intent_id: str) -> Optional[float]:
+        """Unbooked size of a remainder reservation created by transfer_close_remainder, else None."""
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if isinstance(row, dict) and row.get("transferred"):
+                return max(0.0, float(row["size"]) - float(row.get("booked", 0.0)))
+            return None
+
+    def reserve_close(self, sleeve_id: str, intent_id: str, size: float, available: float) -> float:
+        """Atomically cap a close at what no other unbooked close has already taken, and reserve it."""
+        with self._lock:
+            res = self._close_reserved()
+            # Fail closed: an unbooked close may still fill on the exchange, so its reservation is never aged out
+            # or dropped on a flat read (pacing lane ruling; the close order is the only proof it is gone).
+            expired = False
+            if intent_id in res:
+                if expired:
+                    atomic_write_json(self._reserve_path, res)
+                return 0.0  # A retry must not replace the original reservation or clear its hold/booked state.
+            taken = sum(max(0.0, r["size"] - r["booked"]) for k, r in res.items() if r["sleeve"] == sleeve_id and k != intent_id)
+            capped = min(abs(size), max(0.0, round(available - taken, 10)))
+            if capped > POSITION_EPSILON:
+                res[intent_id] = {"sleeve": sleeve_id, "size": capped, "booked": 0.0, "ts_ms": utc_now_ms()}
+                atomic_write_json(self._reserve_path, res)
+            elif res.pop(intent_id, None) is not None:
+                atomic_write_json(self._reserve_path, res)
+            return capped
+
+    def settle_close(self, intent_id: str, booked: float = 0.0, final_size: Optional[float] = None, hold: bool = False) -> None:
+        """booked: a fill reached the ledger. final_size: the exchange's answer (0 = nothing more can fill). hold: an
+        order may be live that we cannot see, so only a booked fill releases it."""
+        with self._lock:
+            res = self._close_reserved()
+            if res.get(intent_id) is None:
+                return
+            # Dash review (10 Dec): mutate a copy. Memory changes only after the durable writes succeed, so a failed write
+            # leaves the reservation protected and records no settlement in memory.
+            new_res = copy.deepcopy(res)
+            row = new_res[intent_id]
+            row["booked"] += booked
+            if hold:
+                row["hold"] = True
+            elif final_size is not None:
+                row.pop("hold", None)
+            if final_size is not None and not row.get("hold"):
+                row["size"] = min(row["size"], final_size)
+            new_settled = None
+            if row["size"] - row["booked"] <= POSITION_EPSILON:
+                new_res.pop(intent_id, None)
+                new_settled = dict(self._close_settled_records())
+                new_settled[intent_id] = {"booked": round(float(row["booked"]), 10), "ts_ms": utc_now_ms()}
+                atomic_write_json(self._settled_path, new_settled)  # settlement record first: a reservation without one is never proof
+            atomic_write_json(self._reserve_path, new_res)  # the commit point
+            self._reserved = new_res
+            if new_settled is not None:
+                self._settled = new_settled
+
+    def record_close_attempt(self, intent_id: str, attempt_id: str, cloid: str, size: float) -> None:
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if row is None:
+                return
+            attempts = row.setdefault("attempts", [])
+            if any(item.get("attempt_id") == attempt_id for item in attempts):
+                return
+            attempts.append({"attempt_id": attempt_id, "cloid": cloid, "oid": "", "status": "pending_send",
+                             "wire_size": abs(size), "filled_size": 0.0, "no_fill_proved": False})
+            atomic_write_json(self._reserve_path, self._close_reserved())
+
+    def update_close_attempt(self, intent_id: str, attempt_id: str, status: str, oid: str,
+                             filled_size: float, no_fill_proved: bool = False) -> None:
+        with self._lock:
+            row = self._close_reserved().get(intent_id)
+            if row is None:
+                return
+            for attempt in row.get("attempts") or []:
+                if attempt.get("attempt_id") == attempt_id:
+                    attempt.update(status=status, oid=oid, filled_size=max(0.0, abs(filled_size)),
+                                   no_fill_proved=bool(no_fill_proved))
+                    atomic_write_json(self._reserve_path, self._close_reserved())
+                    return
+
     def apply_copy_fill(self, intent: Intent, copy_fill: Dict[str, Any]) -> Dict[str, Any]:
         wallet = intent.fill.leader_wallet
         coin = intent.fill.coin
@@ -3567,19 +4708,43 @@ class ManualLedger:
         before = fnum(sleeve.get("signed_size"), 0.0)
         before_abs = abs(before)
         delta = self.signed_delta(side, size)
-        after = before + delta
+        applied_delta = delta
+        breach_reason = ""
+        expected_direction = str(getattr(intent, "position_direction_before", "") or "").upper()
+        expected_sign = 1.0 if expected_direction == "LONG" else -1.0 if expected_direction == "SHORT" else 0.0
+        leader_position_before = fnum(getattr(intent, "wallet_position_before", 0.0), 0.0)
+        sleeve_contradicts_leader = (before * leader_position_before < -(POSITION_EPSILON ** 2)
+                                     or (expected_sign and before * expected_sign < -(POSITION_EPSILON ** 2)))
+        if getattr(intent, "reduce_only_intended", False) and sleeve_contradicts_leader:
+            breach_reason = "close fill contradicts the leader-side sleeve direction"
+        # A real exchange fill is booked in full; a crossing remainder opens the new sleeve.
+        applied_size = abs(applied_delta)
+        breach_size = max(0.0, size - applied_size)
+        after = before + applied_delta
         if abs(after) <= POSITION_EPSILON:
             after = 0.0
         old_avg = fnum(sleeve.get("avg_entry_px"), 0.0)
+        crossed_through_zero = before * after < 0
         # Avg price update: only recompute when adding to same direction or opening from flat.
-        if before == 0.0 or before * delta > 0:
+        if before == 0.0 or before * applied_delta > 0:
             new_abs = abs(after)
-            avg = ((old_avg * before_abs) + (price * abs(delta))) / new_abs if new_abs > POSITION_EPSILON else 0.0
+            avg = ((old_avg * before_abs) + (price * abs(applied_delta))) / new_abs if new_abs > POSITION_EPSILON else 0.0
+        elif crossed_through_zero:
+            avg = price
         else:
             avg = old_avg if abs(after) > POSITION_EPSILON else 0.0
         direction = self.direction_from_size(after)
-        opened_by = sleeve.get("opened_by_intent_id") or (intent.intent_id if direction != "FLAT" else "")
-        position_id = sleeve.get("position_id") or (self.position_id(wallet, coin, direction, opened_by) if direction != "FLAT" else "")
+        if direction == "FLAT":
+            opened_by = position_id = ""
+            opened_at = 0
+        elif crossed_through_zero:
+            opened_by = intent.intent_id
+            position_id = self.position_id(wallet, coin, direction, opened_by)
+            opened_at = intent.fill.timestamp_ms
+        else:
+            opened_by = sleeve.get("opened_by_intent_id") or intent.intent_id
+            position_id = sleeve.get("position_id") or self.position_id(wallet, coin, direction, opened_by)
+            opened_at = sleeve.get("opened_at_ms") or intent.fill.timestamp_ms
         sleeve.update({
             "sleeve_id": self.sleeve_id(wallet, coin),
             "position_id": position_id if direction != "FLAT" else "",
@@ -3588,20 +4753,46 @@ class ManualLedger:
             "direction": direction,
             "signed_size": after,
             "avg_entry_px": avg,
-            "opened_by_intent_id": opened_by if direction != "FLAT" else "",
-            "opened_at_ms": sleeve.get("opened_at_ms") or (intent.fill.timestamp_ms if direction != "FLAT" else 0),
+            "opened_by_intent_id": opened_by,
+            "opened_at_ms": opened_at,
             "last_copy_fill_id": fill_id,
             "last_updated_ms": utc_now_ms(),
         })
+        applied = [x for x in (sleeve.get("applied_copy_fill_ids") or []) if x != fill_id]
+        sleeve["applied_copy_fill_ids"] = (applied + [fill_id])[-200:]  # saved with the position: crash-recovery proof
+        if breach_reason:
+            breaches = self.data.setdefault("ownership_breaches", [])
+            breaches.append({
+                "created_at": utc_now_iso(), "copy_fill_id": fill_id,
+                "leader_wallet": wallet, "coin": canonical_coin_key(coin),
+                "reason": breach_reason, "fill_size": size,
+                "applied_size": applied_size, "breach_size": breach_size,
+            })
+            del breaches[:-200]
         self._recompute_net(self.data)
-        self.save(touched_sleeves=[(wallet, coin)])
+        self.save(touched_sleeves=[(wallet, coin)])  # the sleeve is durable first ...
+        self.settle_close(intent.intent_id, booked=size)  # ... then the close is booked and its settlement recorded
         return {
             "copy_fill_id": fill_id,
             "wallet_position_before": before,
             "wallet_position_after": after,
             "coin_net_after": self.coin_net(coin),
             "ledger_action": "UPDATED" if direction != "FLAT" else "CLOSED",
+            "ownership_breach": bool(breach_reason),
+            "ownership_breach_reason": breach_reason,
+            "ownership_breach_size": breach_size,
         }
+
+    def has_applied_copy_fill(self, copy_fill_id: str) -> bool:
+        """Did this ledger (as saved) already apply the copy fill? Used to recover a claim left by a crash."""
+        cid = str(copy_fill_id or "")
+        for wmap in (self.data.get("by_wallet") or {}).values():
+            if not isinstance(wmap, dict):
+                continue
+            for sl in wmap.values():
+                if isinstance(sl, dict) and cid in (sl.get("applied_copy_fill_ids") or ()):
+                    return True
+        return False
 
     def close_sleeve_as_exchange_flat(self, wallet: str, coin: str) -> Dict[str, Any]:
         w = normalise_wallet(wallet)
@@ -3716,9 +4907,79 @@ def _ledger_locked(fn: Any) -> Any:
 
 
 for _ledger_method in ("sleeve", "wallet_coin_position", "coin_net", "total_abs_exposure_usd", "wallet_abs_exposure_usd",
-                       "classify_leader_side_for_wallet", "apply_copy_fill", "close_sleeve_as_exchange_flat",
+                       "classify_leader_side_for_wallet", "apply_copy_fill", "has_applied_copy_fill", "close_sleeve_as_exchange_flat",
                        "_recompute_net", "save"):
     setattr(ManualLedger, _ledger_method, _ledger_locked(getattr(ManualLedger, _ledger_method)))
+
+
+
+_DURABLE_FILL_CACHE: Dict[str, Any] = {}
+_DURABLE_FILL_CACHE_LOCK = threading.RLock()
+
+
+_RECON_LAST_STATE: Dict[str, Any] = {"path": None, "last": {}}  # per-process run only; never hydrated from the ledger
+_RECON_STATE_LOCK = threading.Lock()
+
+
+def _recon_state_key(kwargs: Dict[str, Any], event: str, status: str) -> tuple:
+    """Identity of a reconciliation STATE: (intent_id, event, status, terminal_state)."""
+    # coin is part of the identity as well: a gate row is a statement about one coin, and keying on the intent alone
+    # would silently drop a second coin if one intent could ever produce two.
+    return (str(kwargs.get("intent_id") or ""), str(event), str(status),
+            str(kwargs.get("terminal_state") or status), str(canonical_coin_key(kwargs.get("coin") or "")))
+
+
+class _ReconGuard:
+    """Claim-and-write as one atomic step for the persistent gate observation.
+
+    The claim is held across the file append, not just computed before it. Otherwise two threads writing DIFFERENT states
+    for one intent can claim in one order and append in another, leaving the cached "last state" disagreeing with the
+    ledger - and a later genuine transition then looks like a repeat and is suppressed. Holding the lock across the
+    append also makes rollback safe: nothing else can claim while a failed write is being undone.
+
+    Lock order is guard -> append_csv's per-file lock, and nothing takes them the other way round, so this cannot
+    deadlock.
+    """
+
+    def __init__(self, key: Any) -> None:
+        self.key = key
+        self.prev: Any = None
+        self.acquired = False
+
+    def __enter__(self) -> tuple:
+        if self.key is None or not self.key[0]:
+            return False, None  # nothing to dedupe (no gate event, or no intent identity)
+        iid, state = self.key[0], self.key[1:]
+        _RECON_STATE_LOCK.acquire()
+        self.acquired = True
+        try:
+            if _RECON_LAST_STATE["path"] != str(RECONCILIATION_CSV):
+                _RECON_LAST_STATE["path"] = str(RECONCILIATION_CSV)
+                _RECON_LAST_STATE["last"] = {}
+            prev = _RECON_LAST_STATE["last"].get(iid)
+            if prev == state:
+                return True, prev
+            _RECON_LAST_STATE["last"][iid] = state
+            self.prev = prev
+            return False, prev
+        except Exception:
+            _RECON_STATE_LOCK.release()
+            self.acquired = False
+            raise
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.acquired:
+            try:
+                if exc_type is not None and self.key is not None and self.key[0]:
+                    iid = self.key[0]
+                    if self.prev is None:
+                        _RECON_LAST_STATE["last"].pop(iid, None)
+                    else:
+                        _RECON_LAST_STATE["last"][iid] = self.prev
+            finally:
+                _RECON_STATE_LOCK.release()
+                self.acquired = False
+        return False  # never swallow
 
 
 class AuditLogWriter:
@@ -3769,9 +5030,65 @@ class AuditLogWriter:
         """Has this process written any send-attempt or reconciliation row for the leader fill id (the final-row invariant)."""
         return str(fid or "").strip() in self.__dict__.get("_rowed", ())
 
+    def has_durable_fill_row(self, fid: Any) -> bool:
+        """Has any durable send-attempt or reconciliation row been written for this leader fill id?"""
+        fid = str(fid or "").strip()
+        if not fid:
+            return False
+        with _DURABLE_FILL_CACHE_LOCK:
+            caches = [self._durable_fill_ids(path, fields) for path, fields in (
+                (SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS),
+                (RECONCILIATION_CSV, RECONCILIATION_FIELDS),
+            )]
+            return any(fid in fill_ids for fill_ids in caches)
+
+    def _durable_fill_ids(self, path: Path, fields: List[str]) -> set:
+        key = str(path)
+        size = path.stat().st_size if path.exists() else 0
+        cached = _DURABLE_FILL_CACHE.get(key)
+        if cached is None or size < cached["size"]:
+            rows = read_csv_rows(path)
+            fill_ids = set()
+            for row in rows:
+                row_fid = str(row.get("leader_fill_id") or "").strip()
+                state = str(row.get("terminal_state") or row.get("status") or "")
+                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                    fill_ids.add(row_fid)
+            cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids}
+        elif size > cached["size"]:
+            with _lock_for(path):
+                with path.open("rb") as f:
+                    f.seek(cached["size"])
+                    data = f.read()
+                    size = f.tell()
+            if cached["size"] == 0:
+                rows = read_csv_rows(path)
+            else:
+                rows = list(csv.DictReader(io.StringIO(data.decode("utf-8", errors="replace"), newline=""),
+                                           fieldnames=fields))
+            for row in rows:
+                row_fid = str(row.get("leader_fill_id") or "").strip()
+                state = str(row.get("terminal_state") or row.get("status") or "")
+                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                    cached["ids"].add(row_fid)
+            cached["size"] = size
+        return cached["ids"]
+
+    def _note_durable_fill_row(self, path: Path, fid: Any, state: Any) -> None:
+        fid = str(fid or "").strip()
+        state = str(state or "")
+        if not fid or not state or state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+            return
+        with _DURABLE_FILL_CACHE_LOCK:
+            cached = _DURABLE_FILL_CACHE.get(str(path))
+            if cached is not None:
+                cached["ids"].add(fid)
+                cached["size"] = path.stat().st_size if path.exists() else 0
+
     def append_send_attempt(self, row: Dict[str, Any]) -> None:
         append_csv(SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS, row)
         self._note_fill_row(row.get("leader_fill_id"), row.get("terminal_state") or row.get("status"))
+        self._note_durable_fill_row(SEND_ATTEMPTS_CSV, row.get("leader_fill_id"), row.get("terminal_state") or row.get("status"))
 
     def append_live_fill(self, row: Dict[str, Any]) -> None:
         append_csv(LIVE_FILLS_CSV, LIVE_FILL_FIELDS, row)
@@ -3804,15 +5121,24 @@ class AuditLogWriter:
         })
 
     def append_reconciliation(self, event: str, status: str, **kwargs: Any) -> None:
-        row = {
-            "created_at": utc_now_iso(),
-            "created_at_ms": utc_now_ms(),
-            "event": event,
-            "status": status,
-            **kwargs,
-        }
-        append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
-        self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+        # Only the persistent gate observation is deduped: 14,950 of 15,262 duplicate rows in the live ledger are this
+        # one event re-observed every ~5 s cycle. Everything else (alerts, send terminals, closes) is written as before,
+        # because a re-assertion there is information, not noise.
+        _key = (_recon_state_key(kwargs, event, status)
+                if str(event) == "OWNERSHIP_GATE" or str(status).startswith("OWNERSHIP_GATE_") else None)
+        with _ReconGuard(_key) as (_suppress, _prev):
+            if _suppress:
+                return  # same gate state for this intent, re-observed this cycle: not a new event
+            row = {
+                "created_at": utc_now_iso(),
+                "created_at_ms": utc_now_ms(),
+                "event": event,
+                "status": status,
+                **kwargs,
+            }
+            append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, row)
+            self._note_fill_row(kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
+            self._note_durable_fill_row(RECONCILIATION_CSV, kwargs.get("leader_fill_id"), kwargs.get("terminal_state") or status)
 
 
 class IntentBuilder:
@@ -4057,22 +5383,117 @@ class IntentBuilder:
         except Exception:
             return False
 
-    def build(self, fill: LeaderFill) -> Intent:
+    def build_all(self, fill: LeaderFill, entry_block_reason: str = "") -> List[Intent]:
+        raw = fill.raw or {}
+        leader_start = _parse_leader_start(raw.get("startPosition"))
+        signed_delta = self.ledger.signed_delta(fill.side, fill.size)
+        if (not math.isfinite(leader_start) or abs(leader_start) <= POSITION_EPSILON
+                or leader_start * signed_delta >= 0 or abs(signed_delta) <= abs(leader_start) + POSITION_EPSILON):
+            return [self.build(fill, entry_block_reason)]
+        close_size = abs(leader_start)
+        open_size = abs(signed_delta) - close_size
+        close_fill = replace(
+            fill, leader_fill_id=f"{fill.leader_fill_id}:close", size=close_size,
+            raw={**raw, "dir": "Close Long" if leader_start > 0 else "Close Short"},
+        )
+        open_fill = replace(
+            fill, leader_fill_id=f"{fill.leader_fill_id}:open", size=open_size,
+            raw={k: v for k, v in raw.items() if k not in {"startPosition", "dir", "reduceOnly", "reduce_only"}},
+        )
+        close_intent = self.build(close_fill)
+        sleeve = self.ledger.sleeve(fill.leader_wallet, fill.coin)
+        previous_size = sleeve.get("signed_size", 0.0)
+        sleeve["signed_size"] = 0.0
+        try:
+            open_intent = self.build(open_fill, entry_block_reason)
+        finally:
+            sleeve["signed_size"] = previous_size
+        return [close_intent, open_intent]
+
+    def build(self, fill: LeaderFill, entry_block_reason: str = "") -> Intent:
         wallet = fill.leader_wallet
         coin = fill.coin
         wallet_mode = self.cfg.wallet_mode(wallet)
         copy_mode = self.cfg.copy_mode(wallet)
-        copy_notional = self._copy_notional(wallet, fill)
-        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
         sleeve_id = self.ledger.sleeve_id(wallet, coin)
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
         lifecycle, is_reduce = self.ledger.classify_leader_side_for_wallet(wallet, coin, fill.side)
+        if lifecycle in {"ENTRY", "ADD"} and not entry_block_reason:
+            # Per sizing decision: the cycle gate runs once per cycle, so the validated snapshot stamp is re-checked here
+            # before any ENTRY/ADD sizing (fails closed when the stamp is missing).
+            entry_block_reason = _validated_truth_stale_reason()
+        if entry_block_reason == "COPY_POLL_STALE" and lifecycle in {"ENTRY", "ADD"}:
+            return Intent(
+                intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                wallet_mode=wallet_mode, copy_mode=copy_mode, decision="SEND_BLOCKED_RISK",
+                reason=entry_block_reason, sleeve_id=sleeve_id, position_id="",
+                position_direction_before=direction_before, wallet_position_before=before,
+                coin_net_before=self.ledger.coin_net(coin), reduce_only_intended=False,
+                reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                notes=f"lifecycle={lifecycle};blocked_before_sizing=true",
+            )
+        copy_notional = self._copy_notional(wallet, fill)
+        copy_size = round(copy_notional / fill.price, 8) if fill.price > 0 and copy_notional > 0 else 0.0
+        close_size_fallback = False
+        unproven_start = False
         if lifecycle == "EXIT":
-            # EXIT must target the full wallet-owned sleeve regardless of fixed_notional.
-            # fixed_notional / proportional sizing is an ENTRY/ADD concept only.
-            copy_size = round(abs(before), 8)
-            copy_notional = copy_size * fill.price
+            raw_start = (fill.raw or {}).get("startPosition")
+            if raw_start is None:
+                # No startPosition: the reduction fraction is unknown. Closes are never blocked, so a reduce-only close
+                # goes out capped at the follower's own position (never more than the sleeve, never an open).
+                copy_size = abs(before)
+                copy_notional = copy_size * fill.price
+                close_size_fallback = True
+                unproven_start = True
+            leader_start = _parse_leader_start(raw_start) if raw_start is not None else float("nan")
+            if raw_start is not None and not math.isfinite(leader_start):
+                if not _leader_flat_proven(fill):
+                    # Malformed startPosition and no flat proof: same rule as a missing one, a reduce-only close capped
+                    # at the follower's own position.
+                    copy_size = abs(before)
+                    copy_notional = copy_size * fill.price
+                    unproven_start = True
+                # The fill proves the leader is flat, so the whole engine sleeve closes, reduce-only.
+                copy_size = abs(before)
+                copy_notional = copy_size * fill.price
+                close_size_fallback = True
+            elif raw_start is not None:
+                leader_start_abs = abs(leader_start)
+                leader_fill_abs = abs(fill.size)
+                leader_reduction = (leader_start_abs > POSITION_EPSILON and leader_fill_abs > 0
+                                    and leader_start * self.ledger.signed_delta(fill.side, 1.0) < 0)
+                if not leader_reduction or leader_fill_abs > leader_start_abs + POSITION_EPSILON:
+                    return Intent(
+                        intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                        fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                        wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
+                        reason="UNRESOLVED: leader fill does not prove a non-reversing reduction",
+                        sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
+                        wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
+                        reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                        notes="lifecycle=EXIT;UNRESOLVED_LEADER_REDUCTION",
+                    )
+                if leader_reduction:
+                    # A leader reduction scales the follower's own sleeve; only a leader-flat fill closes it fully.
+                    fraction = min(1.0, leader_fill_abs / leader_start_abs)
+                    copy_size = abs(before) if leader_start_abs - leader_fill_abs <= POSITION_EPSILON else abs(before) * fraction
+                    copy_size = min(abs(before), round(copy_size, 8))
+                copy_notional = copy_size * fill.price
+        if lifecycle != "EXIT" and (fill.raw or {}).get("startPosition") is not None:
+            opening_start = _parse_leader_start((fill.raw or {})["startPosition"])
+            if not math.isfinite(opening_start):
+                return Intent(
+                    intent_id=stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms]),
+                    fill=fill, copy_side=fill.side, copy_size=0.0, copy_notional=0.0,
+                    wallet_mode=wallet_mode, copy_mode=copy_mode, decision="UNRESOLVED",
+                    reason="UNRESOLVED: leader startPosition is malformed",
+                    sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
+                    wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
+                    reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                    notes="UNRESOLVED_START_POSITION",
+                )
         intent_id = stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms])
         position_id = ""
         if lifecycle in {"ENTRY", "ADD"}:
@@ -4112,7 +5533,9 @@ class IntentBuilder:
             reduce_only_intended=reduce_only_intended,
             reduce_only_sent_planned=reduce_only_sent_planned,
             created_at_ms=utc_now_ms(),
-            notes=f"lifecycle={lifecycle}" + (";rebuild_origin=true" if fill.source.upper() in {"WS_SNAPSHOT", "REBUILD", "REPLAY"} else "")
+            notes=f"lifecycle={lifecycle}" + (";CLOSE_SIZE_FALLBACK_INVALID_START_POSITION" if close_size_fallback else "")
+                  + (";CLOSE_UNPROVEN_START_CAPPED_AT_FOLLOWER_POSITION" if unproven_start else "")
+                  + (";rebuild_origin=true" if fill.source.upper() in {"WS_SNAPSHOT", "REBUILD", "REPLAY"} else "")
                   + (f";merged_leader_fills={fill.raw.get('merged_fill_count')}:{','.join(fill.raw.get('merged_fill_ids') or [])}"
                      if (fill.raw or {}).get("merged_fill_ids") else ""),
         )
@@ -4134,8 +5557,8 @@ class IntentBuilder:
 
     def _copy_notional(self, wallet: str, fill: LeaderFill) -> float:
         mode = self.cfg.copy_mode(wallet)
-        if mode == "fixed":  # once per leader fill, merged fills included
-            return self.cfg.fixed_notional(wallet) * max(1, int(fnum((fill.raw or {}).get("merged_fill_count"), 1)))
+        if mode == "fixed":  # one fixed amount per order intent, including merged fills
+            return self.cfg.fixed_notional(wallet)
         # Proportional: scale by the leader's REAL account value on the leader network. The old
         # leader_equity_base setting (UI default 10,000) is never used; no equity means no size.
         wc = self.cfg.wallet_cfg(wallet)
@@ -4159,16 +5582,19 @@ class IntentBuilder:
         allowed_symbol, reason = self.cfg.is_symbol_allowed(fill.coin)
         if not allowed_symbol and lifecycle in {"ENTRY", "ADD"}:
             return "SYMBOL_UNAVAILABLE", reason
+        liquid, liquid_reason = self.cfg.liquidity_block(fill.coin) if lifecycle in {"ENTRY", "ADD"} else (True, "")
+        if not liquid:
+            return "SYMBOL_UNAVAILABLE", liquid_reason
         # Guard: flat wallet receiving a leader close/reduce fill must not open a reverse position.
         # Only fires when raw fill data positively identifies a close-side event.
         if lifecycle == "ENTRY" and abs(before) <= POSITION_EPSILON and self._is_leader_close_fill(fill):
             return "SEND_NOT_ATTEMPTED_NO_MANUAL_POSITION", "no owned sleeve; leader close fill cannot open reverse position"
-        if copy_notional <= 0:
+        if copy_notional <= 0 and lifecycle in {"ENTRY", "ADD"}:
             return "MANUAL_REVIEW", self._sizing_block.get(wallet) or "copy notional is zero"
         if copy_notional < self.cfg.min_notional() and lifecycle in {"ENTRY", "ADD"}:
             return "BELOW_MIN_NOTIONAL", "entry/add notional below minimum"
         if lifecycle not in {"ENTRY", "ADD"}:
-            return ("EXIT_ALLOWED" if lifecycle == "EXIT" else "ENTRY_ALLOWED"), lifecycle
+            return ("EXIT_ALLOWED" if lifecycle in {"REDUCE", "EXIT"} else "ENTRY_ALLOWED"), lifecycle
         # every notional limit is checked at the worst-case FOLLOWER price the order can fill at:
         # units are sized from the leader, so cross-network the USD value can differ from copy_notional
         value_px = self._order_value_px(fill)
@@ -4198,6 +5624,17 @@ class IntentBuilder:
             return "SEND_BLOCKED_RISK", exposure_block
         return ("EXIT_ALLOWED" if lifecycle == "EXIT" else "ENTRY_ALLOWED"), lifecycle
 
+
+
+def classify_account_abstraction(value: Any) -> str:
+    """Map the exchange's userAbstraction answer to 'unified', 'standard' or 'unknown'. Only the two documented answers
+    are trusted; anything else (including a failed read) is 'unknown', and the projection then fails closed."""
+    v = str(value or "").strip().lower() if isinstance(value, str) else ""
+    if v in {"unifiedaccount", "portfoliomargin"}:
+        return "unified"
+    if v == "disabled":
+        return "standard"
+    return "unknown"
 
 
 def project_liquidation_px(account_value: float, maintenance_used: float, coin_signed_now: float, coin_signed_after: float,
@@ -4234,11 +5671,288 @@ def project_isolated_liquidation_px(mark: float, is_long: bool, leverage: float,
     return mark - side * mark * (1.0 / leverage - l) / denom
 
 
+OWED_CLOSES_FILE = AUDIT_DIR / "owed_closes.json"
+# held flip entries (see LiveCopyCore._hold_built_entry): on disk until sent, so a restart cannot drop them
+HELD_ENTRIES_FILE = AUDIT_DIR / "held_entries.json"
+
+
+def _held_entry_record(fill: "LeaderFill", intent: "Intent", reason: str) -> Dict[str, Any]:
+    return {"fill": asdict(fill), "intent": asdict(intent), "reason": str(reason)}
+
+
+def _held_entry_from_record(rec: Dict[str, Any]) -> Tuple["LeaderFill", "Intent", str]:
+    fill = LeaderFill(**rec["fill"])
+    intent_fields = dict(rec["intent"])
+    intent_fields["fill"] = fill
+    return fill, Intent(**intent_fields), str(rec.get("reason", ""))
+
+
+def _intent_send_history(intent_id: str, path: Path) -> Optional[bool]:
+    """True when the durable send history already holds a row for this intent id, False when it does not. None when the
+    history cannot be read: the caller must not guess it clean. The sender does not dedupe by intent itself, and the
+    exchange may accept a repeated client order id once the first order has filled, so this is the guard."""
+    try:
+        if not Path(path).exists():
+            return False
+        with open(path, newline="", encoding="utf-8") as fh:
+            return any(str(row.get("intent_id") or "").strip() == intent_id for row in csv.DictReader(fh))
+    except Exception:
+        return None
+
+
+_HELD_ERR_LAST: Dict[str, float] = {}
+
+
+def _log_held_error(key: str, name: str, exc: Exception) -> None:
+    """Held-entry errors are logged once a minute per key, not on every retry round."""
+    now = time.monotonic()
+    if now - _HELD_ERR_LAST.get(key, -1e9) >= 60.0:
+        _HELD_ERR_LAST[key] = now
+        log_error(name, exc)
+OWED_STUCK_MS = 15 * 60 * 1000  # an owed close older than this, not yet cleared, raises one OWED_CLOSE_STUCK alert
+
+
+class OwedCloseQueue:
+    """Owed part of an owned close above the readable net (line 8). Kept until the leader's next close drains it, the
+    drain settles, the account is flat in that direction, or it is cleared. Persisted, so it survives a restart.
+    Entries are keyed by wallet|coin: {side, owed, created_ms, intent_ids, stuck_alerted}."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else OWED_CLOSES_FILE
+        self._lock = threading.Lock()
+        raw = load_json(self.path, {})
+        if not isinstance(raw, dict):
+            raw = {}
+        self._cleared_intent_ids = set(str(i) for i in raw.pop("__cleared_intent_ids__", []))
+        self._data: Dict[str, Dict[str, Any]] = raw
+
+    @staticmethod
+    def _key(wallet: Any, coin: Any) -> str:
+        return "%s|%s" % (normalise_wallet(wallet), canonical_coin_key(coin))
+
+    def _save(self) -> None:
+        data = dict(self._data)
+        if self._cleared_intent_ids:
+            data["__cleared_intent_ids__"] = sorted(self._cleared_intent_ids)
+        atomic_write_json(self.path, data)
+
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, intent_id: Any, now_ms: int,
+            sleeve_after: Optional[float] = None, held: bool = False) -> bool:
+        if amount <= POSITION_EPSILON:
+            return False
+        k = self._key(wallet, coin)
+        with self._lock:
+            if str(intent_id) in self._cleared_intent_ids:
+                return False  # a replay cannot resurrect an already-cleared close
+            e = self._data.get(k)
+            if e and e.get("side") != side:
+                raise ValueError("owed close on %s is %s; refusing %s" % (k, e.get("side"), side))
+            if e and str(intent_id) in e.get("intent_ids", []):
+                return False  # the same close attempt is never owed twice
+            if not e:
+                e = {"side": side, "owed": 0.0, "created_ms": int(now_ms), "intent_ids": [], "stuck_alerted": False,
+                     "sleeve_after": None if sleeve_after is None else round(float(sleeve_after), 10), "held": bool(held)}
+                self._data[k] = e
+            e["owed"] = round(float(e["owed"]) + float(amount), 10)
+            if held:
+                e["held"] = True  # a held close added to an existing entry makes the whole entry re-sendable (reviewer 6c3fae14)
+            e.setdefault("intent_ids", []).append(str(intent_id))
+            self._save()
+        return True
+
+    def get(self, wallet: Any, coin: Any) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            e = self._data.get(self._key(wallet, coin))
+            return dict(e) if e else None
+
+    def settle(self, wallet: Any, coin: Any, sent: float) -> float:
+        k = self._key(wallet, coin)
+        with self._lock:
+            e = self._data.get(k)
+            if not e:
+                return 0.0
+            left = round(max(0.0, float(e["owed"]) - float(sent)), 10)
+            if left <= POSITION_EPSILON:
+                self._data.pop(k, None)
+            else:
+                e["owed"] = left
+            self._save()
+            return left
+
+    def clear(self, wallet: Any, coin: Any) -> None:
+        with self._lock:
+            k = self._key(wallet, coin)
+            entry = self._data.pop(k, None)
+            if entry is not None:
+                if entry.get("held"):
+                    self._cleared_intent_ids.update(str(i) for i in entry.get("intent_ids", []))
+                self._save()
+
+    def stuck(self, now_ms: int, after_ms: int = OWED_STUCK_MS) -> List[Tuple[str, Dict[str, Any]]]:
+        out: List[Tuple[str, Dict[str, Any]]] = []
+        with self._lock:
+            for k, e in self._data.items():
+                if not e.get("stuck_alerted") and int(now_ms) - int(e.get("created_ms") or 0) > after_ms:
+                    e["stuck_alerted"] = True
+                    out.append((k, dict(e)))
+            if out:
+                self._save()
+        return out
+
+
+def _is_pending_release(intent: Any) -> bool:
+    """True for the startup release of a parked balance (its balance is settled on fill, never merged or re-deferred)."""
+    return "source=PENDING_RELEASE" in str(getattr(intent, "notes", "") or "")
+
+
+class PendingCloseLedger:
+    """Follower closes held below the minimum notional or the lot size, to be sent as one close once they make a whole lot
+    (PENDING_CLOSE_DEFERRED). Keyed wallet|coin: {side, balance, created_ms}. Only leader closes add, so the balance never
+    exceeds the leader's close."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else PENDING_CLOSE_FILE
+        self._lock = threading.Lock()
+        raw = load_json(self.path, {})
+        self._data: Dict[str, Dict[str, Any]] = raw if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _key(wallet: Any, coin: Any) -> str:
+        return "%s|%s" % (normalise_wallet(wallet), canonical_coin_key(coin))
+
+    def _save(self) -> None:
+        atomic_write_json(self.path, self._data)
+
+    def add(self, wallet: Any, coin: Any, side: str, amount: float, now_ms: int, cap: Optional[float] = None) -> None:
+        with self._lock:
+            k = self._key(wallet, coin)
+            e = self._data.get(k)
+            if e and e.get("side") != side:
+                raise ValueError("pending close on %s is %s; refusing %s" % (k, e.get("side"), side))
+            if not e:
+                e = {"side": side, "balance": 0.0, "created_ms": int(now_ms)}
+                self._data[k] = e
+            total = float(e["balance"]) + float(amount)
+            e["balance"] = round(min(total, abs(float(cap))) if cap is not None else total, 10)
+            self._save()
+
+    def balance(self, wallet: Any, coin: Any) -> float:
+        with self._lock:
+            return float((self._data.get(self._key(wallet, coin)) or {}).get("balance") or 0.0)
+
+    def settle(self, wallet: Any, coin: Any, sent: float) -> float:
+        with self._lock:
+            k = self._key(wallet, coin)
+            e = self._data.get(k)
+            if not e:
+                return 0.0
+            left = round(max(0.0, float(e["balance"]) - float(sent)), 10)
+            if left <= POSITION_EPSILON:
+                self._data.pop(k, None)
+            else:
+                e["balance"] = left
+            self._save()
+            return left
+
+    def clear(self, wallet: Any, coin: Any) -> None:
+        with self._lock:
+            if self._data.pop(self._key(wallet, coin), None) is not None:
+                self._save()
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._data = {}
+            self._save()
+
+
+def _settles_close_reservation(send: Callable) -> Callable:
+    """Settle reservations only when the exchange can no longer fill the close."""
+    def wrapper(self, intent, timing=None):
+        ledger = getattr(self, "ledger", None)
+        prior_held = False
+        if ledger is not None:
+            with ledger._lock:
+                prior = ledger._close_reserved().get(intent.intent_id)
+                prior_held = bool(isinstance(prior, dict) and prior.get("hold"))
+        kick = getattr(self, "_kick_close_reservation_recovery", None)
+        if callable(kick):  # non-blocking: held reservations are resolved by a background pass, never on the send path
+            try:
+                kick()
+            except Exception as exc:
+                log_error("close_reservation_recovery_kick", exc)
+        try:
+            ok, status, result = send(self, intent, timing)
+        except Exception:
+            settle = getattr(ledger, "settle_close", None)
+            if settle is not None:
+                settle(intent.intent_id, hold=True)
+            raise
+        if isinstance(result, dict) and result.get("exchange_called"):
+            result["settlement_evidence"] = SenderGateway._settlement_evidence(
+                status, result.get("oid"), result.get("exchange_response"))
+        try:
+            return ok, status, result
+        finally:
+            settle = getattr(ledger, "settle_close", None)
+            if settle is None:
+                pass
+            elif not isinstance(result, dict) or not result.get("exchange_called"):
+                if not prior_held:
+                    settle(intent.intent_id, final_size=0.0)
+            elif result.get("recovery_live"):
+                settle(intent.intent_id, hold=True)
+            elif status == "ORDER_REJECTED":
+                evidence = result.get("settlement_evidence")
+                if (isinstance(evidence, dict) and evidence.get("terminal_reject")
+                        and evidence.get("no_fill_proved")
+                        and not (result.get("oid") and evidence.get("oid_accepted"))):
+                    settle(intent.intent_id, final_size=0.0)
+                else:
+                    settle(intent.intent_id, hold=True)
+            elif status == "ORDER_FILLED":
+                filled = SenderGateway._filled_size(result.get("exchange_response"))
+                settle(intent.intent_id, final_size=filled) if filled > 0 else settle(intent.intent_id, hold=True)
+            elif status == "ORDER_RESTING":
+                settle(intent.intent_id, hold=True)
+            elif status in {"EXCHANGE_ERROR", "ORDER_UNKNOWN"}:
+                oid = str(result.get("oid") or "").strip()
+                result_timing = result.get("timing") if isinstance(result.get("timing"), dict) else timing
+                cloid = str(result.get("cloid") or (result_timing or {}).get("send_cloid") or "").strip()
+                status_reader = getattr(self, "_close_reservation_order_status", None)
+                if (oid or cloid) and callable(status_reader):
+                    try:
+                        order_status = status_reader(oid) if oid else status_reader("", cloid)
+                        if order_status.get("state") == "filled":
+                            filled = max(
+                                fnum(order_status.get("filled_size")),
+                                SenderGateway._filled_size(result.get("exchange_response")),
+                            )
+                            settle(intent.intent_id, final_size=filled)
+                        elif order_status.get("state") == "absent" and order_status.get("no_fill_proved"):
+                            filled = max(
+                                fnum(order_status.get("filled_size")),
+                                SenderGateway._filled_size(result.get("exchange_response")),
+                            )
+                            settle(intent.intent_id, final_size=filled)
+                        else:
+                            settle(intent.intent_id, hold=True)
+                    except Exception as exc:
+                        log_error("close_reservation_status", exc)
+                        settle(intent.intent_id, hold=True)
+                else:
+                    settle(intent.intent_id, hold=True)
+            else:
+                settle(intent.intent_id, hold=True)
+    return wrapper
+
+
 class SenderGateway:
     def __init__(self, cfg: ConfigManager, audit: AuditLogWriter, ledger: Optional[ManualLedger] = None):
         self.cfg = cfg
         self.audit = audit
         self.ledger = ledger
+        self.owed = OwedCloseQueue()
+        self.pending_close = PendingCloseLedger()
         self.truth_refresh: Optional[Callable[[], None]] = None  # the service: bring ledger + exchange snapshot up to date
         self._meta_cache: Dict[str, Dict[str, Any]] = {}
         self._index_cache: Dict[int, str] = {}
@@ -4254,6 +5968,11 @@ class SenderGateway:
         self._asset_snapshot_loaded: bool = False
         self._suppress_unknown_asset_persist: bool = False
         self._exchange_order_lock = threading.Lock()
+        self._pending_withdrawal_retry_lock = threading.Lock()
+        self._retry_workers: Dict[Tuple[str, str], threading.Thread] = {}  # one background retry per pending order
+        self._exchange_order_condition = threading.Condition(self._exchange_order_lock)
+        self._exchange_order_waiters: List[Tuple[int, int, object, bool]] = []
+        self._exchange_order_sequence = 0
         self.sender_key_invalid: str = ""  # set by a definite exchange rejection of the signing key; stops all sending
         self._resting_entries: Dict[str, Dict[str, Any]] = load_json(RESTING_ENTRY_ORDERS_FILE, {}) or {}
         for _row in self._resting_entries.values():
@@ -4261,40 +5980,124 @@ class SenderGateway:
                 _row.pop("withdrawing", None)  # an in-memory claim; a stop mid-withdrawal must not leave it set
         self._resting_lock = threading.RLock()  # WS hot-path and cycle threads both touch the resting list
         self._standing_closes: Dict[str, Dict[str, Any]] = load_json(STANDING_CLOSES_FILE, {}) or {}
+        for _row in self._standing_closes.values():
+            if isinstance(_row, dict):
+                _row.pop("withdrawing", None)  # only withdraw_pending survives a restart
         self._leader_side_seen_ms: Dict[Tuple[str, str, str], int] = {}  # newest leader fill per wallet/coin/side
         self._withdrawn_late: List[Dict[str, Any]] = []  # withdrawn at registration: the core must own their fills
         self._last_exchange_order_ms: int = 0
         self._exchange_rate_limit_cooldown_until_ms: int = 0
         # Pending-exit guard: prevents a burst of leader close fills from each
-        # firing a full-sleeve close before the first close is reflected by
-        # copy-poll/reconciliation. Keyed by sleeve_id -> {ts_ms, intended_size,
-        # position_abs_before, intent_id}. Protected by _pending_exit_lock.
-        self._pending_exit_guard: Dict[str, Dict[str, Any]] = {}
+        # firing the same close twice before the first close is reflected by
+        # copy-poll/reconciliation. Keyed by (sleeve_id, intent_id). Protected
+        # by _pending_exit_lock.
+        self._pending_exit_guard: Dict[Any, Dict[str, Any]] = {}
         self._pending_exit_lock = threading.Lock()
+        self._pending_exit_process_id = f"{os.getpid()}:{id(self)}"
         self._load_asset_universe_snapshot()
 
     def _place_order(self, exchange: Any, sdk_coin: str, is_buy: bool, size: float, limit_px: float,
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
-                     cloid: Optional[str] = None) -> Any:
-        """The ONE physical exchange order call. Every order (IOC, IOC retry, rate-limit recovery,
-        exit recovery) is serialised and paced here."""
-        # Only the time slot is serialised (pacing, and a distinct signing nonce per order): the exchange calls of
-        # different workers overlap (run 3: one ~3.5 s call at a time capped the engine near one order per 3.5 s).
+                     cloid: Optional[str] = None, lifecycle: str = "ENTRY",
+                     intent: Optional[Intent] = None) -> Any:
+        """The ONE physical exchange order call. Admission is paced at the wire boundary."""
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
-        slot_ms = self._reserve_exchange_order_slot()
-        delay_ms = max(0, slot_ms - utc_now_ms())
-        if delay_ms:
-            time.sleep(min(5.0, delay_ms / 1000.0))
-        if timing is not None and started_key:
-            timing[started_key] = utc_now_ms()
+        is_close = str(lifecycle).upper() in {"EXIT", "REDUCE"}
+        timing = timing if isinstance(timing, dict) else {}
+        timing["_physical_order_called"] = False
+        durable_attempt = intent is not None
+        if durable_attempt and timing.get("_prepared_physical_cloid") != cloid:
+            cloid = cloid or generate_cloid(intent.intent_id)  # the deterministic cloid, never a random one
+            if cloid != generate_cloid(intent.intent_id) and timing.get("send_cloid") != cloid:
+                # a new physical order is a new attempt: its id derives from its own cloid, never the prior attempt's id
+                timing["send_attempt_id"] = stable_hash(["attempt", intent.intent_id, cloid])
+            attempt_id = str(timing.get("send_attempt_id") or generate_attempt_id(intent.intent_id))
+            timing["send_attempt_id"] = attempt_id
+            timing["send_cloid"] = cloid
+            self._begin_pending_send(intent, tif, "PHYSICAL_" + tif.upper(), limit_px, size, cloid, timing)
+            timing["_prepared_physical_cloid"] = cloid
+        sdk_cloid = _sdk_cloid(cloid) if cloid else None
+        if durable_attempt and (sdk_cloid is None or not _exchange_accepts_cloid(exchange)):
+            timing.pop("_prepared_physical_cloid", None)
+            raise RuntimeError("SEND_NOT_ATTEMPTED_CLOID_UNSUPPORTED")
         order_kwargs: Dict[str, Any] = {"reduce_only": reduce_only}
-        sdk_cloid = _sdk_cloid(cloid) if cloid else None  # T1a: SDK Cloid so the order is findable after a crash
         if sdk_cloid is not None and _exchange_accepts_cloid(exchange):
             order_kwargs["cloid"] = sdk_cloid
-        response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+        send_mode = self.cfg.send_mode_now()
+        if send_mode == "OFF":
+            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+        if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
+            raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
+        self._reserve_exchange_order_slot(paced=not is_close)
+        # INVARIANT: P0 item 4 (switch OFF during the slot wait must still stop the order), coordinator 20261211 13:59Z.
+        # The switch is read again after the wait, so an OFF set while waiting sends nothing.
+        send_mode = self.cfg.send_mode_now()
+        if send_mode == "OFF":
+            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+        if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
+            raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
+        if started_key:
+            timing[started_key] = utc_now_ms()
+        timing["_physical_order_called"] = True
+        try:
+            response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
+        except Exception as exc:
+            if not durable_attempt:
+                raise
+            if is_close and self.ledger is not None:
+                try:
+                    self.ledger.update_close_attempt(intent.intent_id, timing.get("send_attempt_id", ""),
+                                                     "ORDER_UNKNOWN", cloid or "", 0.0)
+                except Exception as audit_exc:
+                    log_error("close_attempt_identity", audit_exc)
+            result = {"exchange_called": True, "exchange_response": {}, "oid": "", "cloid": cloid,
+                      "limit_px": limit_px, "wire_size": size, "copy_notional": abs(size * limit_px),
+                      "error": repr(exc), "timing": timing}
+            try:
+                self._append_real_attempt(intent, "ORDER_UNKNOWN", result)
+            except Exception as audit_exc:
+                log_error("physical_send_journal_final", audit_exc)
+            timing.pop("_prepared_physical_cloid", None)
+            raise
+        _, status, oid, error = self._parse_hl_response(response)
+        if durable_attempt and is_close and self.ledger is not None:
+            try:
+                evidence = self._settlement_evidence(status, oid, response)
+                self.ledger.update_close_attempt(intent.intent_id, timing.get("send_attempt_id", ""),
+                                                 status, oid or cloid or "", self._filled_size(response),
+                                                 bool(evidence.get("no_fill_proved")))
+            except Exception as audit_exc:
+                log_error("close_attempt_identity", audit_exc)
+        if not durable_attempt:
+            self._note_sender_key_rejection(response)
+            return response
+        terminal = {"exchange_called": True, "exchange_response": response, "oid": oid, "cloid": cloid,
+                    "limit_px": limit_px, "wire_size": size, "copy_notional": abs(size * limit_px),
+                    "error": error, "timing": timing}
+        try:
+            self._append_real_attempt(intent, status, terminal)
+            timing["_terminal_row_written"] = True  # the send_if_allowed caller must not append a second terminal row
+            self._flag_entry_filled_after_reduce(intent, status, terminal, classify_send_lifecycle(intent))
+        except Exception as audit_exc:
+            log_error("physical_send_journal_final", audit_exc)
+        timing.pop("_prepared_physical_cloid", None)
         self._note_sender_key_rejection(response)
         return response
+
+    def _flag_entry_filled_after_reduce(self, intent: "Intent", send_status: str, result: Dict[str, Any], lifecycle: str) -> None:
+        """An entry or add that filled after the leader's opposite fill was already handled: a MANUAL_REVIEW row."""
+        reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
+        if reduced_ms and send_status == "ORDER_FILLED":
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", "ENTRY_FILLED_AFTER_LEADER_REDUCED",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=canonical_coin_key(intent.fill.coin), exchange_order_id=result.get("oid", ""),
+                action="MANUAL_REVIEW_RECONCILE_ENTRY_LEADER_ALREADY_REDUCED", terminal_state="ENTRY_FILLED_AFTER_LEADER_REDUCED",
+                engine_can_send="False",
+                notes=(f"copy {intent.copy_side} {result.get('wire_size', intent.copy_size)} filled while the leader's "
+                       f"opposite fill at {reduced_ms} was already being handled; the follower may hold a position the "
+                       "leader no longer has; reconcile on the exchange"))
 
     def _note_sender_key_rejection(self, response: Any) -> None:
         """A definite "this signer does not exist" reply means no order can work: stop ALL sending at once
@@ -4429,7 +6232,24 @@ class SenderGateway:
         if raw is None:
             return None, "no follower account state to project from"
         summary = raw.get("crossMarginSummary") or raw.get("marginSummary") or {}
-        account_value = fnum(summary.get("accountValue"), 0.0)
+        # Equity depends on the account mode read from the exchange (userAbstraction). An unknown mode fails closed.
+        # A standard account's collateral is its perp accountValue only: idle spot USDC is not margin and is ignored.
+        # A unified account's collateral is spot USDC, so spot counts there, and only when its read succeeded.
+        mode = str(snap.get("account_mode") or "").strip().lower()  # already classified by the snapshot writer
+        if mode not in {"unified", "standard"}:
+            return None, "follower account mode unknown: projection unverified (fail closed)"
+        perp_value = fnum(summary.get("accountValue"), 0.0)
+        if mode == "standard":
+            if perp_value <= 0:
+                return None, "follower equity is zero on a standard account (projection unverified)"
+            account_value = perp_value
+        else:
+            if snap.get("spot_usdc_read_ok") is not True and perp_value <= 0:
+                return None, "follower equity unreadable: spot USDC read failed and perp value is zero (projection unverified)"
+            spot_total = fnum(snap.get("spot_usdc_total"), 0.0) if snap.get("spot_usdc_read_ok") is True else 0.0
+            account_value = max(perp_value, spot_total)
+            if account_value <= 0:
+                return None, "follower equity is zero (projection unverified)"
         maint = fnum(raw.get("crossMaintenanceMarginUsed"), 0.0)
         now_signed = 0.0
         for ap in raw.get("assetPositions") or []:
@@ -4485,6 +6305,12 @@ class SenderGateway:
 
     def _begin_pending_send(self, intent: Intent, tif: str, order_type: str, limit_px: float, wire_size: float,
                             cloid: str, timing: Dict[str, Any]) -> str:
+        """Close prepares use the close-prepare audit-lock bound (AUD-005); entries and adds keep the ordinary wait."""
+        with close_prepare_lock_bound(classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
+            return self._begin_pending_send_body(intent, tif, order_type, limit_px, wire_size, cloid, timing)
+
+    def _begin_pending_send_body(self, intent: Intent, tif: str, order_type: str, limit_px: float, wire_size: float,
+                            cloid: str, timing: Dict[str, Any]) -> str:
         """T1a: write the send_attempts row (status pending_send, with the cloid) BEFORE the exchange call, so a
         crash after the exchange accepted the order still leaves one row naming the order. Returns its attempt_id."""
         attempt_id = str(timing.get("send_attempt_id") or generate_attempt_id(intent.intent_id))
@@ -4523,6 +6349,10 @@ class SenderGateway:
             "notes": f"pending_send written before the exchange call; tif={tif}",
             "cloid": cloid,
         })
+        if classify_send_lifecycle(intent) in {"EXIT", "REDUCE"} and self.ledger is not None:
+            record_attempt = getattr(self.ledger, "record_close_attempt", None)
+            if callable(record_attempt):
+                record_attempt(intent.intent_id, attempt_id, cloid, wire_size)
         return attempt_id
 
     def _engine_owned_cloids_and_oids(self):
@@ -4564,6 +6394,72 @@ class SenderGateway:
                 if isinstance(o, dict):
                     out.append((dex, o))
         return True, out, f"read {read_dexes}/{len(dexes)} dexes"
+
+    def terminalise_unresolved_sends_at_startup(self, boot_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Book every send left behind by a PREVIOUS process as an explicit UNKNOWN outcome.
+
+        A send_attempts row at pending_send is written BEFORE the physical order call on purpose (T1a): it is the crash
+        record. Nothing ever closed those records, so an abandoned send was indistinguishable from one still in flight,
+        forever. This writes the outcome the engine actually has - unknown - and sends nothing: bookkeeping, never a
+        repair, never a retry.
+
+        Two limits keep the claim honest:
+          - only rows created BEFORE this boot are candidates; a row written after we started belongs to a live process
+            (a second engine), and calling that abandoned would be a false statement about a running send;
+          - an attempt already booked in the shared ledger is skipped, so two engines starting at once cannot double-book
+            the same attempt (the in-process dedupe guard cannot see another process).
+        """
+        boot = int(boot_ms if boot_ms is not None else _PROCESS_START_MS)  # process start, never sweep time
+        tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
+        try:
+            rows = read_csv_tail_rows(SEND_ATTEMPTS_CSV, tail)
+            recon = read_csv_tail_rows(RECONCILIATION_CSV, tail)
+        except Exception as exc:
+            log_error("startup_unresolved_sends_read", exc)
+            return {"ok": False, "count": 0, "detail": "audit files unreadable: %r" % (exc,)}
+        already: set = set()
+        for r in recon:
+            if str(r.get("terminal_state") or "") == "SEND_ABANDONED_BY_RESTART":
+                m = re.search(r"attempt (\S+) ", str(r.get("notes") or ""))
+                if m:
+                    already.add(m.group(1))
+        newest: Dict[str, Dict[str, str]] = {}
+        for r in rows:
+            aid = str(r.get("attempt_id") or "").strip()
+            if not aid:
+                continue
+            prev = newest.get(aid)
+            if prev is None or fnum(r.get("created_at_ms"), 0) >= fnum(prev.get("created_at_ms"), 0):
+                newest[aid] = r
+        written, coins, skipped_live, skipped_booked = 0, set(), 0, 0
+        for aid, r in newest.items():
+            if str(r.get("status") or "") != "pending_send":
+                continue
+            if int(fnum(r.get("created_at_ms"), 0)) >= boot - 2000:
+                skipped_live += 1  # written by a process that is (or may be) still alive: not ours to judge
+                continue
+            if aid in already:
+                skipped_booked += 1
+                continue
+            try:
+                self.audit.append_reconciliation(
+                    "SEND_TERMINAL", "SEND_ABANDONED_BY_RESTART",
+                    leader_wallet=str(r.get("leader_wallet") or ""), leader_fill_id=str(r.get("leader_fill_id") or ""),
+                    intent_id=str(r.get("intent_id") or ""), coin=str(r.get("coin") or ""),
+                    action="MANUAL_REVIEW_EXCHANGE_STATE_UNKNOWN", reject_category="SEND_OUTCOME_UNKNOWN",
+                    terminal_state="SEND_ABANDONED_BY_RESTART", engine_can_send="False", engine_can_close="True",
+                    notes=("attempt %s started at %s (%s) and never completed; the process that started it is gone. "
+                           "Exchange state UNKNOWN. Nothing was re-sent."
+                           % (aid, r.get("created_at_ms"), r.get("coin"))),
+                    severity="RED")
+                written += 1
+                coins.add(str(r.get("coin") or "?"))
+            except Exception as exc:
+                log_error("startup_unresolved_sends_write", exc)
+        return {"ok": True, "count": written, "coins": sorted(coins),
+                "skipped_live": skipped_live, "skipped_booked": skipped_booked,
+                "detail": "%d unresolved send(s) terminalised as SEND_ABANDONED_BY_RESTART; %d left to a live process, "
+                          "%d already booked" % (written, skipped_live, skipped_booked)}
 
     def startup_orphan_order_check(self) -> Dict[str, Any]:
         """T1b: before arming, read the follower's open orders on every dex the engine reads. Each order is
@@ -4770,25 +6666,30 @@ class SenderGateway:
         return still_open
 
     def guard_standing_closes(self) -> int:
-        """A standing close that is not reduce-only must never fill into a position nobody wants (Boss, 12 Oct). Every
-        HL_LIVE_STANDING_GUARD_SEC (10) each such order is checked against a fresh read of the follower account and cancelled
+        """A standing close must not outlive its bounded age or fill into a position nobody wants (Boss, 12 Oct). Every
+        HL_LIVE_STANDING_GUARD_SEC (10) each order is checked against a fresh read of the follower account and cancelled
         when it is older than HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC (300), when the leader's sleeve changed since it was placed,
         when the follower's net target is already reached or no longer asks for the order's full size, or when the account
-        cannot be read. A cancelled close is offered again by the next leader event or the convergence thread. Returns how many
+        cannot be read. An aged close is immediately re-sent through the bounded fresh-mid IOC close path. Returns how many
         were cancelled."""
         now = utc_now_ms()
         if now - getattr(self, "_standing_guard_ms", 0) < int(fnum(os.getenv("HL_LIVE_STANDING_GUARD_SEC"), 10.0) * 1000):
             return 0
         self._standing_guard_ms = now
         with self._resting_lock:
-            rows = {k: dict(v) for k, v in self._standing_closes.items() if not v.get("reduce_only", True)}
+            rows = {k: dict(v) for k, v in self._standing_closes.items() if not v.get("withdraw_pending")}
         cancelled = 0
         reads: Dict[str, Optional[float]] = {}  # one account read per coin per round
-        max_age = int(fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0) * 1000)
+        max_age = int(max(0.0, fnum(os.getenv("HL_LIVE_STANDING_CLOSE_MAX_AGE_SEC"), 300.0)) * 1000)
         for sleeve_id, row in rows.items():
             try:
                 why = ""
                 coin, size = str(row.get("coin") or ""), fnum(row.get("size"), 0.0)
+                with self._resting_lock:
+                    live = self._standing_closes.get(sleeve_id)
+                    if (live is None or str(live.get("oid")) != str(row.get("oid"))
+                            or live.get("withdraw_pending")):
+                        continue
                 delta = ManualLedger.signed_delta(str(row.get("side") or ""), size)
                 if now - int(fnum(row.get("placed_ms"), 0)) > max_age:
                     why = "older than the maximum age"
@@ -4812,25 +6713,123 @@ class SenderGateway:
                             why = f"the follower's target moved (needs {need:.8g}, order {delta:.8g})"
                 if not why:
                     continue
-                exchange, sdk_coin = self._exchange_client_for_coin(coin)
-                response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
+                # an aged reduce-only close is only pulled when its replacement can be sent at once
+                if why == "older than the maximum age" and row.get("reduce_only") and not self.cfg.master_switch_now():
+                    continue
+                # claim the order under the lock with the final check: a leader close or the send path that lands
+                # now sees the claim and does not cancel the same order a second time
+                with self._resting_lock:
+                    live = self._standing_closes.get(sleeve_id)
+                    if (live is None or str(live.get("oid")) != str(row.get("oid"))
+                            or live.get("withdraw_pending") or live.get("withdrawing")):
+                        continue
+                    live["withdrawing"] = True
+                    atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                try:
+                    exchange, sdk_coin = self._exchange_client_for_coin(coin)
+                    response = self._cancel_order(exchange, str(row.get("sdk_coin") or sdk_coin), str(row.get("oid")))
+                except Exception:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    raise
                 statuses = (response or {}).get("response", {}).get("data", {}).get("statuses", []) if isinstance(response, dict) else []
                 first = statuses[0] if statuses else None
                 gone = first == "success" or (isinstance(first, dict) and re.search(r"already canceled|filled|never placed", str(first.get("error", "")), re.I))
                 if not gone:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                     log_error("standing_close_guard_cancel", RuntimeError(json.dumps(response, default=str)[:300]))
                     continue  # still working: checked again next round
-                with self._resting_lock:
-                    live = self._standing_closes.get(sleeve_id)
-                    if live is not None and str(live.get("oid")) == str(row.get("oid")):
-                        self._standing_closes.pop(sleeve_id, None)
-                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                requeue_age_close = why == "older than the maximum age" and bool(row.get("reduce_only"))
+                if not requeue_age_close:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            self._standing_closes.pop(sleeve_id, None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                else:
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                            live.pop("withdrawing", None)
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
                 cancelled += 1
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "STANDING_CLOSE_CANCELLED_BY_GUARD", leader_wallet=str(row.get("wallet") or ""), coin=coin,
                     intent_id=str(row.get("intent_id") or ""), exchange_order_id=str(row.get("oid")),
                     action="STANDING_CLOSE_CANCELLED", terminal_state="STANDING_CLOSE_CANCELLED_BY_GUARD", engine_can_send="False",
                     notes=f"standing close {row.get('side')} {size} cancelled: {why}")
+                if why == "older than the maximum age" and self.cfg.master_switch_now():
+                    side, wallet = str(row.get("side") or "").upper(), str(row.get("wallet") or "")
+                    try:
+                        if self.truth_refresh is not None:
+                            try:
+                                self.truth_refresh(force=True)
+                            except TypeError:
+                                self.truth_refresh()
+                        sleeve_pos = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0) if self.ledger else 0.0
+                        filled = self._standing_filled_size(str(row.get("oid") or ""), size)
+                        unowned_fill = max(0.0, filled - self._owned_fill_size(str(row.get("oid") or "")))
+                        still_owned = (sleeve_pos > POSITION_EPSILON if side == "SELL" else
+                                       sleeve_pos < -POSITION_EPSILON if side == "BUY" else False)
+                        size = self._floor_wire_size(max(0.0, min(size, abs(sleeve_pos) - unowned_fill)),
+                                                     int(fnum(row.get("sz_dec"), 8))) if still_owned else 0.0
+                    except Exception as exc:
+                        log_error("standing_close_age_retry_size", exc)
+                        size = 0.0
+                    retry_id = f"{row.get('intent_id') or row.get('oid')}:age-retry:{now}"
+                    retry_owed = bool(row.get("reduce_only"))
+                    retry_queued = not retry_owed
+                    if retry_owed and size > POSITION_EPSILON:
+                        try:
+                            retry_queued = self.owed.add(
+                                wallet, coin, side, size, retry_id, now, held=False)
+                        except Exception as exc:
+                            log_error("standing_close_age_retry_owed", exc)
+                        if not retry_queued:
+                            continue  # keep the cancelled row until its residual is durably queued
+                    if requeue_age_close:
+                        with self._resting_lock:
+                            live = self._standing_closes.get(sleeve_id)
+                            if live is not None and str(live.get("oid")) == str(row.get("oid")):
+                                self._standing_closes.pop(sleeve_id, None)
+                                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    price = fnum(row.get("limit_px"), 0.0)
+                    mid = follower_mid(str(row.get("sdk_coin") or coin))
+                    if mid > 0:
+                        price = mid
+                    elif price <= 0:
+                        price = follower_position_mark(str(row.get("sdk_coin") or coin))
+                    if side in {"BUY", "SELL"} and price > 0 and size > POSITION_EPSILON:
+                        fill = LeaderFill(
+                            str(row.get("leader_fill_id") or row.get("intent_id") or row.get("oid") or retry_id),
+                            wallet, coin, side, price, size, now, "STANDING_CLOSE_AGE_RETRY")
+                        retry_intent = Intent(
+                            retry_id, fill, side, size, abs(size * price), "LIVE", "fixed", "EXIT_ALLOWED", "EXIT",
+                            sleeve_id, str(row.get("position_id") or ""),
+                            "LONG" if side == "SELL" else "SHORT",
+                            fnum(row.get("sleeve_signed"), size if side == "BUY" else -size),
+                            fnum(row.get("led_net"), 0.0), True, False, now,
+                            "lifecycle=EXIT; aged standing close repriced from the fresh follower mid")
+                        if retry_queued:
+                            ok, status, result = self._send_real(
+                                retry_intent, {"owed_drain": size} if retry_owed else None)
+                        else:
+                            continue  # do not send an obligation the durable queue did not accept
+                        if not ok and (not result.get("exchange_called") or status == "EXCHANGE_ERROR"):
+                            self.audit.append_reconciliation(
+                                "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED", leader_wallet=wallet,
+                                leader_fill_id=fill.leader_fill_id, intent_id=retry_id, coin=coin,
+                                action="CRITICAL_CLOSE_FAILURE", severity="CRITICAL",
+                                terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                                notes=f"severity=CRITICAL; aged standing close retry was not sent: {status}; "
+                                      f"{result.get('error') or result.get('notes') or status}")
             except Exception as exc:
                 log_error("guard_standing_closes", exc)
         return cancelled
@@ -4845,11 +6844,15 @@ class SenderGateway:
         dexes = sorted({str(r.get("coin") or "").split(":", 1)[0].strip().lower() if ":" in str(r.get("coin") or "") else ""
                         for r in rows.values()})
         started = utc_now_ms()
-        res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": d} if d else {})}
-                                                    for d in dexes], HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        try:
+            res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": d} if d else {})}
+                                                        for d in dexes], HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        except Exception as exc:
+            log_error("prune_standing_closes", exc)
+            res = []
         read_ok, open_oids = set(), set()
-        for dex, r in zip(dexes, res):
-            if r.get("ok") and isinstance(r.get("data"), list):
+        for dex, r in zip(dexes, res or []):
+            if isinstance(r, dict) and r.get("ok") and isinstance(r.get("data"), list):
                 read_ok.add(dex)
                 open_oids |= {str(o.get("oid", "")) for o in r["data"] if isinstance(o, dict)}
         with self._resting_lock:
@@ -4857,9 +6860,16 @@ class SenderGateway:
                 text = str(row.get("coin") or "")
                 dex = text.split(":", 1)[0].strip().lower() if ":" in text else ""
                 live = self._standing_closes.get(sleeve_id)
-                if (dex in read_ok and live is not None and str(live.get("oid")) == str(row.get("oid"))
-                        and str(row.get("oid")) not in open_oids and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
-                    self._standing_closes.pop(sleeve_id, None)
+                if live is None or str(live.get("oid")) != str(row.get("oid")):
+                    continue
+                oid = str(row.get("oid") or "")
+                if dex in read_ok:
+                    live["exchange_open_confirmed"] = bool(oid and oid in open_oids)
+                    if (not live.get("withdraw_pending") and not live.get("withdrawing") and not live["exchange_open_confirmed"]
+                            and int(fnum(row.get("placed_ms"), 0)) < started - 1000):
+                        self._standing_closes.pop(sleeve_id, None)
+                else:
+                    live["exchange_open_confirmed"] = False
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
             return len(self._standing_closes)
 
@@ -4898,6 +6908,16 @@ class SenderGateway:
         row = self.resting_entry_for(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side)
         if row is None:
             return None
+        try:  # the gap is a proof row, so it is counted and visible, not only a diff note
+            self.audit.append_reconciliation("RESTING_ENTRY_GAP", "OPEN_UNTIL_RESTING_FILLS",
+                                            leader_wallet=normalise_wallet(intent.fill.leader_wallet),
+                                            coin=canonical_coin_key(intent.fill.coin), action="HOLD_GAP",
+                                            terminal_state="MISSED_ENTRY_ALREADY_RESTING",
+                                            notes=(f"gap {intent.copy_size} {intent.copy_side} not sent: resting order "
+                                                   f"{row.get('oid')} ({row.get('size')} @ {row.get('limit_px')}); "
+                                                   f"intent_id={intent.intent_id}"))
+        except Exception as exc:
+            log_error("resting_gap_audit", exc)
         detail = (f"a {row.get('side')} entry limit for this leader and coin is already resting (order {row.get('oid')}, "
                   f"{row.get('size')} @ {row.get('limit_px')}); this further entry ({intent.copy_side} {intent.copy_size} after "
                   f"the leader's fill at {intent.fill.price}) is not sent; intent_id={intent.intent_id}")
@@ -4917,23 +6937,258 @@ class SenderGateway:
         with self._resting_lock:
             seen = (wallet, key, fill.side)
             self._leader_side_seen_ms[seen] = max(self._leader_side_seen_ms.get(seen, 0), ts)
-            rows = self._claim_rows([r for r in self._resting_entries.values()
-                                     if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
-                                     and r.get("side") != fill.side
-                                     and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts])
-        if not rows:
+            matching = [r for r in self._resting_entries.values()
+                        if r.get("leader_wallet") == wallet and canonical_coin_key(r.get("coin")) == key
+                        and r.get("side") != fill.side
+                        and int(fnum(r.get("leader_fill_ms") or r.get("placed_ms"), 0)) <= ts]
+            marked = False
+            for r in matching:
+                if r.get("withdrawing") and not r.get("withdraw_pending"):
+                    # held by another path: the marker makes that path's failure (or the retry) cancel it too
+                    r["withdraw_pending"] = f"leader {fill.side} {fill.size} @ {fill.price} reduces that position"
+                    r["withdraw_label"] = "RESTING_ENTRY_CANCELLED_LEADER_REDUCED"
+                    marked = True
+            if marked:
+                atomic_write_json(RESTING_ENTRY_ORDERS_FILE, dict(self._resting_entries))
+            rows = self._claim_rows(matching)
+            # 12-08 ruling: a VERIFIED leader close resolves the sleeve's standing close, even if our send is blocked
+            standing = self._claim_verified_standing_closes(wallet, key, fill, ts)
+        withdrawn = (self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position",
+                                         fill.leader_fill_id) if rows else [])
+        standing_gone = self._withdraw_standing_closes(standing, fill) if standing else []
+        # the confirmed-gone standing closes go back to the caller too: their partial fills are owned by the ledger
+        return withdrawn + standing_gone
+
+    def _claim_verified_standing_closes(self, wallet: str, key: str, fill: LeaderFill, ts: int) -> List[Dict[str, Any]]:
+        """Under _resting_lock. Claims the sleeve's standing closes that this leader fill resolves. Verified means: the
+        ledger holds the leader's position on the other side and this fill takes it flat, and the standing close belongs
+        to that same position generation (position_id). Anything unproven claims nothing and is reported, never
+        cancelled on a broad basis: an open/add, a partial reduce, an unknown ledger or a different generation."""
+        candidates = [(sid, r) for sid, r in self._standing_closes.items()
+                      if normalise_wallet(r.get("wallet")) == wallet and canonical_coin_key(r.get("coin")) == key
+                      and r.get("side") == fill.side
+                      and int(fnum(r.get("placed_ms"), 0)) <= ts]
+        if not candidates:
             return []
-        return self._withdraw_rows(rows, f"leader {fill.side} {fill.size} @ {fill.price} reduces that position", fill.leader_fill_id)
+        reason = ""
+        if self.ledger is None:
+            reason = "no ledger to prove the leader close"
+        else:
+            verdict, reduces = self.ledger.classify_leader_side_for_wallet(wallet, fill.coin, fill.side)
+            before = fnum(self.ledger.sleeve(wallet, fill.coin).get("signed_size"), 0.0)
+            after = before + ManualLedger.signed_delta(fill.side, fnum(fill.size, 0.0))
+            if verdict != "EXIT" or not reduces:
+                reason = f"leader {fill.side} is not a reduce of the ledger position ({verdict})"
+            elif abs(after) > POSITION_EPSILON:
+                reason = f"leader {fill.side} {fill.size} is a partial reduce (sleeve {before} -> {after}), not a close"
+        generation = str(self.ledger.sleeve(wallet, fill.coin).get("position_id") or "") if self.ledger is not None else ""
+        claimed: List[Dict[str, Any]] = []
+        for sid, r in candidates:
+            why = reason or ("" if generation and str(r.get("position_id") or "") == generation
+                             else "standing close is not proven to belong to the leader's current position generation")
+            if why:
+                self._report_preserved_standing_close(sid, r, fill, why)
+                continue
+            r["withdraw_pending"] = True
+            r["withdraw_pending_fill_id"] = fill.leader_fill_id
+            r["withdraw_pending_ms"] = utc_now_ms()
+            if not r.get("withdrawing"):
+                r["withdrawing"] = True
+                claimed.append({**dict(r), "sleeve_id": sid})
+        if claimed or any(r.get("withdraw_pending_fill_id") == fill.leader_fill_id for _, r in candidates):
+            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+        return claimed
+
+    def _report_preserved_standing_close(self, sid: str, row: Dict[str, Any], fill: LeaderFill, why: str) -> None:
+        """Alert only: the standing close is kept and the gap is written for review."""
+        try:
+            self.audit.append_reconciliation(
+                "LEADER_CLOSE", "STANDING_CLOSE_PRESERVED_UNPROVEN", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, intent_id=str(row.get("intent_id") or ""), coin=fill.coin,
+                exchange_order_id=str(row.get("oid") or ""), action="PRESERVED_ALERT_FOR_REVIEW",
+                terminal_state="STANDING_CLOSE_PRESERVED_UNPROVEN", notes=f"sleeve {sid}: {why}")
+        except Exception as exc:
+            log_error("report_preserved_standing_close", exc)
+
+    def _withdraw_standing_closes(self, claimed: List[Dict[str, Any]], fill: Optional[LeaderFill]) -> List[Dict[str, Any]]:
+        """Cancel each verified standing close. Removed from the registry only once the exchange confirms it is gone
+        (cancelled or already filled). A partial fill during the cancel is reported as an owed remainder, never sent.
+        A failed cancel is kept registered, unclaimed, and reported."""
+        gone_rows: List[Dict[str, Any]] = []
+        for row in claimed:
+            sleeve_id, oid = str(row.pop("sleeve_id")), str(row.get("oid"))
+            gone, error, outcome = False, "", ""
+            try:
+                exchange, sdk_coin = self._exchange_client_for_coin(str(row.get("coin")))
+                response = self._cancel_order(exchange, sdk_coin or str(row.get("sdk_coin")), oid)
+                statuses = ((response or {}).get("response", {}).get("data", {}).get("statuses", [])
+                            if isinstance(response, dict) else [])
+                first = statuses[0] if statuses else None
+                if first == "success":
+                    gone, outcome = True, "STANDING_CLOSE_WITHDRAWN"
+                elif isinstance(first, dict) and re.search(r"already canceled|filled|never placed", str(first.get("error", "")), re.I):
+                    gone, outcome = True, "STANDING_CLOSE_ALREADY_GONE"
+                if not gone:
+                    error = json.dumps(response, default=str)[:300]
+            except Exception as exc:
+                error = repr(exc)
+            filled = 0.0
+            if gone:
+                try:
+                    filled = self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
+                except Exception as exc:
+                    log_error("standing_close_filled_size", exc)
+                    # Fills unknown after a confirmed cancel: never released, never a guess. The row stays registered for a
+                    # bounded retry, is marked cancel_confirmed (so it no longer blocks other closes), and alerts visibly.
+                    attempts = 0
+                    with self._resting_lock:
+                        live = self._standing_closes.get(sleeve_id)
+                        if live is not None and str(live.get("oid")) == oid:
+                            live["withdraw_pending"] = live.get("withdraw_pending") or "fills unknown after cancel"
+                            live["cancel_confirmed"] = True
+                            live["fills_unknown_attempts"] = int(fnum(live.get("fills_unknown_attempts"), 0)) + 1
+                            attempts = live["fills_unknown_attempts"]
+                            live.pop("withdrawing", None)
+                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    if attempts >= STANDING_FILLS_ALERT_AFTER:
+                        log_error("standing_close_fills_unknown", RuntimeError(
+                            f"RED: standing close {oid} on {sleeve_id} cancelled but its fills are unreadable "
+                            f"(attempt {attempts}); held, not released"))
+                        self.audit.append_reconciliation(
+                            "EXIT_RECOVERY", "STANDING_CLOSE_FILLS_UNKNOWN", leader_wallet=str(row.get("wallet") or ""),
+                            intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""),
+                            exchange_order_id=oid, severity="CRITICAL", terminal_state="STANDING_FILLS_UNKNOWN",
+                            action="HELD_NOT_RELEASED",
+                            notes=f"sleeve {sleeve_id}: cancelled; fill size unreadable on attempt {attempts}; retry bounded at {STANDING_FILLS_RETRY_CAP}")
+                    continue
+            netted_now = 0.0
+            if gone and row.get("reservation_id") and getattr(self, "ledger", None) is not None:
+                # Cancel confirmed and fills read: the unfilled remainder is no longer live, but the proven filled part is
+                # still unbooked and keeps its protection under the reservation (R2: never final_size=0 over fills).
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=filled)
+            with self._resting_lock:
+                live = self._standing_closes.get(sleeve_id)
+                if live is not None and str(live.get("oid")) == oid:
+                    if gone:
+                        netted_now = fnum(live.get("netted_size"), 0.0)
+                        self._standing_closes.pop(sleeve_id, None)
+                    else:
+                        live.pop("withdrawing", None)
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            if gone and netted_now - filled > POSITION_EPSILON:
+                owed_rest = round(netted_now - filled, 10)
+                try:
+                    queued = self.owed.add(str(row.get("wallet") or ""), str(row.get("coin") or ""),
+                                           str(row.get("side") or "").upper(), owed_rest,
+                                           f"{row.get('intent_id') or oid}:netted-remainder", utc_now_ms(), held=False)
+                except Exception as exc:
+                    queued = False
+                    log_error("standing_close_netted_remainder", exc)
+                if not queued:
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "STANDING_CLOSE_NETTED_REMAINDER_NOT_QUEUED", leader_wallet=str(row.get("wallet") or ""),
+                        intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""), exchange_order_id=oid,
+                        action="MANUAL_REVIEW_OWED_REMAINDER", terminal_state="STANDING_CLOSE_NETTED_REMAINDER_NOT_QUEUED",
+                        severity="CRITICAL", notes=f"sleeve {sleeve_id}: {owed_rest} netted against this close was not owed")
+            if not gone:
+                if fill is not None:
+                    self._report_preserved_standing_close(sleeve_id, row, fill, f"cancel failed, kept for retry: {error}")
+                else:
+                    self.audit.append_reconciliation(
+                        "LEADER_CLOSE", "STANDING_CLOSE_WITHDRAW_RETRY_FAILED", leader_wallet=str(row.get("wallet") or ""),
+                        leader_fill_id=str(row.get("withdraw_pending_fill_id") or ""),
+                        intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""),
+                        exchange_order_id=oid, action="KEEP_PENDING_WITHDRAWAL",
+                        terminal_state="STANDING_CLOSE_WITHDRAW_PENDING", notes=f"sleeve {sleeve_id}: {error}")
+            elif filled > 0:
+                if fill is not None:
+                    self._report_preserved_standing_close(sleeve_id, row, fill,
+                                                          f"partial fill {filled} during cancel; owed remainder for review")
+                else:
+                    self.audit.append_reconciliation(
+                        "LEADER_CLOSE", "STANDING_CLOSE_PARTIAL_DURING_RETRY", leader_wallet=str(row.get("wallet") or ""),
+                        leader_fill_id=str(row.get("withdraw_pending_fill_id") or ""), intent_id=str(row.get("intent_id") or ""),
+                        coin=str(row.get("coin") or ""), exchange_order_id=oid, action="OWED_REMAINDER_FOR_REVIEW",
+                        terminal_state="STANDING_CLOSE_PARTIAL_DURING_RETRY",
+                        notes=f"sleeve {sleeve_id}: partial fill {filled} during a retried cancel")
+            if gone:
+                gone_rows.append({**row, "withdraw_outcome": outcome})
+                self.audit.append_reconciliation(
+                    "LEADER_CLOSE", outcome, leader_wallet=str(row.get("wallet") or ""),
+                    leader_fill_id=str((fill.leader_fill_id if fill is not None else row.get("withdraw_pending_fill_id")) or ""),
+                    intent_id=str(row.get("intent_id") or ""), coin=str(row.get("coin") or ""),
+                    exchange_order_id=oid, action="STANDING_CLOSE_TERMINAL",
+                    terminal_state=outcome, notes=f"sleeve {sleeve_id}: exchange confirmed gone")
+        return gone_rows
+
+    def _pending_withdrawal_keys(self) -> List[Tuple[str, str]]:
+        """Each order with a durable withdraw_pending marker: ("resting", oid) or ("standing", sleeve_id)."""
+        with self._resting_lock:
+            keys = [("resting", str(oid)) for oid, r in self._resting_entries.items() if r.get("withdraw_pending")]
+            keys += [("standing", str(sid)) for sid, r in self._standing_closes.items() if r.get("withdraw_pending")]
+        return keys
+
+    def retry_pending_withdrawal(self, kind: str, key: str) -> List[Dict[str, Any]]:
+        """Retry ONE pending withdrawal and claim it first, so no other path cancels the same order at the same time.
+        Returns the rows confirmed gone (resting limits and standing closes), so their fills can be owned."""
+        if kind == "resting":
+            with self._resting_lock:
+                live = self._resting_entries.get(key)
+                rows = self._claim_rows([live]) if live is not None and live.get("withdraw_pending") else []
+            if not rows:
+                return []
+            label = str(rows[0].get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED")
+            return self._withdraw_rows(rows, f"retry of a failed withdrawal ({rows[0].get('withdraw_pending')})", "", label)
+        with self._resting_lock:
+            live = self._standing_closes.get(key)
+            if live is None or not live.get("withdraw_pending") or live.get("withdrawing"):
+                return []
+            if int(fnum(live.get("fills_unknown_attempts"), 0)) >= STANDING_FILLS_RETRY_CAP:
+                if not live.get("retry_capped_alerted"):  # once, so the stop is visible and not silent
+                    live["retry_capped_alerted"] = True
+                    atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "STANDING_CLOSE_FILLS_RETRY_CAPPED", leader_wallet=str(live.get("wallet") or ""),
+                        intent_id=str(live.get("intent_id") or ""), coin=str(live.get("coin") or ""),
+                        exchange_order_id=str(live.get("oid") or ""), severity="CRITICAL",
+                        terminal_state="STANDING_FILLS_UNKNOWN", action="RETRY_STOPPED_HELD",
+                        notes=f"fill size still unreadable after {STANDING_FILLS_RETRY_CAP} attempts; held for operator review")
+                return []
+            live["withdrawing"] = True
+            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            row = {**dict(live), "sleeve_id": key}
+        return self._withdraw_standing_closes([row], None)
 
     def retry_pending_withdrawals(self) -> List[Dict[str, Any]]:
-        """Each cycle: retry withdrawals that failed (the leader may never trade that coin again)."""
-        with self._resting_lock:
-            rows = self._claim_rows([r for r in self._resting_entries.values() if r.get("withdraw_pending")])
+        """Synchronous retry of every pending withdrawal, one order at a time. Used where no background is wanted."""
         withdrawn: List[Dict[str, Any]] = []
-        for label in sorted({str(r.get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED") for r in rows}):
-            same = [r for r in rows if str(r.get("withdraw_label") or "RESTING_ENTRY_CANCELLED_LEADER_REDUCED") == label]
-            withdrawn += self._withdraw_rows(same, f"retry of a failed withdrawal ({same[0].get('withdraw_pending')})", "", label)
+        for kind, key in self._pending_withdrawal_keys():
+            withdrawn += self.retry_pending_withdrawal(kind, key)
         return withdrawn
+
+    def queue_pending_withdrawal_retry(self, on_withdrawn: Optional[Callable[[List[Dict[str, Any]]], None]] = None) -> bool:
+        """Off-cycle and per order: each pending withdrawal runs on its own background thread, and an order whose retry
+        is still running is not started again. Returns at once, so a blocked cancel holds only its own order."""
+        started = False
+        with self._pending_withdrawal_retry_lock:
+            self._retry_workers = {k: t for k, t in self._retry_workers.items() if t.is_alive()}
+            for kind, key in self._pending_withdrawal_keys():
+                if (kind, key) in self._retry_workers:
+                    continue
+
+                def run(kind: str = kind, key: str = key) -> None:
+                    try:
+                        withdrawn = self.retry_pending_withdrawal(kind, key)
+                        if withdrawn and on_withdrawn is not None:
+                            on_withdrawn(withdrawn)
+                    except Exception as exc:
+                        log_error("retry_pending_withdrawal", exc)
+
+                worker = threading.Thread(target=run, name=f"pending-withdrawal-{kind}-{key[:16]}", daemon=True)
+                self._retry_workers[(kind, key)] = worker
+                worker.start()
+                started = True
+        return started
 
     def _claim_rows(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Under _resting_lock: mark rows as being withdrawn so no other path cancels the same limit at the same
@@ -4994,9 +7249,16 @@ class SenderGateway:
             )
         return withdrawn
 
-    def find_open_entry_order(self, raw_coin: str, sdk_coin: str, side: str, px: float, size: float) -> str:
+    def find_open_entry_order(self, raw_coin: str, sdk_coin: str, side: str, px: float, size: float,
+                              cloid: str = "") -> str:
         """After an exception while placing a resting limit: is it live on the exchange? Matched on coin, side,
-        price and size in the follower's open orders. Returns its oid, or "" if not found/unreadable."""
+        price and size in the follower's open orders AND on the engine's own client order id. Price, size and side
+        alone are not proof: a foreign order can match them (Astra 3aa3243c finding 3, OID 777). Returns its oid, or
+        "" if not found, unreadable, or not carrying this engine's cloid."""
+        # INVARIANT: P0 item 3, coordinator 20261211 14:26Z. Positive linkage (cloid) before the caller may call it ours.
+        want_cloid = str(cloid or "").strip().lower()
+        if not want_cloid:
+            return ""
         text = str(raw_coin or "").strip()
         dex = text.split(":", 1)[0].strip().lower() if ":" in text else ""
         res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": dex} if dex else {})}],
@@ -5004,8 +7266,11 @@ class SenderGateway:
         for o in (res.get("data") if res.get("ok") and isinstance(res.get("data"), list) else []):
             if (isinstance(o, dict) and str(o.get("coin", "")).upper() == str(sdk_coin).upper()
                     and str(o.get("side", "")).upper() == ("B" if side == "BUY" else "A")
-                    and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)):
-                return str(o.get("oid", ""))
+                    and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)
+                    and str(o.get("cloid") or "").strip().lower() == want_cloid):
+                # INVARIANT: review of 28b76b28 (2): a null or non-numeric oid is no order id; it is never a resting order.
+                found = "" if o.get("oid") is None else str(o.get("oid")).strip()
+                return found if found and found.lower() != "none" else ""
         return ""
 
     @staticmethod
@@ -5019,6 +7284,19 @@ class SenderGateway:
 
     def _exchange_client_for_coin(self, raw_coin: str) -> Tuple[Any, str]:
         resolved = self._resolve_coin(raw_coin)
+        if not resolved.get("ok") and ":" in str(raw_coin or ""):
+            # _fetch_builder_meta latches a DEX as fetched before it fetches. A market listed after that fetch would
+            # never resolve, so a cancel forces one refresh of its DEX, at most once per 60 s per DEX.
+            dex = str(raw_coin).strip().split(":", 1)[0].lower()
+            last = getattr(self, "_cancel_meta_refresh_ms", None)
+            if last is None:
+                last = self._cancel_meta_refresh_ms = {}
+            now_ms = utc_now_ms()
+            if now_ms - int(last.get(dex, 0)) >= 60_000:
+                last[dex] = now_ms
+                self._builder_meta_fetched.pop(dex, None)
+                self._fetch_builder_meta(dex)
+                resolved = self._resolve_coin(raw_coin)
         if not resolved.get("ok"):
             raise ValueError(f"symbol unresolved for cancel: {raw_coin}")
         private_key = os.getenv("HL_LIVE_HL_PRIVATE_KEY", "").strip()
@@ -5037,7 +7315,15 @@ class SenderGateway:
                 "rests until filled or the leader reduces/closes; reconcile on the exchange if needed")
         if ok and status == "ORDER_RESTING":
             self._register_resting_entry(intent, sdk_coin, oid, px, size, why)
+            if not missed.get("take"):  # Boss 12-08 tolerance ruling: open outside tolerance rests at leader price + alert
+                self.audit.append_reconciliation(
+                    "MISSED_ENTRY_TOLERANCE", "OPEN_OUTSIDE_TOLERANCE_REST_AT_LEADER",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"adverse_bps={missed.get('adverse_bps', 0.0):.2f}; limit={px}; leader_px={missed.get('leader_px')}; "
+                          f"market_px={missed.get('market_px')}; oid={oid}; {why}")
         return ok, status, {
+
             "exchange_response": response, "oid": oid, "limit_px": px, "wire_size": size,
             "copy_notional": abs(size * px), "exchange_called": True, "error": error, "timing": timing,
             "reject_category": "" if ok else classify_reject_category(error, response),
@@ -5048,18 +7334,53 @@ class SenderGateway:
             "order_type": "REAL_GTC_MISSED_ENTRY_LIMIT", "reduce_only_sent": False, "notes": note,
         }
 
-    def _reserve_exchange_order_slot(self) -> int:
-        """Reserve a monotonic exchange-call slot; callers wait after this method releases the lock."""
+    def _reserve_exchange_order_slot(self, paced: bool = True) -> int:
+        """Admit the next physical call at its monotonic start time; closes jump queued entries."""
         min_gap_ms = max(0, int(fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)))
-        now_ms = utc_now_ms()
-        with self._exchange_order_lock:
-            slot_ms = max(
-                self._last_exchange_order_ms + min_gap_ms,
-                self._exchange_rate_limit_cooldown_until_ms,
-                now_ms,
-            )
-            self._last_exchange_order_ms = max(self._last_exchange_order_ms, slot_ms)
-        return slot_ms
+        condition = getattr(self, "_exchange_order_condition", None)
+        if condition is None:  # lightweight callers/tests may construct the gateway without __init__
+            lock = getattr(self, "_exchange_order_lock", None) or threading.Lock()
+            condition = threading.Condition(lock)
+            self._exchange_order_condition = condition
+            self._exchange_order_waiters = []
+            self._exchange_order_sequence = 0
+            self._last_exchange_order_monotonic = 0.0
+        ticket = object()
+        with condition:
+            self._exchange_order_sequence += 1
+            item = (0 if not paced else 1, self._exchange_order_sequence, ticket, paced)
+            self._exchange_order_waiters.append(item)
+            self._exchange_order_waiters.sort(key=lambda queued: (queued[0], queued[1]))
+            wake_state = {"scheduled": False}
+
+            def wake_waiters() -> None:
+                with condition:
+                    wake_state["scheduled"] = False
+                    condition.notify_all()
+
+            def ready() -> bool:
+                first = self._exchange_order_waiters[0]
+                if first[2] is not ticket:
+                    return False
+                if not first[3]:
+                    return True
+                remaining = (getattr(self, "_last_exchange_order_monotonic", 0.0)
+                             + min_gap_ms / 1000.0 - time.monotonic())
+                if remaining <= 0:
+                    return True
+                if not wake_state["scheduled"]:
+                    timer = threading.Timer(remaining, wake_waiters)
+                    timer.daemon = True
+                    timer.start()
+                    wake_state["scheduled"] = True
+                return False
+
+            condition.wait_for(ready)
+            self._exchange_order_waiters.pop(0)
+            self._last_exchange_order_monotonic = time.monotonic()
+            self._last_exchange_order_ms = utc_now_ms()
+            condition.notify_all()
+            return self._last_exchange_order_ms
 
     def _note_exchange_rate_limit(self, error_text: str) -> None:
         if classify_reject_category(error_text, None) != "RATE_LIMIT_OR_TIMEOUT":
@@ -5102,7 +7423,13 @@ class SenderGateway:
                         parsed[canonical_coin_key(k)] = fnum(v, 0.0)
                 return parsed, ""
             return {}, "exchange raw.assetPositions unavailable"
-        return ExchangeReconciler._positions_from_snapshot(raw), ""
+        parsed = ExchangeReconciler._positions_from_snapshot(raw)
+        # raw clearinghouseState omits XYZ; overlay the XYZ values only when this snapshot's XYZ read succeeded
+        pbc = snapshot.get("positions_by_coin")
+        for k, v in (pbc.items() if isinstance(pbc, dict) and snapshot.get("xyz_read_ok") is True else []):
+            if canonical_coin_key(k).startswith("XYZ:"):
+                parsed[canonical_coin_key(k)] = fnum(v.get("signed_size") if isinstance(v, dict) else v, 0.0)
+        return parsed, ""
 
     def _manual_sleeves_for_coin(self, coin: str) -> List[Tuple[str, Dict[str, Any]]]:
         if not self.ledger:
@@ -5150,6 +7477,25 @@ class SenderGateway:
             ),
         }
 
+    def _hold_close_no_ownership(self, intent: Intent, reason: str) -> None:
+        """Hold an owned close refused before sending, for the existing owed-close consumer."""
+        if classify_send_lifecycle(intent) not in {"REDUCE", "EXIT"} and not intent.reduce_only_intended:
+            return
+        try:
+            wallet = normalise_wallet(intent.fill.leader_wallet)
+            key = canonical_coin_key(intent.fill.coin)
+            sleeve = self._sleeve_now(intent)
+            amount = abs(fnum(intent.copy_size, 0.0))
+            self.owed.add(wallet, key, intent.copy_side, amount, intent.intent_id, utc_now_ms(),
+                          sleeve_after=sleeve, held=True)
+            log_error("close_held_no_ownership", RuntimeError(
+                f"CLOSE_HELD_NO_OWNERSHIP coin={key} wallet={wallet} side={intent.copy_side} size={amount} "
+                f"intent={intent.intent_id}: {reason}"))
+        except ValueError as exc:
+            log_error("close_held_no_ownership", exc)
+        except Exception as exc:
+            log_error("close_held_no_ownership", exc)
+
     def _pre_send_ownership_gate(self, intent: Intent) -> Tuple[bool, Dict[str, Any]]:
         coin_key = canonical_coin_key(intent.fill.coin)
         lifecycle = classify_send_lifecycle(intent)
@@ -5159,6 +7505,10 @@ class SenderGateway:
         exchange, exchange_reason = self._persisted_exchange_positions()
         if exchange_reason:
             return False, self._ownership_gate_block(intent, "OWNERSHIP_GATE_MISSING_EXCHANGE_PROOF", exchange_reason)
+        snap = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
+        if lifecycle in {"ENTRY", "ADD"} and coin_key.startswith("XYZ:") and not (isinstance(snap, dict) and snap.get("xyz_read_ok") is True):
+            # the XYZ read failed, so the account may hold an unseen XYZ position; closes are never blocked here
+            return False, self._ownership_gate_block(intent, "XYZ_READ_UNVERIFIED_ENTRY_BLOCKED", "XYZ positions were not read this cycle; no new entries or adds in an XYZ coin until the read succeeds")
         exchange_net = fnum(exchange.get(coin_key), 0.0)
         manual_net = self.ledger.coin_net(coin_key) if self.ledger else 0.0
         sleeves = self._manual_sleeves_for_coin(coin_key)
@@ -5172,8 +7522,13 @@ class SenderGateway:
         tol = max(POSITION_EPSILON, 1e-9 * max(abs(manual_net), abs(exchange_net)))
         unexplained = (abs(exchange_net) > abs(manual_net) + tol
                        or (abs(exchange_net) > tol and manual_net * exchange_net < 0))
+        # Boss ruling 10 Dec 09:10Z: a coin the follower holds outside the engine (known_external_coins) is never adopted,
+        # closed or blocked on. Our copy goes into our own sleeve only, so the surplus of exchange over the sleeve is the outside
+        # holding and does not count as unexplained. Sign conflicts were refused above.
+        known_external = {canonical_coin_key(x) for x in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
+        external_holding = coin_key in known_external
         if lifecycle in {"ENTRY", "ADD"}:
-            if unexplained:
+            if unexplained and not (external_holding and abs(manual_net) <= POSITION_EPSILON):
                 # the engine could open here but never close (closes into an unexplained position are refused
                 # below), so each round trip would leave another position it can't close: no entries either
                 block = self._ownership_gate_block(
@@ -5195,7 +7550,7 @@ class SenderGateway:
         if lifecycle in {"REDUCE", "EXIT"} or intent.reduce_only_intended:
             # never close into a position the engine's own sleeves don't explain (another bot's or a person's,
             # e.g. the mainnet leftovers): the exchange holding MORE than the sleeves' sum, or the other way
-            if unexplained:
+            if unexplained and not (external_holding and abs(manual_net) > POSITION_EPSILON):
                 block = self._ownership_gate_block(
                     intent, "OWNERSHIP_GATE_UNEXPLAINED_EXCHANGE_POSITION",
                     f"exchange holds {exchange_net} but the engine's own sleeves explain {manual_net}; not closing into "
@@ -5203,6 +7558,7 @@ class SenderGateway:
                     manual_net, exchange_net,
                 )
                 block["operator_action"] = "MANUAL_REVIEW_UNEXPLAINED_EXCHANGE_POSITION"
+                self._hold_close_no_ownership(intent, "exchange position not explained by our sleeves")
                 return False, block
         if len(live_sleeves) > 1:
             # For EXIT/REDUCE: ownership is unambiguous — the leader_wallet identifies the
@@ -5214,6 +7570,7 @@ class SenderGateway:
             wallet_pos = fnum((sleeve or {}).get("signed_size"), 0.0)
             close_delta = ManualLedger.signed_delta(intent.copy_side, max(abs(intent.copy_size), 1.0))
             if sleeve is None or abs(wallet_pos) <= POSITION_EPSILON or wallet_pos * close_delta >= 0:
+                self._hold_close_no_ownership(intent, "no matching wallet sleeve for this close")
                 return False, self._ownership_gate_block(
                     intent, "OWNERSHIP_GATE_NO_MATCHING_WALLET_SLEEVE",
                     "close intent has no matching manual wallet sleeve for coin/direction",
@@ -5221,7 +7578,27 @@ class SenderGateway:
                 )
         return True, {}
 
+    def _note_settings_fault_row(self, intent: "Intent", lifecycle: str) -> None:
+        """Name the settings fault on the banner/alert path every time a send is decided under it."""
+        try:
+            self.audit.append_reconciliation(
+                "SETTINGS_UNREADABLE", "SETTINGS_UNREADABLE",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=str(intent.fill.leader_fill_id),
+                intent_id=str(intent.intent_id), coin=canonical_coin_key(intent.fill.coin),
+                action=("CLOSE_ALLOWED_DESPITE_SETTINGS_FAULT" if lifecycle in {"EXIT", "REDUCE"}
+                        else "NO_SEND_SETTINGS_FAULT"),
+                reject_category="SETTINGS_UNREADABLE", terminal_state="SETTINGS_UNREADABLE",
+                notes="settings unreadable: closes still send, entries blocked; %s" % (str(getattr(self.cfg, "settings_fault", ""))[:160],),
+            )
+        except Exception:
+            pass
+
     def _append_local_block_reconciliation(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
+        if status == "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED":
+            # One row (one alert) per audit outage, not per refused retry: the held close is re-offered on its own pace.
+            if self.__dict__.get("_audit_outage_open"):
+                return
+            self._audit_outage_open = True
         terminal = str(result.get("terminal_state") or status)
         lifecycle = classify_send_lifecycle(intent)
         reject_category = str(result.get("reject_category") or "OWNERSHIP_CONTRACT_BLOCK")
@@ -5298,15 +7675,18 @@ class SenderGateway:
         return intent.intent_id in known
 
     def _record_placed_order(self, intent: Intent, oid: str, size: float, px: float, reduce_only: bool, order_type: str,
-                             terminal_state: str, action: str, notes: str) -> None:
+                             terminal_state: str, action: str, notes: str, *, intent_id: str, cloid: str) -> None:
         """Every order the engine places is in send_attempts with its order id, so its fills (now or later) are
         matched to the ledger. Run 4: standing recovery closes were only in reconciliation.csv, the copy poll could
-        not match their fills, and the ledger kept positions the exchange had closed."""
+        not match their fills, and the ledger kept positions the exchange had closed.
+        R1 (10 Dec): the row names the PHYSICAL order: its own cloid, the id it is filed under (the reservation for a
+        recovery close, never the IOC's id) and the attempt id the normal send path derives from that pair, so durable
+        replay matches it and a second recording of the same order is the same row."""
         delta = ManualLedger.signed_delta(intent.copy_side, size)
         self.audit.append_send_attempt({
             "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
-            "attempt_id": stable_hash(["attempt", intent.intent_id, oid, order_type]),
-            "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+            "attempt_id": stable_hash(["attempt", intent_id, cloid]), "cloid": cloid,
+            "intent_id": intent_id, "leader_fill_id": intent.fill.leader_fill_id,
             "leader_wallet": intent.fill.leader_wallet, "coin": intent.fill.coin, "side": intent.copy_side,
             "order_type": order_type, "limit_price": px, "copy_size": size, "copy_notional": abs(size * px),
             "reduce_only_sent": str(bool(reduce_only)), "sleeve_id": intent.sleeve_id, "position_id": intent.position_id,
@@ -5322,9 +7702,26 @@ class SenderGateway:
                                  timing: Dict[str, Any]) -> Tuple[float, Optional[Tuple[bool, str, Dict[str, Any]]]]:
         """Before a sleeve's next close: withdraw its standing recovery close, so the two never both fill (the
         surplus would close another leader's position on the shared account). If it already filled, this close
-        is smaller by its size. If the cancel fails, the standing close keeps working and this one is not sent."""
+        is smaller by its size. If the cancel fails, keep tracking the standing order but let this close continue to
+        the fresh close-to-target sizing gate."""
         with self._resting_lock:
-            row = dict(self._standing_closes.get(intent.sleeve_id) or {})
+            live = self._standing_closes.get(intent.sleeve_id)
+            row = dict(live or {})
+            if live and (live.get("withdrawing") or live.get("withdraw_pending")):
+                if str(live.get("side") or "").upper() in {"", intent.copy_side.upper()}:
+                    before = wire_size
+                    wire_size = self._floor_wire_size(
+                        max(0.0, wire_size - abs(fnum(live.get("size"), wire_size))), sz_dec)
+                    netted = before - wire_size
+                    if netted > POSITION_EPSILON:
+                        # this close was sized net of the standing close; if that cancel later confirms gone unfilled,
+                        # the netted size is owed (see _withdraw_standing_closes), never silently dropped
+                        live["netted_size"] = round(fnum(live.get("netted_size"), 0.0) + netted, 10)
+                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                return wire_size, None
+            if live:
+                live["withdrawing"] = True
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
         if not row:
             return wire_size, None
         oid, outcome, error = str(row.get("oid")), "", ""
@@ -5343,20 +7740,61 @@ class SenderGateway:
         note = (f"standing recovery close {row.get('side')} {row.get('size')} (order {oid}) for sleeve {intent.sleeve_id}; "
                 f"next close intent_id={intent.intent_id}")
         if not outcome:
-            detail = f"{note}: cancel failed ({error}); it keeps working, this close is not sent"
-            return wire_size, (False, "SEND_NOT_ATTEMPTED_STANDING_CLOSE_IN_PLACE", {
-                "status": "STANDING_CLOSE_IN_PLACE", "error": error, "exchange_response": {}, "oid": "",
-                "exchange_called": False, "write_send_attempt": True, "notes": detail, "reject_category": "",
-                "terminal_state": "PENDING_EXIT_GUARD_ACTIVE", "operator_action": "NO_SEND_PENDING_EXIT_IN_FLIGHT",
-                "timing": timing})
+            with self._resting_lock:
+                live = self._standing_closes.get(intent.sleeve_id)
+                if live is not None and str(live.get("oid")) == oid:
+                    live.pop("withdrawing", None)
+                    atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+            # A failed cancel leaves this recovery size live. Reserve its full remaining
+            # size against a same-side close, conservatively assuming none has filled,
+            # so both orders cannot close more than the new intent requires.
+            if str(row.get("side") or "").upper() in {"", intent.copy_side.upper()}:
+                pending_size = abs(fnum(row.get("size"), wire_size))
+                wire_size = self._floor_wire_size(max(0.0, wire_size - pending_size), sz_dec)
+            detail = (f"{note}: cancel failed ({error}); it keeps working; "
+                      f"this close continues with {wire_size} reserved-size remainder")
+            self.audit.append_reconciliation(
+                "EXIT_RECOVERY", "STANDING_CLOSE_CANCEL_FAILED_CLOSE_CONTINUES",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, coin=intent.fill.coin, exchange_order_id=oid,
+                action="CLOSE_CONTINUES_WITH_STANDING_RECOVERY",
+                terminal_state="STANDING_CLOSE_CANCEL_FAILED_CLOSE_CONTINUES",
+                engine_can_send="True",
+                notes=f"{detail}; the close continues through fresh close-to-target sizing",
+            )
+            return wire_size, None
+        if row.get("reservation_id") and getattr(self, "ledger", None) is not None and outcome:
+            # Cancel confirmed AND fills proven: the unfilled remainder is no longer live, so its reservation is released.
+            # With fills unreadable the reservation stays held (never released on a guess).
+            try:
+                # The proved fill stays reserved until it is booked; only a zero fill releases the reservation (10 Dec review).
+                filled = self._standing_filled_size_strict(oid, fnum(row.get("size"), 0.0))
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(str(row["reservation_id"]), final_size=max(0.0, filled))
+            except Exception as exc:
+                log_error("standing_close_filled_size", exc)
         with self._resting_lock:
-            self._standing_closes.pop(intent.sleeve_id, None)
+            live = self._standing_closes.get(intent.sleeve_id)
+            if live is not None and str(live.get("oid")) == oid:
+                self._standing_closes.pop(intent.sleeve_id, None)
             atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
         self.audit.append_reconciliation(
             "EXIT_RECOVERY", outcome, leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
             intent_id=str(row.get("intent_id") or ""), coin=intent.fill.coin, exchange_order_id=oid,
             action="NO_ACTION_STANDING_CLOSE_REPLACED", terminal_state=outcome, notes=note)
-        filled = self._standing_filled_size(oid, fnum(row.get("size")))
+        # The cancel is confirmed: the standing order can no longer fill, so its unbooked reservation is released here.
+        # Any fill it already took is handled below against the sleeve, so the next close is not sized around it (10 Dec).
+        _rid = str(row.get("reservation_id") or row.get("intent_id") or "")  # the id the standing close reserved under
+        try:
+            filled = self._standing_filled_size_strict(oid, fnum(row.get("size")))
+            fills_proven = True
+        except Exception as exc:
+            # No fill proof: the reservation stays held (the background pass resolves it by exchange evidence).
+            log_error("standing_close_fills_unproven", exc)
+            filled = self._standing_filled_size(oid, fnum(row.get("size")))  # conservative sizing, as before
+            fills_proven = False
+        if _rid and self.ledger is not None and fills_proven:
+            # Keep the proved unbooked fill reserved until it is booked; only a zero fill releases the reservation.
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(_rid, final_size=max(0.0, filled))
         if filled > 0 and self.ledger is not None:
             # it (part-)filled: never close more than the sleeve holds once that fill is counted, whether or not the
             # ledger has seen it yet (a surplus would close another leader's position on the shared account)
@@ -5367,7 +7805,10 @@ class SenderGateway:
                     except TypeError:
                         self.truth_refresh()
                 left = abs(fnum(self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin).get("signed_size"), 0.0))
-                left -= max(0.0, filled - self._owned_fill_size(oid))
+                # Single subtraction (10 Dec review): a proved fill held by the reservation is already capped out of the next
+                # close's reserve, so it is not subtracted from the sleeve here as well.
+                reserved_by_row = bool(_rid and self.ledger is not None and fills_proven and _rid in self.ledger._close_reserved())
+                left -= 0.0 if reserved_by_row else max(0.0, filled - self._owned_fill_size(oid))
             except Exception as exc:
                 log_error("standing_close_refresh", exc)
                 left = wire_size - filled
@@ -5380,6 +7821,15 @@ class SenderGateway:
                     "terminal_state": "PENDING_EXIT_GUARD_ACTIVE", "operator_action": "NO_SEND_PENDING_EXIT_IN_FLIGHT",
                     "timing": timing})
         return wire_size, None
+
+    def _standing_filled_size_strict(self, oid: str, size: float) -> float:
+        """Standing close fill size from the exchange, or RuntimeError when it cannot be read. Never a guess."""
+        res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "orderStatus", "user": USER_WALLET, "oid": int(oid)}],
+                              HL_INFO_URL, HTTP_TIMEOUT_SEC)[0]
+        order = ((res.get("data") or {}).get("order") or {}).get("order") if isinstance(res, dict) and res.get("ok") else None
+        if not isinstance(order, dict) or order.get("origSz") is None or order.get("sz") is None:
+            raise RuntimeError("standing close fill size unreadable")
+        return max(0.0, _strict_size(order.get("origSz")) - _strict_size(order.get("sz")))
 
     def _standing_filled_size(self, oid: str, size: float) -> float:
         """How much of a standing close filled, from the exchange's order status (original minus remaining size).
@@ -5413,6 +7863,189 @@ class SenderGateway:
         except Exception:
             return 0.0
 
+    def _close_reservation_order_status(self, oid: str = "", cloid: str = "") -> Dict[str, Any]:
+        """Read an ambiguous close order; unreadable status raises so its reservation stays held."""
+        oid, cloid = str(oid or "").strip(), str(cloid or "").strip()
+        if not oid and not cloid:
+            raise RuntimeError("close order status requires an OID or cloid")
+        lookup_id = oid or cloid
+        query_id = int(oid) if oid.isdigit() else lookup_id
+        response = _XNET.post_many(
+            OPEN_ORDERS_FETCHER,
+            [{"type": "orderStatus", "user": USER_WALLET, "oid": query_id}],
+            HL_INFO_URL,
+            HTTP_TIMEOUT_SEC,
+        )[0]
+        if not isinstance(response, dict) or not response.get("ok"):
+            raise RuntimeError("close order status response was not successful")
+        order = ((response.get("data") or {}).get("order") or {}).get("order")
+        if not isinstance(order, dict):
+            if str((response.get("data") or {}).get("status") or "").strip().lower() == "unknownoid":
+                return self._close_order_absence_all_scopes(oid, cloid)
+            raise RuntimeError("close order status record missing")
+        order_state = str(order.get("status") or "").strip().lower()
+        if order_state in {"unknownoid", "unknown oid"}:
+            return self._close_order_absence_all_scopes(oid, cloid)
+        if order_state in {"open", "resting"}:
+            orig_size = _strict_size(order.get("origSz"))
+            remaining = _strict_size(order.get("sz"))
+            return {"state": "open", "filled_size": max(0.0, orig_size - remaining)}
+        if order_state in {"filled", "canceled", "cancelled", "triggered", "margin canceled"}:
+            if order.get("origSz") is None or order.get("sz") is None:
+                raise RuntimeError("close order status lacks fill-size fields")
+            orig_size = _strict_size(order.get("origSz"))
+            remaining = _strict_size(order.get("sz"))
+            filled = max(0.0, orig_size - remaining)
+            return {
+                "state": "filled" if order_state == "filled" else "absent",
+                "filled_size": filled,
+                "no_fill_proved": order_state != "filled",
+            }
+        raise RuntimeError(f"unrecognized close order status: {order_state or 'missing'}")
+
+    def _close_order_absence_all_scopes(self, oid: str, cloid: str = "") -> Dict[str, Any]:
+        """Unknown OIDs are releasable only after every follower DEX scope is readable and clear."""
+        dexes = _follower_dex_names()
+        if dexes is None:
+            raise RuntimeError("cannot prove close order absent across DEX scopes")
+        scopes = [""] + sorted(dexes)
+        results = _XNET.post_many(
+            OPEN_ORDERS_FETCHER,
+            [{"type": "openOrders", "user": USER_WALLET, **({"dex": dex} if dex else {})} for dex in scopes],
+            HL_INFO_URL, HTTP_TIMEOUT_SEC)
+        if len(results) != len(scopes):
+            raise RuntimeError("incomplete all-scope open-orders response")
+        for dex, result in zip(scopes, results):
+            if not (isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), list)):
+                raise RuntimeError(f"open-orders read failed in DEX scope {dex!r}")
+            if any(isinstance(row, dict) and (
+                    (oid and str(row.get("oid")) == oid)
+                    or (cloid and str(row.get("cloid") or "").strip().lower() == cloid.lower())
+            ) for row in result["data"]):
+                return {"state": "open", "filled_size": 0.0}
+        return {"state": "absent", "filled_size": 0.0}
+
+
+    def recover_held_close_reservations(self, limit: int = 8) -> Dict[str, int]:
+        """Recheck a bounded batch of held close reservations whose send evidence is in the bounded tail."""
+        if not self.ledger:
+            return {"attempted": 0, "resolved": 0}
+        try:
+            tail = int(fnum(os.getenv("HL_LIVE_INTEGRITY_TAIL_BYTES"), 24 * 1024 * 1024))
+            sends = read_csv_tail_rows(SEND_ATTEMPTS_CSV, tail)
+        except Exception as exc:
+            log_error("close_reservation_recovery_read", exc)
+            return {"attempted": 0, "resolved": 0}
+        out = self._recover_held_from_rows(sends, limit, full_history=False)
+        return {"attempted": out["attempted"], "resolved": out["resolved"]}
+
+    def recover_held_close_reservations_full_history(self, limit: int = 8) -> Dict[str, int]:
+        """Background only (never the send path): resolve held reservations from the whole send history, and report
+        loudly any hold that has no send evidence at all, since it would otherwise block close capacity forever."""
+        if not self.ledger:
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        with self.ledger._lock:
+            if not any(isinstance(r, dict) and r.get("hold") for r in self.ledger._close_reserved().values()):
+                return {"attempted": 0, "resolved": 0, "no_evidence": 0}  # nothing held: skip the history read
+        try:
+            sends: List[Dict[str, str]] = []
+            for part in audit_history_paths(SEND_ATTEMPTS_CSV):  # rotated segments (oldest first), then current
+                sends.extend(read_csv_rows(part))
+        except Exception as exc:
+            log_error("close_reservation_recovery_history_read", exc)
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        return self._recover_held_from_rows(sends, limit, full_history=True)
+
+    def _kick_close_reservation_recovery(self) -> None:
+        """Non-blocking: start at most one background recovery pass, throttled. Safe to call from the send path."""
+        with _CLOSE_RECOVERY_KICK_LOCK:
+            running = self.__dict__.get("_close_recovery_thread")
+            if running is not None and running.is_alive():
+                return
+            now = time.monotonic()
+            if now - self.__dict__.get("_close_recovery_last", -1e9) < CLOSE_RECOVERY_MIN_INTERVAL_SEC:
+                return
+            self.__dict__["_close_recovery_last"] = now
+            thread = threading.Thread(target=self._close_recovery_pass, name="close-reservation-recovery", daemon=True)
+            self.__dict__["_close_recovery_thread"] = thread
+            thread.start()
+
+    def _close_recovery_pass(self) -> None:
+        try:
+            self.recover_held_close_reservations_full_history(limit=8)
+            ledger = getattr(self, "ledger", None)
+            if ledger is not None:
+                with ledger._lock:
+                    sleeves = sorted({str(v.get("sleeve")) for v in ledger._close_reserved().values()
+                                      if isinstance(v, dict) and v.get("attempts") and v.get("sleeve")})
+                for sleeve in sleeves:
+                    self._reconcile_close_reservations(sleeve)
+        except Exception as exc:
+            log_error("close_reservation_recovery_background", exc)
+
+    def _recover_held_from_rows(self, sends: List[Dict[str, str]], limit: int, full_history: bool) -> Dict[str, int]:
+        # Every distinct (oid, cloid) attempt per intent, not only the latest row: an earlier attempt may still be live.
+        best: Dict[str, Dict[str, Tuple[Tuple[int, float], str, str]]] = {}
+        for row in sends:
+            intent_id = str(row.get("intent_id") or "").strip()
+            oid = str(row.get("exchange_order_id") or "").strip()
+            cloid = str(row.get("cloid") or "").strip()
+            if not intent_id or not (oid or cloid):
+                continue
+            attempt = str(row.get("attempt_id") or "").strip() or cloid or oid
+            rank = (1 if oid else 0, fnum(row.get("created_at_ms"), 0))  # a terminal row with an OID beats a pending one
+            cur = best.setdefault(intent_id, {}).get(attempt)
+            if cur is None or rank >= cur[0]:
+                best[intent_id][attempt] = (rank, oid, cloid)
+        refs: Dict[str, List[Tuple[str, str]]] = {
+            intent_id: [(oid, cloid) for _, oid, cloid in attempts.values()] for intent_id, attempts in best.items()}
+        reservations = self.ledger._close_reserved()
+        held = [(intent_id, row) for intent_id, row in reservations.items()
+                if isinstance(row, dict) and row.get("hold")]
+        if not held:
+            return {"attempted": 0, "resolved": 0, "no_evidence": 0}
+        no_evidence = sum(1 for intent_id, _ in held if intent_id not in refs)
+        if full_history and no_evidence:
+            log_error("close_reservation_no_send_evidence", RuntimeError(
+                f"RED: {no_evidence} held close reservation(s) have no send evidence in full history; still held"))
+        held.sort(key=lambda item: (int(fnum(item[1].get("recovery_attempts"), 0)),
+                                   int(fnum(item[1].get("ts_ms"), 0)), item[0]))
+        cap = min(32, max(0, int(fnum(limit, 8))))
+        attempted = resolved = 0
+        for intent_id, row in held:
+            if attempted >= cap:
+                break
+            pairs = refs.get(intent_id)
+            if not pairs:
+                continue
+            attempted += 1
+            try:
+                filled_total = 0.0
+                terminal = True
+                for oid, cloid in pairs:  # every attempt must be terminal by exchange evidence
+                    status = self._close_reservation_order_status(oid, cloid)
+                    state = str(status.get("state") or "")
+                    if state == "filled" and _strict_size(status.get("filled_size")) > POSITION_EPSILON:
+                        filled_total += _strict_size(status.get("filled_size"))
+                    elif state == "absent" and status.get("no_fill_proved"):
+                        filled_total += _strict_size(status.get("filled_size"))
+                    else:
+                        terminal = False
+                        break
+                if terminal:
+                    self.ledger.settle_close(intent_id, final_size=filled_total)
+                    resolved += 1
+            except Exception as exc:
+                log_error("close_reservation_recovery_status", exc)
+            with self.ledger._lock:
+                current = self.ledger._close_reserved().get(intent_id)
+                if current is not None:
+                    current["recovery_attempts"] = int(fnum(current.get("recovery_attempts"), 0)) + 1
+                    current["recovery_last_ms"] = utc_now_ms()
+                    atomic_write_json(self.ledger._reserve_path, self.ledger._close_reserved())
+        return {"attempted": attempted, "resolved": resolved, "no_evidence": no_evidence}
+
+
     def _queue_exit_recovery_if_needed(
         self,
         exchange: Any,
@@ -5424,16 +8057,42 @@ class SenderGateway:
         parsed_error: str,
         remainder: Optional[float] = None,
         sz_dec: Optional[int] = None,
-    ) -> None:
-        if not self.ledger or not intent.reduce_only_intended or self._exit_recovery_exists(intent):
-            return
+    ) -> bool:
+        if not self.ledger or not intent.reduce_only_intended:
+            return False
+        if self._exit_recovery_exists(intent):
+            return True
         sleeve = self.ledger.sleeve(intent.fill.leader_wallet, intent.fill.coin)
         wallet_pos = fnum(sleeve.get("signed_size"), 0.0)
-        close_size = min(abs(wallet_pos), abs(wire_size), abs(intent.copy_size))
+        owned_position = wallet_pos
+        if abs(owned_position) <= POSITION_EPSILON:
+            fill_owned = abs(self._fill_proven_owned(intent))
+            if fill_owned <= POSITION_EPSILON:
+                return
+            owned_position = -ManualLedger.signed_delta(intent.copy_side, fill_owned)
+        close_size = min(abs(owned_position), abs(wire_size), abs(intent.copy_size))
         if remainder is not None:  # the close part-filled: only what is left (the ledger has not seen the fill yet)
             close_size = min(close_size, abs(remainder))
-        if close_size <= POSITION_EPSILON or wallet_pos * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
+        if close_size <= POSITION_EPSILON or owned_position * ManualLedger.signed_delta(intent.copy_side, 1.0) >= 0:
             return
+        res_id, rec_intent = intent.intent_id, intent
+        if remainder is not None:
+            # Item (a): the unfilled part moves to its own reservation in one locked write; the filled, unbooked part
+            # stays protected under the IOC id. A refused transfer keeps the original reservation intact, on hold.
+            res_id = f"{intent.intent_id}:remainder"
+            avail = abs(wallet_pos) if abs(wallet_pos) > POSITION_EPSILON else abs(owned_position)
+            moved = getattr(self.ledger, "transfer_close_remainder", lambda *a, **k: 0.0)(
+                intent.intent_id, res_id, close_size, avail)
+            if moved <= POSITION_EPSILON:
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(intent.intent_id, hold=True)
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "EXIT_RECOVERY_PENDING_RESERVATION", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="REMAINDER_RESERVATION_REFUSED", terminal_state="EXIT_RECOVERY_PENDING",
+                    notes=f"remainder={close_size}; available={avail}; original reservation kept on hold")
+                return True
+            rec_intent = copy.copy(intent)
+            rec_intent.intent_id = res_id
         notes = (
             f"intent_id={intent.intent_id}; sleeve_id={intent.sleeve_id}; position_id={intent.position_id}; "
             f"coin={intent.fill.coin}; side={intent.copy_side}; intended_close_size={intent.copy_size}; "
@@ -5454,25 +8113,44 @@ class SenderGateway:
                 _min_n = (lambda sz: abs(sz * limit_px) >= _mn)
             except Exception as exc:
                 log_error("standing_close_min_notional", exc)
-            _ro, _sz, _skip = self._close_wire_plan(intent, close_size, sz_dec, _min_n, None, ledger_may_lag=remainder is not None)
+            _ro, _sz, _skip = self._close_wire_plan(
+                rec_intent, close_size, sz_dec, _min_n, {},
+                ledger_may_lag=remainder is not None or abs(wallet_pos) <= POSITION_EPSILON)
             if _skip:  # nothing to leave standing (the target is reached or there is nothing left to close): say so
                 self.audit.append_reconciliation(
                     "EXIT_RECOVERY", "STANDING_CLOSE_NOT_PLACED", leader_wallet=intent.fill.leader_wallet,
                     leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
                     action="NO_STANDING_CLOSE", terminal_state="STANDING_CLOSE_NOT_PLACED", engine_can_send="False", notes=_skip)
-                return
+                return False
+            if _sz > 0 and _min_n is not None and not _min_n(_sz):
+                # Below the minimum notional: a standing order would be refused or dust. The owed balance already holds
+                # it (never dropped); nothing is placed. Closes are never blocked, they wait for the next sweep.
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "STANDING_CLOSE_HELD_BELOW_MIN", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="HOLD_OWED_BELOW_MIN", terminal_state="STANDING_CLOSE_HELD_BELOW_MIN", engine_can_send="False",
+                    notes=f"standing remainder {_sz} at {limit_px} is below the minimum notional; owed balance kept")
+                return False
             close_size = _sz
+            _recovery_cloid = generate_cloid(f"{res_id}:exit-recovery:{close_size}:{limit_px}:Gtc")
             _key = canonical_coin_key(intent.fill.coin)
             _led_net = self.ledger.coin_net(_key)
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", close_size,
-                                                  limit_px, "Gtc", _ro)
+                                                  limit_px, "Gtc", _ro, cloid=_recovery_cloid,
+                                                  lifecycle=classify_send_lifecycle(rec_intent), intent=rec_intent)
             ok, status, oid, error = self._parse_hl_response(recovery_response)
+            if not ok and status != "ORDER_REJECTED":
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
             self._recovery_intent_ids.add(intent.intent_id)
             if ok and oid and status == "ORDER_RESTING":
+                getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
                 with self._resting_lock:
                     self._standing_closes[intent.sleeve_id] = {
                         "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": close_size,
-                        "side": intent.copy_side, "intent_id": intent.intent_id, "placed_ms": utc_now_ms(),
+                        "side": intent.copy_side, "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+                        "reservation_id": res_id,
+                        "position_id": intent.position_id, "limit_px": limit_px, "sz_dec": sz_dec,
+                        "placed_ms": utc_now_ms(),
                         "reduce_only": bool(_ro), "sleeve_signed": wallet_pos, "wallet": intent.fill.leader_wallet,
                         "led_net": _led_net,
                         "sleeve_tol": max(0.0, abs(wire_size) - abs(remainder)) if remainder is not None else 0.0}
@@ -5480,7 +8158,8 @@ class SenderGateway:
             if ok and oid:
                 self._record_placed_order(intent, oid, close_size, limit_px, _ro, "REAL_GTC_RECOVERY_CLOSE",
                                           "EXIT_RECOVERY_ACTIVE", "STANDING_LIMIT_CLOSE",
-                                          f"standing close (reduce_only={_ro}) for what the IOC close did not fill; {notes}")
+                                          f"standing close (reduce_only={_ro}) for what the IOC close did not fill; {notes}",
+                                          intent_id=res_id, cloid=_recovery_cloid)
             self.audit.append_reconciliation(
                 "EXIT_RECOVERY", "EXIT_RECOVERY_QUEUED" if ok else "EXIT_RECOVERY_QUEUE_FAILED",
                 leader_wallet=intent.fill.leader_wallet,
@@ -5493,7 +8172,9 @@ class SenderGateway:
                 exchange_order_id=oid,
                 notes=f"{notes}; recovery_status={status}; recovery_error={error}; recovery_response={json.dumps(recovery_response, default=str)}",
             )
+            return status != "ORDER_REJECTED"
         except Exception as exc:
+            getattr(self.ledger, "settle_close", lambda *a, **k: None)(res_id, hold=True)
             self.audit.append_reconciliation(
                 "EXIT_RECOVERY", "EXIT_RECOVERY_QUEUE_FAILED",
                 leader_wallet=intent.fill.leader_wallet,
@@ -5505,6 +8186,7 @@ class SenderGateway:
                 terminal_state="EXIT_RECOVERY_QUEUE_FAILED",
                 notes=f"{notes}; recovery_error={repr(exc)}; original_ioc_response={json.dumps(response, default=str)}",
             )
+            return True
 
     def _entry_add_rate_limit_recovery(
         self,
@@ -5565,6 +8247,22 @@ class SenderGateway:
             return None
         mids = self._fetch_all_mids()
         mid = fnum(mids.get(str(sdk_coin).upper()) or mids.get(str(intent.fill.coin).upper()), 0.0)
+        if mid <= 0:
+            # INVARIANT: Boss tolerance ruling 12-08 (line 7292): no accurate price = loud failure, never a guessed resting price.
+            # Coordinator 20261211 13:17Z: no order is placed at a guessed price; a Reconciliation alert is written instead.
+            self.audit.append_reconciliation(
+                "ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND",
+                leader_wallet=intent.fill.leader_wallet,
+                leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id,
+                coin=intent.fill.coin,
+                action="NO_SEND_NO_ACCURATE_MID",
+                reject_category="NO_ACCURATE_MID",
+                terminal_state="NO_ACCURATE_MID_NO_SEND",
+                engine_can_send=False,
+                notes=f"lifecycle={lifecycle}; no accurate mid for {sdk_coin}; not placed at a guessed price; initial_error={initial_error}",
+            )
+            return None
         better_or_equal = False
         if mid > 0:
             better_or_equal = mid <= leader_px if intent.copy_side == "BUY" else mid >= leader_px
@@ -5591,9 +8289,13 @@ class SenderGateway:
             already = self._already_resting_block(intent, timing)
             if already is not None:
                 return already
+        cooldown_delay_ms = max(0, self._exchange_rate_limit_cooldown_until_ms - utc_now_ms())
+        if cooldown_delay_ms:
+            time.sleep(cooldown_delay_ms / 1000.0)
         try:
             recovery_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, leader_px,
-                                                  tif, False, timing, "entry_add_rate_limit_recovery_started_ms")
+                                                  tif, False, timing, "entry_add_rate_limit_recovery_started_ms",
+                                                  cloid=generate_cloid(f"{intent.intent_id}:add-recovery:{wire_size}:{leader_px}:{tif}"), lifecycle=lifecycle, intent=intent)
             timing["entry_add_rate_limit_recovery_finished_ms"] = utc_now_ms()
             ok, status, oid, parsed_error = self._parse_hl_response(recovery_response)
             reject_category = classify_reject_category(parsed_error, recovery_response) if not ok else ""
@@ -5700,6 +8402,9 @@ class SenderGateway:
             return "CRITICAL" if delay > 3000 else "WARN", "SLOW_QUEUE_WAIT"
         if components["exchange_call_ms"] > 1000:
             return "CRITICAL" if delay > 3000 else "WARN", "SLOW_EXCHANGE_CALL"
+        # A leader fill replayed after a restart is old when the intent is made. That is replay lag, not a send-path fault (12-11).
+        if components["leader_to_intent_ms"] > 600000:
+            return "WARN", "REPLAY_LAG"
         if delay > 3000:
             return "CRITICAL", "SLOW_UNKNOWN"
         if delay > 1000:
@@ -5731,35 +8436,14 @@ class SenderGateway:
         )
 
     @staticmethod
-    def _reduce_only_for_intent(intent: Intent) -> bool:
-        """Single source of truth for the reduce-only flag on a real order.
-
-        EXIT/REDUCE closes (or any intent explicitly flagged reduce_only_intended)
-        MUST be sent reduce-only so the exchange can never flip the position through
-        flat. ENTRY/ADD opens are never reduce-only.
-        """
+    def _is_close_intent(intent: Intent) -> bool:
+        """Return whether the intent represents a close; this does not set its wire reduce-only flag."""
         return classify_send_lifecycle(intent) in {"REDUCE", "EXIT"} or bool(intent.reduce_only_intended)
 
-    def _reduce_only_on_wire(self, intent: Intent, size: float) -> bool:
-        """Boss (F3, 2026-10-09): leaders net on the one shared account, like the exchange does. A leader's close is
-        sent reduce-only when it fits inside the account's net position in the closing direction. When other
-        leaders' opposite sleeves have netted the account down (or across flat), the close is sent WITHOUT
-        reduce-only, sized to this leader's own sleeve, so the account moves to the new sum of the sleeves. That
-        is only done when the ledger's net equals the exchange's net; otherwise it stays reduce-only (it can never
-        open a position the records don't explain) and the mismatch is reported as usual."""
-        if not self._reduce_only_for_intent(intent):
-            return False
-        if not self.ledger or not bval(os.getenv("HL_LIVE_NETTING_AWARE_REDUCE_ONLY"), True):
-            return True
-        key = canonical_coin_key(intent.fill.coin)
-        delta = ManualLedger.signed_delta(intent.copy_side, abs(size or intent.copy_size))
-        exchange, reason = self._persisted_exchange_positions()
-        if reason:
-            return True
-        ex_net, led_net = fnum(exchange.get(key), 0.0), self.ledger.coin_net(key)
-        if ex_net * delta < 0 and abs(delta) <= abs(ex_net) + POSITION_EPSILON:
-            return True
-        return abs(ex_net - led_net) > max(POSITION_EPSILON, 0.001 * abs(delta))
+    @staticmethod
+    def _reduce_only_on_wire(intent: Intent, size: float, exchange_required: bool = False) -> bool:
+        """Return whether the exchange requires reduce-only for this retry."""
+        return bool(exchange_required and SenderGateway._is_close_intent(intent))
 
     def _fresh_exchange_net(self, coin: str) -> Optional[float]:
         """The follower account's net position in one coin from a fresh read (scope DEXs plus the coin's own DEX), or
@@ -5782,52 +8466,350 @@ class SenderGateway:
             log_error("fresh_exchange_net", exc)
             return None
 
+    def _fill_proven_owned_strict(self, intent: Intent) -> Optional[float]:
+        """Fill-proven owned size for one leader and coin from durable copy-account fills. None = UNKNOWN: the fills file
+        is missing or unreadable (a deleted file looks like a fresh install, so it is never a proof of zero). 0.0 is only
+        returned when the fills file was read and proves nothing is owned."""
+        if not LIVE_FILLS_CSV.is_file():
+            return None
+        try:
+            wallet = str(intent.fill.leader_wallet or "").strip().lower()
+            coin = canonical_coin_key(intent.fill.coin)
+            signed = 0.0
+            for row in read_csv_rows(LIVE_FILLS_CSV):
+                if (str(row.get("leader_wallet") or "").strip().lower() != wallet
+                        or canonical_coin_key(row.get("coin")) != coin
+                        or str(row.get("source") or "").upper() == "CORE_LEDGER_REPAIR"):
+                    continue
+                signed += ManualLedger.signed_delta(row.get("side"), abs(fnum(row.get("fill_size"), 0.0)))
+            close_sign = ManualLedger.signed_delta(intent.copy_side, 1.0)
+            return max(0.0, -signed * close_sign)
+        except Exception:
+            return None
+
+    def _fill_proven_owned(self, intent: Intent) -> float:
+        """Our filled net position for one leader and coin, read from durable copy-account fills. Sizing only: when the
+        fills are unknown it falls back to our sleeve. Never use this fallback to prove zero (see _fill_proven_owned_strict)."""
+        if not LIVE_FILLS_CSV.is_file():
+            return abs(self._sleeve_now(intent))
+        owned = SenderGateway._fill_proven_owned_strict(self, intent)
+        if owned is None:
+            return abs(self._sleeve_now(intent))
+        return owned
+
     def _close_wire_plan(self, intent: Intent, size: float, sz_dec: Optional[int], min_notional_ok: Any = None,
                          timing: Optional[Dict[str, Any]] = None, ledger_may_lag: bool = False) -> Tuple[bool, float, str]:
         """Boss (2026-10-11): a follower close is not reduce-only by default, because the follower may need to move its
         exposure the other way to follow the leader. Returns (reduce_only, size, skip_reason).
-        The close is sized from the follower's net target (the ledger's net in the coin after this close) against the
-        exchange's net position, and never exceeds this leader's own close. CLOSE ONLY (a wallet's mode and the header
+        The close is sized to this leader's own sleeve (Boss 2026-12-07: sleeve cap only): it never exceeds our own opened
+        quantity, whatever other leaders hold. CLOSE ONLY (a wallet's mode and the header
         control alike) applies to the LEADER side: only leader closes are followed, never entries or adds. It does not
         limit the follower account, so every sleeve can close out even when that raises the follower's exposure (Boss,
         12 Oct). Reduce-only only where the exchange requires it (a dust close of the whole account position, or a trimmed
         order under the minimum) and where the size cannot be worked out (account unreadable, HL_LIVE_CLOSE_TO_TARGET off).
         When the exchange is already at or past the target in the closing direction nothing is sent (skip_reason set)."""
-        if not self._reduce_only_for_intent(intent):
-            return False, size, ""
         timing = timing if timing is not None else {}
+        if not self._is_close_intent(intent):
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
+            return False, planned, "" if planned > 0 else "no owned close capacity remains"
+        if ledger_may_lag:
+            # Ownership is checked BEFORE any owed clear. Only a confirmed zero (fills read, nothing owned) may clear owed;
+            # unknown ownership keeps it and sizes on the sleeve fallback.
+            fill_owned = abs(SenderGateway._fill_proven_owned(self, intent))
+            size = min(abs(size), fill_owned)
+            proven = SenderGateway._fill_proven_owned_strict(self, intent)
+            if proven is not None and proven <= POSITION_EPSILON and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)
+        else:
+            size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         if sz_dec is None:
-            return True, size, ""
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if timing.get("dust_close_below_min_notional"):  # the exchange only takes a sub-minimum order reduce-only
-            return True, size, ""
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         if not self.ledger or not bval(os.getenv("HL_LIVE_CLOSE_TO_TARGET"), True):
-            return True, size, ""
+            planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
+            return True, planned, "" if planned > 0 else "no owned close capacity remains"
         key = canonical_coin_key(intent.fill.coin)
-        delta = ManualLedger.signed_delta(intent.copy_side, abs(size or intent.copy_size))
+        delta = ManualLedger.signed_delta(intent.copy_side, abs(size))
         ex_net, led_net = self._fresh_exchange_net(intent.fill.coin), self.ledger.coin_net(key)
-        if ex_net is None:  # always read the exchange itself: a stale snapshot could hide a hand-closed position
-            return True, size, ""
-        if ledger_may_lag:  # the ledger may not hold the part already filled: size from the exchange alone, never past flat
-            if ex_net * delta >= 0 or abs(ex_net) <= POSITION_EPSILON:
-                return False, 0.0, f"exchange net {ex_net} has nothing left to close in the direction of this close ({delta})"
-            lag_size = self._floor_wire_size(round(min(abs(delta), abs(ex_net)), 10), sz_dec)
-            if lag_size <= 0:
+        if ex_net is None:
+            # Boss 18 Nov 13:10Z (ops/BOSS_RULES_CHECKLIST.md line 9): unreadable net = re-read once, then send the owned
+            # size, NOT reduce-only. Still unreadable after the re-read: the owned size goes out, not reduce-only.
+            ex_net = self._fresh_exchange_net(intent.fill.coin)
+            if ex_net is None:
+                planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
+                return False, planned, "" if planned > 0 else "no owned close capacity remains"
+        if not ledger_may_lag and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
+            proven = SenderGateway._fill_proven_owned_strict(self, intent)
+            if proven is not None and proven <= POSITION_EPSILON:
+                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing; owed is moot
+        if ledger_may_lag:
+            # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
+            lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
+            if lag_owned <= 0:
                 return False, 0.0, f"close rounds to nothing (exchange net {ex_net}, this close {delta})"
-            if lag_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(lag_size)):
-                return True, size, ""
-            pure_reduce = ex_net * delta < 0 and lag_size <= abs(ex_net)
-            return pure_reduce, lag_size, ""
-        need = led_net + delta - ex_net
-        if need * delta <= 0 or abs(need) <= POSITION_EPSILON:
-            return False, 0.0, (f"exchange net {ex_net} is already at or past the target {led_net + delta} "
-                                f"(ledger net {led_net}, this close {delta})")
-        new_size = self._floor_wire_size(round(min(abs(delta), abs(need)), 10), sz_dec)
+            planned = SenderGateway._cap_close_wire_size(self, intent, lag_owned, sz_dec,
+                                                          SenderGateway._fill_proven_owned(self, intent))
+            return False, planned, "" if planned > 0 else "no owned close capacity remains"
+        # Boss 18 Nov 13:10Z ("WE COPY THE LEADER", ops/BOSS_RULES_CHECKLIST.md line 9): the close sends the fill-proven
+        # sleeve cap only (Boss 2026-12-07): an aggregate flat net does not veto this leader's owned close.
+        new_size = self._floor_wire_size(round(abs(delta), 10), sz_dec)
         if new_size <= 0:
-            return False, 0.0, f"close to target rounds to nothing (need {need}, this close {delta})"
-        if new_size < abs(size) and not (callable(min_notional_ok) and min_notional_ok(new_size)):
-            return True, size, ""  # the trimmed order would fall under the minimum: keep the full size, reduce-only
-        pure_reduce = ex_net * delta < 0 and new_size <= abs(ex_net)
-        return pure_reduce, new_size, ""
+            return False, 0.0, f"owned close rounds to nothing (this close {delta})"
+        # sleeve cap only (Boss 2026-12-07): the close never exceeds our own sleeve.
+        # Ruling (4): a ledger/exchange mismatch only alerts and logs; the owned size still goes out, NOT reduce-only.
+        if abs(led_net - ex_net) > max(POSITION_EPSILON, 1e-9):
+            log_error("close_ledger_exchange_mismatch", RuntimeError(
+                f"ledger net {led_net} != exchange net {ex_net}; owned close {delta} sent as sized, not reduce-only"))
+        drain = self._held_resend(intent, new_size, sz_dec, timing)
+        planned = SenderGateway._cap_close_wire_size(self, intent, round(new_size + drain, 10), sz_dec)
+        if planned <= 0:
+            return False, 0.0, "no owned close capacity remains"
+        return False, planned, ""
+
+    def _reconcile_close_reservations(self, sleeve_id: str, max_queries: int = 4) -> None:
+        """Release same-sleeve reservations only after every recorded attempt is terminal by exchange evidence."""
+        ledger = getattr(self, "ledger", None)
+        if ledger is None or not callable(getattr(self, "_close_reservation_order_status", None)):
+            return
+        with ledger._lock:
+            reservations = [(key, dict(value)) for key, value in ledger._close_reserved().items()
+                            if value.get("sleeve") == sleeve_id and value.get("attempts")]
+        queries = 0
+        for intent_id, reservation in reservations:
+            filled = 0.0
+            unresolved = False
+            for attempt in reservation.get("attempts") or []:
+                status = str(attempt.get("status") or "").upper()
+                if status == "ORDER_REJECTED" and attempt.get("no_fill_proved"):
+                    continue
+                if status == "ORDER_FILLED":
+                    filled += max(0.0, fnum(attempt.get("filled_size"), 0.0))
+                    continue
+                reference = str(attempt.get("oid") or attempt.get("cloid") or "").strip()
+                if not reference or queries >= max_queries:
+                    unresolved = True
+                    break
+                queries += 1
+                try:
+                    order_status = self._close_reservation_order_status(reference)
+                except Exception as exc:
+                    log_error("close_reservation_recovery", exc)
+                    unresolved = True
+                    break
+                state = str(order_status.get("state") or "").lower()
+                # Absence alone is not terminal proof: open-order absence does not prove zero fill.
+                if state == "filled" or (state == "absent" and order_status.get("no_fill_proved")):
+                    try:
+                        filled += _strict_size(order_status.get("filled_size"))
+                    except RuntimeError as exc:
+                        log_error("close_reservation_reconcile_size", exc)
+                        unresolved = True
+                        break
+                else:
+                    unresolved = True
+                    break
+            if not unresolved:
+                ledger.settle_close(intent_id, final_size=min(
+                    max(0.0, fnum(reservation.get("size"), 0.0)), filled))
+
+    def _cap_close_wire_size(self, intent: Intent, size: float, sz_dec: Optional[int], owned: Optional[float] = None) -> float:
+        """Cap the wire size at sleeve ownership less standing and unbooked closes, and reserve it."""
+        current = abs(float(self._sleeve_now(intent) if owned is None else owned))
+        standing = getattr(self, "_standing_closes", {}).get(getattr(intent, "sleeve_id", "")) or {}  # atomic dict read
+        resting = (abs(fnum(standing.get("size"), 0.0))
+                   if str(standing.get("side") or "").upper() == intent.copy_side.upper()
+                   and not standing.get("cancel_confirmed") else 0.0)  # a confirmed-cancelled close is not resting
+        capped = min(abs(size), max(0.0, current - resting))
+        reserve = getattr(getattr(self, "ledger", None), "reserve_close", None)
+        intent_id = getattr(intent, "intent_id", "")
+        sleeve_id = getattr(intent, "sleeve_id", "")
+        if reserve is not None and intent_id and sleeve_id:
+            transferred = getattr(getattr(self, "ledger", None), "transferred_close_size", lambda _i: None)(intent_id)
+            if transferred is not None:
+                capped = min(capped, transferred)  # reserved by transfer_close_remainder under this id
+            else:
+                capped = reserve(sleeve_id, intent_id, capped, current - resting)
+        return self._floor_wire_size(round(capped, 10), sz_dec) if sz_dec is not None else capped
+
+    def _held_resend(self, intent: Intent, new_size: float, sz_dec: Optional[int], timing: Any) -> float:
+        """Line 9 (ops/BOSS_RULES_CHECKLIST.md): a held close is re-sent once ownership appears. It rides with the owned close
+        of the same leader, coin and side; capped at the owned sleeve only (never more than we own); recorded in timing so
+        the filled size settles it. Never reduce-only. Boss 30 Nov 12:50Z: the close is the owned size, not net-adjusted."""
+        entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
+        if not entry or not entry.get("held") or entry.get("side") != intent.copy_side:
+            return 0.0
+        held_sleeve = entry.get("sleeve_after")
+        current_sleeve = self._sleeve_now(intent)
+        # A later leader entry must never make an earlier unowned close actionable.
+        if held_sleeve is not None and abs(current_sleeve) > abs(float(held_sleeve)) + POSITION_EPSILON:
+            return 0.0
+        room = abs(current_sleeve) - new_size
+        drain = self._floor_wire_size(round(min(float(entry["owed"]), max(0.0, room)), 10), sz_dec)
+        if drain <= POSITION_EPSILON:
+            return 0.0
+        if isinstance(timing, dict):
+            timing["owed_drain"] = drain
+        return drain
+
+    def _sole_sleeve_on_coin(self, intent: Intent) -> bool:
+        """True when this leader's sleeve is the only live sleeve on the coin (line 18: the whole asset position is ours)."""
+        wallet = normalise_wallet(intent.fill.leader_wallet)
+        others = [w for w, s in self._manual_sleeves_for_coin(intent.fill.coin)
+                  if normalise_wallet(w) != wallet and abs(fnum((s or {}).get("signed_size"), 0.0)) > POSITION_EPSILON]
+        return not others
+
+    def _owe_close_excess(self, intent: Intent, ex_net: float, net_part: float, excess: float) -> None:
+        """Record the part of a close that is above the readable net as owed until flat. Never sent by this path; alerts."""
+        try:
+            wallet = normalise_wallet(intent.fill.leader_wallet)
+            key = canonical_coin_key(intent.fill.coin)
+            log_error("close_excess_owed", RuntimeError(f"OWED_CLOSE_EXCESS coin={key} wallet={wallet} exchange_net={ex_net} "
+                                                        f"sent_reduce_only={net_part} owed={excess} intent={intent.intent_id}"))
+            self.audit.append_reconciliation(
+                "OWED_CLOSE_EXCESS", "OPEN_UNTIL_FLAT", leader_wallet=wallet, coin=key, manual_net=ex_net,
+                exchange_net=ex_net, action="HOLD_EXCESS", terminal_state="OWED_UNTIL_FLAT",
+                engine_can_close="False", engine_can_send="False",
+                notes=f"owned close above the readable net {ex_net}: sent reduce-only {net_part}, owed {excess} not sent; "
+                      f"intent_id={intent.intent_id}")
+            # the position this owed part belongs to: our sleeve once the owned close has filled. A drain only follows while
+            # the sleeve still sits there, so a stale owed part is never sent on a reopened position.
+            owned_total = round(net_part + excess, 10)
+            sleeve_after = self._sleeve_now(intent) + ManualLedger.signed_delta(intent.copy_side, owned_total)
+            self.owed.add(wallet, key, intent.copy_side, excess, intent.intent_id, utc_now_ms(), sleeve_after=sleeve_after)
+        except Exception as exc:
+            log_error("owe_close_excess", exc)
+
+    def _sleeve_now(self, intent: Intent) -> float:
+        """Our ledger sleeve for this leader and coin (signed)."""
+        if self.ledger is None:
+            raise RuntimeError("_sleeve_now requires a ledger")
+        return float(self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin)).get("signed_size") or 0.0)
+
+    def _settle_owed_drain(self, intent: Intent, timing: Any, filled: float) -> None:
+        """Called with the FILLED size of the close: only the filled part of the drained owed amount is settled; the unfilled
+        part stays owed."""
+        try:
+            drain = float(timing.get("owed_drain") or 0.0) if isinstance(timing, dict) else 0.0
+            sent = min(drain, float(filled or 0.0))
+            if sent > POSITION_EPSILON:
+                entry = self.owed.get(intent.fill.leader_wallet, intent.fill.coin)
+                if entry:
+                    owed = float(entry["owed"])
+                    if entry.get("held") and entry.get("sleeve_after") is not None:
+                        sleeve_now = self._sleeve_now(intent)
+                        if abs(sleeve_now) <= POSITION_EPSILON:
+                            return
+                        remaining = max(0.0, min(owed, abs(sleeve_now)) - sent)
+                        sent = owed - remaining
+                    self.owed.settle(intent.fill.leader_wallet, intent.fill.coin, sent)
+        except Exception as exc:
+            log_error("owed_settle", exc)
+
+    def _owed_stuck_check(self) -> None:
+        if self.ledger is not None:
+            if not hasattr(self, "_owed_held_mismatch_reported"):
+                self._owed_held_mismatch_reported = set()
+            for key, entry in list(self.owed._data.items()):
+                if not entry.get("held"):
+                    continue
+                try:
+                    wallet, coin = key.split("|", 1)
+                    sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
+                    if abs(sleeve_signed) <= POSITION_EPSILON:
+                        ownership_intent = SimpleNamespace(
+                            fill=SimpleNamespace(leader_wallet=wallet, coin=coin), copy_side=entry.get("side", ""))
+                        owned = SenderGateway._fill_proven_owned_strict(self, ownership_intent)
+                        if owned is None or owned > POSITION_EPSILON:
+                            continue  # unknown ownership is not confirmed zero; owned fills keep the owed close
+                        # INVARIANT: owed-close clear only when the coin is flat on the exchange; keep and alert while ANY exchange
+                        # position exists (coordinator decision 20261211 13:37Z; Boss: never coin-level-only ownership proof, closes sacred).
+                        exchange_net = self._fresh_exchange_net(coin)
+                        ledger_net = self.ledger.coin_net(coin)
+                        if exchange_net is None or abs(exchange_net) > POSITION_EPSILON or abs(exchange_net - ledger_net) > POSITION_EPSILON:
+                            if key not in self._owed_held_mismatch_reported:
+                                mismatch = RuntimeError(
+                                    "OWED_HELD_MISMATCH wallet=%s coin=%s owed=%s exchange_net=%s ledger_net=%s" % (
+                                        wallet, coin, entry.get("owed"), exchange_net, ledger_net))
+                                log_error("owed_held_mismatch", mismatch)
+                                self.audit.append_reconciliation(
+                                    "OWED_HELD_MISMATCH", "KEPT", leader_wallet=wallet, coin=coin,
+                                    owed=entry.get("owed"), exchange_net=exchange_net, ledger_net=ledger_net,
+                                    action="OWED_HELD_MISMATCH", engine_can_send="False", notes=str(mismatch))
+                                self._owed_held_mismatch_reported.add(key)
+                            continue
+                        cleared_entry = dict(entry)
+                        intent_ids = ",".join(str(i) for i in cleared_entry.get("intent_ids", []))
+                        notes = ("sleeve flat (signed %s); exchange net %s == ledger coin net %s; "
+                                 "original intent(s) %s; held owed close cleared; no order sent") % (
+                                     sleeve_signed, exchange_net, ledger_net, intent_ids)
+                        self.owed.clear(wallet, coin)
+                        self.audit.append_reconciliation(
+                            "OWED_HELD_CLEARED_SLEEVE_FLAT", "CLEARED", leader_wallet=wallet, coin=coin,
+                            exchange_net=exchange_net, ledger_net=ledger_net, sleeve_signed=sleeve_signed,
+                            owed=cleared_entry.get("owed"), intent_ids=intent_ids,
+                            action="CLEARED", engine_can_send="False", notes=notes)
+                        self._owed_held_mismatch_reported.discard(key)
+                except Exception as exc:
+                    log_error("owed_held_cleared_sleeve_flat", exc)
+        for k, entry in self.owed.stuck(utc_now_ms()):
+            log_error("owed_close_stuck", RuntimeError(
+                "OWED_CLOSE_STUCK %s side=%s owed=%s since_ms=%s intents=%s" % (
+                    k, entry.get("side"), entry.get("owed"), entry.get("created_ms"), len(entry.get("intent_ids", [])))))
+
+    def _consume_close_retry_rows(self) -> None:
+        """Append a consumer row when a later filled close and current flat state settle a retry intent."""
+        try:
+            existing = list(iter_audit_history(RECONCILIATION_CSV))
+            retries = [row for row in existing if row.get("terminal_state") == "ENGINE_CLOSE_RETRY_REQUIRED"]
+            consumed = {
+                str(row.get("intent_id") or "").strip()
+                for row in existing
+                if row.get("action") == "CLOSE_RETRY_CONSUMED"
+                or row.get("terminal_state") == "CLOSE_RETRY_CONSUMED"
+            }
+            fills = read_csv_rows(LIVE_FILLS_CSV)
+            seen = set()
+            for retry in retries:
+                intent_id = str(retry.get("intent_id") or "").strip()
+                if (retry.get("terminal_state") != "ENGINE_CLOSE_RETRY_REQUIRED"
+                        or not intent_id or intent_id in consumed or intent_id in seen):
+                    continue
+                seen.add(intent_id)
+                try:
+                    wallet = str(retry.get("leader_wallet") or "").strip().lower()
+                    coin = canonical_coin_key(retry.get("coin"))
+                    if not wallet or not coin or self.ledger is None:
+                        continue
+                    sleeve_signed = self.ledger.wallet_coin_position(wallet, coin)
+                    if abs(sleeve_signed) > POSITION_EPSILON:
+                        continue
+                    exchange_net = self._fresh_exchange_net(coin)
+                    if exchange_net is None or abs(exchange_net) > POSITION_EPSILON:
+                        continue
+                    retry_ms = int(fnum(retry.get("created_at_ms") or retry.get("send_attempt_written_ms"), 0))
+                    later_fill = next((fill for fill in fills
+                                       if str(fill.get("leader_wallet") or "").strip().lower() == wallet
+                                       and canonical_coin_key(fill.get("coin")) == coin
+                                       and str(fill.get("ledger_action") or "").upper() == "CLOSED"
+                                       and int(fnum(fill.get("created_at_ms") or fill.get("live_fill_written_ms"), 0)) > retry_ms), None)
+                    if later_fill is None:
+                        continue
+                    oid = str(later_fill.get("exchange_order_id") or "").strip()
+                    notes = (f"consumes_intent_id={intent_id}; sleeve_signed={sleeve_signed}; "
+                             f"exchange_net={exchange_net}; later_close_fill_oid={oid or 'unknown'}")
+                    self.audit.append_reconciliation(
+                        "CLOSE_RETRY_CONSUMED", "CONSUMED", leader_wallet=wallet, coin=coin,
+                        intent_id=intent_id, action="CLOSE_RETRY_CONSUMED",
+                        terminal_state="CLOSE_RETRY_CONSUMED", exchange_net=exchange_net,
+                        exchange_order_id=oid, notes=notes)
+                    consumed.add(intent_id)
+                except Exception as exc:
+                    log_error("close_retry_consume", exc)
+        except Exception as exc:
+            log_error("close_retry_consume", exc)
 
     def _repair_ledger_if_exchange_flat(self, intent: Intent, exchange_error: str) -> str:
         """The exchange refused a reduce-only close because it holds nothing to reduce (outage tests: 24 of 318 rejects in 24 h, RESOLV
@@ -5866,18 +8848,42 @@ class SenderGateway:
     def _pending_exit_blocked(self, intent: Intent) -> Tuple[bool, str]:
         """Return (blocked, reason). Caller must hold _pending_exit_lock.
 
-        A full-sleeve close is blocked while a previous close for the same sleeve is
-        still in flight — i.e. recorded as pending and not yet reflected by the ledger
+        A duplicate close is blocked only for the same intent and leader sleeve while
+        it is in flight or has a matching standing order on the exchange. — i.e. recorded as pending and not yet reflected by the ledger
         (copy-poll/reconciliation) and not past its TTL.
         """
-        rec = self._pending_exit_guard.get(intent.sleeve_id)
+        key = (intent.sleeve_id, intent.intent_id)
+        rec = self._pending_exit_guard.get(key)
+        rec_key: Any = key
         if not rec:
+            # Drop or reconcile guards written by the prior sleeve-keyed implementation.
+            rec = self._pending_exit_guard.get(intent.sleeve_id)
+            rec_key = intent.sleeve_id
+        if not rec:
+            return False, ""
+        if str(rec.get("intent_id") or "") != intent.intent_id:
+            return False, ""
+        with self._resting_lock:
+            standing = self._standing_closes.get(intent.sleeve_id) or {}
+        live_order = (
+            str(standing.get("intent_id") or "") == intent.intent_id
+            and standing.get("exchange_open_confirmed") is True
+        )
+        process_id = str(getattr(self, "_pending_exit_process_id", "") or "")
+        if str(rec.get("process_id") or "") != process_id and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
+            return False, ""
+        if str(rec.get("last_status") or "").upper() in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
+            self._pending_exit_guard.pop(rec_key, None)
+            return False, ""
+        if not rec.get("in_flight") and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         now_ms = utc_now_ms()
         ttl_ms = max(0, int(fnum(os.getenv("HL_LIVE_PENDING_EXIT_GUARD_TTL_MS"), 30000)))
         age_ms = now_ms - int(fnum(rec.get("ts_ms"), 0))
-        if ttl_ms and age_ms > ttl_ms:
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+        if ttl_ms and age_ms > ttl_ms and not live_order:
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         # Ledger caught up? If this wallet/coin sleeve has moved toward flat since the
         # pending mark, the prior close was reflected — release and allow new closes.
@@ -5889,7 +8895,7 @@ class SenderGateway:
                 cur_abs = None
         prev_abs = fnum(rec.get("position_abs_before"), 0.0)
         if cur_abs is not None and cur_abs + POSITION_EPSILON < prev_abs:
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+            self._pending_exit_guard.pop(rec_key, None)
             return False, ""
         return True, (
             f"pending full-sleeve close in flight for sleeve_id={intent.sleeve_id}; "
@@ -5897,18 +8903,247 @@ class SenderGateway:
             f"age_ms={age_ms}; position_abs_before={prev_abs}; awaiting copy-poll/reconciliation"
         )
 
+    def _pending_close_for_add(self, intent: Intent) -> Optional[Dict[str, Any]]:
+        """Return a matching in-flight or resting full-close row for an exposure-increasing intent."""
+        lifecycle = classify_send_lifecycle(intent)
+        if lifecycle not in {"ENTRY", "ADD"}:
+            return None
+        delta = ManualLedger.signed_delta(intent.copy_side, 1.0)
+        before = fnum(intent.wallet_position_before, 0.0)
+        with self._resting_lock:
+            row = dict(self._standing_closes.get(intent.sleeve_id) or {})
+        if row:
+            try:
+                cur = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin) if self.ledger else before
+            except Exception:
+                cur = before
+            if abs(fnum(cur)) <= POSITION_EPSILON:
+                with self._resting_lock:
+                    live = self._standing_closes.get(intent.sleeve_id)
+                    if live is not None and str(live.get("oid") or "") == str(row.get("oid") or ""):
+                        self._standing_closes.pop(intent.sleeve_id, None)
+                        atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                return None
+            if before * delta <= POSITION_EPSILON:
+                return None
+            row["age_ms"] = max(0, utc_now_ms() - int(fnum(row.get("placed_ms"), utc_now_ms())))
+            return row
+        if before * delta <= POSITION_EPSILON:
+            return None
+        with self._pending_exit_lock:
+            rec_key, rec = next(((k, v) for k, v in self._pending_exit_guard.items()
+                                 if (k == intent.sleeve_id or (isinstance(k, tuple) and k[0] == intent.sleeve_id))
+                                 and v.get("in_flight")), (None, None))
+            if not rec or not rec.get("in_flight"):
+                return None
+            age_ms = utc_now_ms() - int(fnum(rec.get("ts_ms"), 0))
+            process_id = str(getattr(self, "_pending_exit_process_id", "") or "")
+            ttl_ms = max(0, int(fnum(os.getenv("HL_LIVE_PENDING_EXIT_GUARD_TTL_MS"), 30000)))
+            if (str(rec.get("process_id") or "") != process_id
+                    or (ttl_ms and age_ms > ttl_ms)):
+                self._pending_exit_guard.pop(rec_key, None)
+                return None
+            try:
+                cur = abs(self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)) if self.ledger else before
+            except Exception:
+                cur = before
+            prev = fnum(rec.get("position_abs_before"), 0.0)
+            if cur <= POSITION_EPSILON or cur + POSITION_EPSILON < prev:
+                for key, value in list(self._pending_exit_guard.items()):
+                    if value is rec:
+                        self._pending_exit_guard.pop(key, None)
+                return None
+            return {**rec, "oid": str(rec.get("oid") or f"intent:{rec.get('intent_id', '')}"), "age_ms": age_ms}
+
+    def _hold_add_for_pending_close(self, intent: Intent, row: Dict[str, Any]) -> Tuple[bool, str]:
+        oid = str(row.get("oid") or "unknown")
+        reason = f"same-direction {classify_send_lifecycle(intent)} held for pending full-sleeve close oid={oid}"
+        self._append_local_block_reconciliation(intent, "ADD_HELD_PENDING_CLOSE", {
+            "terminal_state": "ADD_HELD_PENDING_CLOSE", "reject_category": "PENDING_FULL_SLEEVE_CLOSE",
+            "operator_action": "NO_SEND_WAIT_FOR_PENDING_CLOSE", "write_reconciliation": True, "notes": reason,
+        })
+        age_ms = max(0, int(fnum(row.get("age_ms"), utc_now_ms() - int(fnum(row.get("placed_ms"), utc_now_ms())))))
+        max_sec = max(0.0, fnum(os.getenv("HL_LIVE_ADD_HOLD_MAX_SEC"), 300.0))
+        key = (intent.sleeve_id, oid)
+        alerted = self.__dict__.setdefault("_add_hold_alerted", set())
+        if age_ms > max_sec * 1000 and key not in alerted:
+            alerted.add(key)
+            self.audit.append_reconciliation(
+                "ADD_HOLD_PENDING_CLOSE", "MANUAL_REVIEW", leader_wallet=intent.fill.leader_wallet,
+                leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                exchange_order_id=oid, action="CRITICAL_PENDING_CLOSE_EXCEEDED_ADD_HOLD_MAX",
+                reject_category="PENDING_CLOSE_TOO_OLD", terminal_state="MANUAL_REVIEW",
+                notes=f"severity=CRITICAL; {reason}; held for {age_ms / 1000:.1f}s (limit {max_sec:g}s)")
+        return False, "ADD_HELD_PENDING_CLOSE"
+
+    def _refresh_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
+        """Read the coin's L2 book into the cache. Called by the cycle (refresh_watched_books), never from the send
+        window. Refreshes when the cached entry is older than 1 s. A failed read is not cached. Sending must be ON."""
+        key = str(coin or "").strip()
+        if not key or not self._book_reads_allowed() or (BOOK_SIDES_FETCHER is None and (requests is None or bval(os.getenv("HL_LIVE_MOCK_SEND"), False))):
+            return None  # mock sends never touch the network
+        cache = self.__dict__.setdefault("_book_sides_cache", {})
+        now = utc_now_ms()
+        hit = cache.get(key)
+        if hit and now - hit[0] <= 1000:
+            return hit[1]
+        try:
+            if BOOK_SIDES_FETCHER is not None:
+                sides = BOOK_SIDES_FETCHER({"coin": key})
+                if sides is None:
+                    return None
+            else:
+                r = requests.post(HL_INFO_URL, json={"type": "l2Book", "coin": key}, timeout=HTTP_TIMEOUT_SEC)
+                levels = (r.json() or {}).get("levels")
+                if not (isinstance(levels, list) and len(levels) == 2):
+                    return None
+                sides = (len(levels[0] or []), len(levels[1] or []))
+        except Exception:
+            return None
+        cache[key] = (now, sides)
+        return sides
+
+    def _book_reads_allowed(self) -> bool:
+        """Book reads only while sending is ON. With sending OFF or CLOSE ONLY no entry is guarded, so no info read is made."""
+        try:
+            return self.cfg.send_mode_now() == "ON"
+        except Exception:
+            return False
+
+    def note_book_coin(self, coin: str) -> None:
+        """Remember a coin that fills recently, so the cycle keeps its book cached. No network."""
+        key = str(coin or "").strip()
+        if key and self._book_reads_allowed():
+            self.__dict__.setdefault("_book_watch", {})[key] = utc_now_ms()
+
+    def refresh_watched_books(self, window_ms: int = 60_000, budget_sec: float = 2.0) -> int:
+        """Refresh the book of each coin a fill named within window_ms. No new read starts after budget_sec, so one
+        slow info endpoint cannot hold the caller. Returns the number of coins attempted."""
+        now = utc_now_ms()
+        watch = self.__dict__.get("_book_watch", {})
+        coins = [k for k, seen in list(watch.items()) if now - seen <= window_ms]
+        for k in list(watch):
+            if now - watch[k] > window_ms:
+                watch.pop(k, None)
+        deadline = time.monotonic() + max(0.0, budget_sec)
+        attempted = 0
+        for coin in coins:
+            if time.monotonic() >= deadline:
+                break
+            attempted += 1
+            try:
+                self._refresh_book_sides(coin)
+            except Exception as exc:
+                log_error("book_side_refresh", exc)
+        return attempted
+
+    def kick_watched_books(self) -> bool:
+        """Start one background refresh of the watched books. Returns at once; a refresh still running is not doubled.
+        Returns True when a new refresh was started."""
+        if not self._book_reads_allowed():
+            return False  # sending is not ON: no book read
+        running = self.__dict__.get("_book_kick_thread")
+        if running is not None and running.is_alive():
+            return False
+        t = threading.Thread(target=self.refresh_watched_books, name="book-side-refresh", daemon=True)
+        self.__dict__["_book_kick_thread"] = t
+        t.start()
+        return True
+
+    def _cached_book_sides(self, coin: str) -> Optional[Tuple[int, int]]:
+        """Cache-only read for the send window: no network. None when there is no entry or it is older than 5 s."""
+        hit = self.__dict__.get("_book_sides_cache", {}).get(str(coin or "").strip())
+        if not hit or utc_now_ms() - hit[0] > 5000:
+            return None
+        return hit[1]
+
+    def _one_sided_book_block(self, intent: Intent) -> str:
+        """Non-empty reason when an ENTRY/ADD must not be sent because the coin's book has no bids or no asks.
+        Never applied to closes/exits (callers only ask for ENTRY/ADD). An unreadable book is not treated as
+        one-sided: the normal send path decides. HL_LIVE_ONE_SIDED_BOOK_GUARD=0 disables."""
+        if not bval(os.getenv("HL_LIVE_ONE_SIDED_BOOK_GUARD"), True):
+            return ""
+        sides = self._cached_book_sides(intent.fill.coin)  # cache only: prewarm refreshes it before the intent
+        if sides is None:
+            return ""  # no fresh book on record: allowed, as c0fa1d1f does for a failed fetch
+        bids, asks = sides
+        if bids > 0 and asks > 0:
+            return ""
+        return f"coin={intent.fill.coin} book is one-sided (bids={bids}, asks={asks})"
+
+    def _close_fault_rows(self, coin: str = "") -> List[Dict[str, Any]]:
+        """Standing closes resting longer than HL_LIVE_CLOSE_FAULT_SEC (default 120; 0 disables), optionally for one coin."""
+        limit_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_FAULT_SEC"), 120.0)) * 1000)
+        if limit_ms <= 0:
+            return []
+        now = utc_now_ms()
+        key = canonical_coin_key(coin) if coin else ""
+        with self._resting_lock:
+            rows = [dict(v) for v in self._standing_closes.values()]
+        return [r for r in rows if now - int(fnum(r.get("placed_ms"), now)) > limit_ms
+                and (not key or canonical_coin_key(r.get("coin")) == key)]
+
+    def escalate_stale_closes(self) -> int:
+        """Escalate overdue standing closes and repeat alerts at the configured interval."""
+        done = self.__dict__.setdefault("_close_fault_alerted", set())
+        last_alert = self.__dict__.setdefault("_close_fault_last_alert_ms", {})
+        repeat_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_ALERT_REPEAT_SEC"), 1800.0)) * 1000)
+        fresh = 0
+        emitted = False
+        for row in self._close_fault_rows():
+            oid = str(row.get("oid") or "")
+            now = utc_now_ms()
+            previous = int(fnum(last_alert.get(oid, row.get("last_alert_ms", 0)), 0))
+            repeated = oid in done or previous > 0
+            if repeated and (repeat_ms <= 0 or now - previous < repeat_ms):
+                continue
+            done.add(oid)
+            last_alert[oid] = now
+            with self._resting_lock:
+                for standing in self._standing_closes.values():
+                    if str(standing.get("oid") or "") == oid:
+                        standing["last_alert_ms"] = now
+            fresh += 1
+            rested_sec = (now - int(fnum(row.get("placed_ms"), 0))) / 1000
+            self.audit.append_reconciliation(
+                "CLOSE_FAULT", "MANUAL_REVIEW", leader_wallet=str(row.get("wallet") or ""), coin=str(row.get("coin") or ""),
+                intent_id=str(row.get("intent_id") or ""), exchange_order_id=oid,
+                action="CRITICAL_CLOSE_RESTING_TOO_LONG", reject_category="CLOSE_FAULT", terminal_state="MANUAL_REVIEW",
+                notes=(f"severity=CRITICAL; close oid={oid} {row.get('side')} {row.get('size')} "
+                       f"{'repeat alert; ' if repeated else ''}resting {rested_sec:.0f}s; adds on this coin are blocked"))
+            emitted = True
+        if emitted:
+            with self._resting_lock:
+                atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+        return fresh
+
+    def _close_fault_block(self, intent: Intent) -> str:
+        rows = self._close_fault_rows(intent.fill.coin)
+        if not rows:
+            return ""
+        self.escalate_stale_closes()
+        return f"coin={intent.fill.coin} has a close resting too long (oid={rows[0].get('oid')})"
+
     def _mark_pending_exit(self, intent: Intent) -> None:
-        """Reserve the pending-exit slot for this sleeve. Caller must hold _pending_exit_lock."""
-        self._pending_exit_guard[intent.sleeve_id] = {
+        """Reserve the pending-exit slot for this intent and sleeve. Caller holds the lock."""
+        if not getattr(self, "_pending_exit_process_id", ""):
+            self._pending_exit_process_id = f"{os.getpid()}:{id(self)}"
+        self._pending_exit_guard[(intent.sleeve_id, intent.intent_id)] = {
             "ts_ms": utc_now_ms(),
             "intended_size": intent.copy_size,
             "position_abs_before": abs(fnum(intent.wallet_position_before, 0.0)),
             "intent_id": intent.intent_id,
+            "in_flight": True,
+            "process_id": self._pending_exit_process_id,
         }
 
     def _clear_pending_exit(self, intent: Intent) -> None:
         with self._pending_exit_lock:
-            self._pending_exit_guard.pop(intent.sleeve_id, None)
+            key = (intent.sleeve_id, intent.intent_id)
+            self._pending_exit_guard.pop(key, None)
+            legacy = self._pending_exit_guard.get(intent.sleeve_id)
+            if legacy and legacy.get("intent_id") == intent.intent_id:
+                self._pending_exit_guard.pop(intent.sleeve_id, None)
 
     def send_if_allowed(self, intent: Intent, entry_block_reason: str = "") -> Tuple[bool, str]:
         if not intent.send_allowed:
@@ -5916,8 +9151,27 @@ class SenderGateway:
         stale_reason = stale_snapshot_replay_reason(intent.fill)
         if stale_reason:
             return False, stale_reason
-        if not self.cfg.master_switch_now():
-            return False, "MASTER_REAL_ORDERS_OFF"
+        if getattr(self.cfg, "settings_fault", ""):
+            self.cfg.retry_settings()  # entries resume by themselves once the file reads clean
+        if getattr(self.cfg, "settings_fault", ""):
+            _lf = classify_send_lifecycle(intent)
+            self._note_settings_fault_row(intent, _lf)
+            if _lf in {"ENTRY", "ADD"}:
+                return False, "ENTRY_BLOCKED_SETTINGS_UNREADABLE"  # closes-only: nothing guessed for entries
+            # EXIT/REDUCE falls through deliberately: closes are never blocked by a config fault.
+        try:
+            _master_on = self.cfg.master_switch_now()
+        except RuntimeError as exc:  # the file changed under us and still does not parse
+            try:
+                self.cfg.settings_fault = str(exc)
+            except Exception:
+                pass
+            _master_on = False
+        if not _master_on:
+            # A settings FAULT is not an operator OFF: closes go anyway (checklist line 5). An explicit OFF still blocks.
+            if not (getattr(self.cfg, "settings_fault", "") and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}):
+                self._hold_close_no_ownership(intent, "sending is OFF")
+                return False, "MASTER_REAL_ORDERS_OFF"
         if self.sender_key_invalid:
             return False, "SEND_BLOCKED_SENDER_KEY_NOT_VALID"
         lifecycle = classify_send_lifecycle(intent)
@@ -5927,6 +9181,23 @@ class SenderGateway:
             return False, f"ENTRY_BLOCKED_{entry_block_reason}"
         if lifecycle in {"ENTRY", "ADD"} and self.leader_reduced_since(intent.fill):
             return False, "SEND_BLOCKED_LEADER_ALREADY_REDUCED"
+        if lifecycle in {"ENTRY", "ADD"}:
+            pending_close = self._pending_close_for_add(intent)
+            if pending_close:
+                return self._hold_add_for_pending_close(intent, pending_close)
+        if lifecycle in {"ENTRY", "ADD"}:
+            fault = self._close_fault_block(intent)
+            if fault:
+                self._append_local_block_reconciliation(intent, "ADD_BLOCKED_CLOSE_FAULT", {
+                    "terminal_state": "ADD_BLOCKED_CLOSE_FAULT", "reject_category": "CLOSE_FAULT",
+                    "operator_action": "NO_SEND_CLOSE_FAULT", "write_reconciliation": True, "notes": fault})
+                return False, "ADD_BLOCKED_CLOSE_FAULT"
+            one_sided = self._one_sided_book_block(intent)
+            if one_sided:
+                self._append_local_block_reconciliation(intent, "ENTRY_BLOCKED_ONE_SIDED_BOOK", {
+                    "terminal_state": "ENTRY_BLOCKED_ONE_SIDED_BOOK", "reject_category": "ONE_SIDED_BOOK",
+                    "operator_action": "NO_SEND_ONE_SIDED_BOOK", "write_reconciliation": True, "notes": one_sided})
+                return False, "ENTRY_BLOCKED_ONE_SIDED_BOOK"
         timing = self._base_timing(intent)
         timing["ownership_gate_started_ms"] = utc_now_ms()
         gate_ok, gate_block = self._pre_send_ownership_gate(intent)
@@ -5954,7 +9225,10 @@ class SenderGateway:
             self._append_local_block_reconciliation(intent, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED"), gate_block)
             return False, str(gate_block.get("status") or "OWNERSHIP_GATE_BLOCKED")
         if not self.cfg.master_switch_now():  # switched off while the gate waited for fresh records
-            return False, "MASTER_REAL_ORDERS_OFF"
+            # Same rule as the entry gate: a settings FAULT is not an operator OFF, so a close still goes.
+            if not (getattr(self.cfg, "settings_fault", "") and lifecycle in {"EXIT", "REDUCE"}):
+                self._hold_close_no_ownership(intent, "sending switched OFF")
+                return False, "MASTER_REAL_ORDERS_OFF"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.send_mode_now() == "CLOSE":  # or to close-only meanwhile
             return False, "ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY"
         if lifecycle in {"ENTRY", "ADD"} and self.cfg.liq_parity_enabled():
@@ -5969,7 +9243,7 @@ class SenderGateway:
         # cannot each submit a full-sleeve close before copy-poll catches up. A
         # reduce-only order already cannot flip the position; this also prevents the
         # redundant duplicate close attempts (rejects/noise) seen in the incident.
-        is_exit_like = self._reduce_only_for_intent(intent)
+        is_exit_like = lifecycle in {"REDUCE", "EXIT"} or self._is_close_intent(intent)
         reserved_exit = False
         if is_exit_like:
             with self._pending_exit_lock:
@@ -5988,22 +9262,26 @@ class SenderGateway:
                 reserved_exit = True
         if bval(os.getenv("HL_LIVE_MOCK_SEND"), False):
             self._append_mock_attempt(intent, "MOCK_ORDER_SENT", timing)
+            if reserved_exit:
+                self._clear_pending_exit(intent)
             return True, "MOCK_ORDER_SENT"
         timing["send_real_started_ms"] = utc_now_ms()
-        ok, send_status, result = self._send_real(intent, timing)
-        if result.get("exchange_called"):
+        try:
+            ok, send_status, result = self._send_real(intent, timing)
+        finally:
+            if reserved_exit:
+                with self._pending_exit_lock:
+                    rec = self._pending_exit_guard.get((intent.sleeve_id, intent.intent_id))
+                    if rec and rec.get("intent_id") == intent.intent_id:
+                        rec["in_flight"] = False
+                        rec["last_status"] = locals().get("send_status", "SEND_EXCEPTION")
+                        result_row = locals().get("result")
+                        rec["oid"] = str(result_row.get("oid") or "") if isinstance(result_row, dict) else ""
+                        if rec["last_status"] in {"ORDER_FILLED", "ORDER_REJECTED", "EXCHANGE_ERROR", "ORDER_UNKNOWN", "SEND_EXCEPTION"}:
+                            self._pending_exit_guard.pop((intent.sleeve_id, intent.intent_id), None)
+        if result.get("exchange_called") and not (result.get("timing") or {}).get("_terminal_row_written"):
             self._append_real_attempt(intent, send_status, result)
-            reduced_ms = self.leader_reduced_since(intent.fill) if lifecycle in {"ENTRY", "ADD"} else 0
-            if reduced_ms and send_status == "ORDER_FILLED":
-                self.audit.append_reconciliation(
-                    "SEND_TERMINAL", "ENTRY_FILLED_AFTER_LEADER_REDUCED",
-                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
-                    intent_id=intent.intent_id, coin=canonical_coin_key(intent.fill.coin), exchange_order_id=result.get("oid", ""),
-                    action="MANUAL_REVIEW_RECONCILE_ENTRY_LEADER_ALREADY_REDUCED", terminal_state="ENTRY_FILLED_AFTER_LEADER_REDUCED",
-                    engine_can_send="False",
-                    notes=(f"copy {intent.copy_side} {result.get('wire_size', intent.copy_size)} filled while the leader's "
-                           f"opposite fill at {reduced_ms} was already being handled; the follower may hold a position the "
-                           "leader no longer has; reconcile on the exchange"))
+            self._flag_entry_filled_after_reduce(intent, send_status, result, lifecycle)
         else:
             # No real order placed — release any exit reservation so we never wrongly
             # block a genuine later close because of a non-exchange (symbol/cred) miss.
@@ -6013,6 +9291,7 @@ class SenderGateway:
                 self._append_local_block_reconciliation(intent, send_status, result)
         return ok, send_status
 
+    @_settles_close_reservation
     def _send_real(self, intent: Intent, timing: Optional[Dict[str, Any]] = None) -> Tuple[bool, str, Dict[str, Any]]:
         timing = timing if isinstance(timing, dict) else self._base_timing(intent)
         timing.setdefault("send_real_started_ms", utc_now_ms())
@@ -6133,14 +9412,18 @@ class SenderGateway:
                 "timing": timing,
             }
         bps = self.cfg.marketable_bps()
+        close_retry = lifecycle in {"EXIT", "REDUCE"} and "timed_close_retry" in str(intent.notes or "").lower()
+        if close_retry:
+            bps = max(bps * 4.0, 100.0)
         mult = (1.0 + bps / 10000.0) if intent.copy_side == "BUY" else (1.0 - bps / 10000.0)
         base_px = intent.fill.price
         close_adv_limit = self.cfg.max_close_adverse_diff_pct() if lifecycle == "EXIT" else 0.0
         follower_px = 0.0
+        closing_now = lifecycle in {"EXIT", "REDUCE"}
         # OD-01 (Boss ruling 2026-10-09): an entry/add is priced from a FRESH follower-market mid, never the
         # leader's fill price; a stale or missing mid means no order. Cross-network, every order is.
         fresh_required = LEADER_NETWORK != FOLLOWER_NETWORK or lifecycle in {"ENTRY", "ADD"}
-        if fresh_required or close_adv_limit > 0:
+        if fresh_required or close_adv_limit > 0 or closing_now:
             # fresh follower mid (age-bounded, every DEX); a close falls back to its own position's mark
             follower_px = follower_mid(sdk_coin)
             if follower_px <= 0 and lifecycle in {"EXIT", "REDUCE"}:
@@ -6148,7 +9431,12 @@ class SenderGateway:
         if fresh_required:
             # a leader fill price is not our market's price: units stay as sized, the limit is
             # based on the follower's own fresh price; no follower price -> no order (a close goes RED)
-            if follower_px <= 0:
+            if follower_px <= 0 and closing_now:
+                # C-01 (coordinator 23:54Z; Boss line 5: closes never blocked; line 8: a close rests at the leader's price and
+                # stays owed until flat): a close with no usable follower mid is never rejected. It is priced at the leader's
+                # price, the same as a close with no follower-price control, and it stays owed until the account is flat.
+                base_px = intent.fill.price
+            elif follower_px <= 0:
                 closing = lifecycle in {"EXIT", "REDUCE"}
                 detail = (f"no fresh follower-network ({FOLLOWER_NETWORK}) price for {sdk_coin}; leader on {LEADER_NETWORK}; "
                           f"intent_id={intent.intent_id}")
@@ -6160,7 +9448,8 @@ class SenderGateway:
                     "operator_action": "CLOSE_MANUALLY_NO_FOLLOWER_PRICE" if closing else "NO_SEND_FOLLOWER_PRICE_UNAVAILABLE",
                     "timing": timing,
                 }
-            base_px = follower_px
+            else:
+                base_px = follower_px
         missed: Optional[Dict[str, Any]] = None
         if lifecycle in {"ENTRY", "ADD"} and bval(os.getenv("HL_LIVE_MISSED_ENTRY_RULE"), True):
             market_px = follower_px if LEADER_NETWORK == FOLLOWER_NETWORK else leader_mid(intent.fill.coin, use_cached=True)
@@ -6185,26 +9474,88 @@ class SenderGateway:
             already = self._already_resting_block(intent, timing)
             if already is not None:
                 return already
-        raw_px = base_px * mult
+        # Close offsets default to 50 bps, step by 50 bps, cap at 300 bps, and try at most 5 IOC sends.
+        # Environment overrides are bounded together so every retry can move strictly further through the book.
+        close_base_bps = max(bps + 1.0, fnum(os.getenv("HL_LIVE_CLOSE_OFFSET_BPS"), 50.0))
+        close_step_bps = max(1.0, fnum(os.getenv("HL_LIVE_CLOSE_ESCALATION_STEP_BPS"), 50.0))
+        close_cap_bps = max(close_base_bps, fnum(os.getenv("HL_LIVE_CLOSE_MAX_OFFSET_BPS"), 300.0))
+        close_max_attempts = max(1, min(10, int(fnum(os.getenv("HL_LIVE_CLOSE_MAX_ATTEMPTS"), 5.0))))
+        close_max_attempts = min(close_max_attempts, int((close_cap_bps - close_base_bps) // close_step_bps) + 1)
+        raw_px = (base_px * ((1.0 + close_base_bps / 10000.0) if intent.copy_side == "BUY"
+                             else (1.0 - close_base_bps / 10000.0))
+                  if closing_now and follower_px > 0 else base_px * mult)
         limit_px = self._format_limit_px(raw_px, price_max_dec)
         if rest_now:  # never worse than the leader's price
             limit_px = self._px_passive(missed["desired_px"], price_max_dec, intent.copy_side == "BUY")
         elif missed is not None:  # never beyond leader price + tolerance (a SELL floor would go one tick past it)
             cap_px = self._px_passive(missed["cap_px"], price_max_dec, intent.copy_side == "BUY")
             limit_px = min(limit_px, cap_px) if intent.copy_side == "BUY" else max(limit_px, cap_px)
-        if close_adv_limit > 0:
-            # UI "Adverse close diff %": a close limit may not sit further than this through the follower mid
-            adverse = (((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px))
-                       / follower_px * 100.0) if follower_px > 0 else float("inf")
-            if adverse > close_adv_limit + 1e-12:
-                detail = (f"close limit {limit_px} vs follower price {follower_px} is {adverse:.4f}% adverse > "
-                          f"{close_adv_limit}%; intent_id={intent.intent_id}")
-                return False, "SEND_NOT_ATTEMPTED_CLOSE_ADVERSE_DIFF", {
-                    "status": "CLOSE_ADVERSE_DIFF_TOO_LARGE", "error": detail, "exchange_response": {}, "oid": "",
-                    "exchange_called": False, "write_send_attempt": True, "notes": detail,
-                    "reject_category": "PRICE_OR_TICK_REJECTED", "terminal_state": "CLOSE_ADVERSE_DIFF_TOO_LARGE",
-                    "operator_action": "REVIEW_CLOSE_ADVERSE_DIFF_CONTROL", "timing": timing,
-                }
+        if closing_now and follower_px > 0:  # alert only: a close is never blocked by its distance from mid
+            diff_bps = ((follower_px - limit_px) if intent.copy_side == "SELL" else (limit_px - follower_px)) / follower_px * 10000.0
+            if diff_bps > close_diff_alert_bps(self.cfg.max_close_adverse_diff_pct()):
+                self.audit.append_reconciliation(
+                    "CLOSE_PRICE_ALERT", "CLOSE_DIFF_VS_MID", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    notes=f"diff_vs_mid_bps={diff_bps:.2f}; limit={limit_px}; mid={follower_px}; alert only, not blocking")
+        # BOSS RULING (CLOSE tolerance): outside tolerance + in profit = SEND marketable; outside + loss = REST LIMIT at leader price (GTC) + alert (NOT IOC escalation)
+        close_tolerance_pct = self.cfg.max_close_adverse_diff_pct()
+        rest_gtc_at_leader = False
+        tolerance_rest = False
+        tolerance_alert_status = ""
+        if close_tolerance_pct > 0 and closing_now and follower_px > 0:
+            # Tolerance is measured as adverse diff between LEADER fill price and FOLLOWER mid (not limit_px which includes close offset)
+            leader_px = fnum(intent.fill.price, 0.0)
+            if leader_px > 0:
+                adverse_bps = ((leader_px - follower_px) / leader_px * 10000.0) if intent.copy_side == "SELL" else ((follower_px - leader_px) / leader_px * 10000.0)
+                alert_bps = close_diff_alert_bps(close_tolerance_pct)
+                if adverse_bps > alert_bps:
+                    # Outside tolerance: check if close is profitable at current mid vs sleeve entry_price
+                    profitable = False
+                    try:
+                        if self.ledger:
+                            sleeve = self.ledger.sleeve(normalise_wallet(intent.fill.leader_wallet), canonical_coin_key(intent.fill.coin))
+                            entry_price = fnum(sleeve.get("entry_price"), 0.0)
+                            if entry_price > 0:
+                                # SELL close = closing long: profitable if mid > entry
+                                # BUY close = closing short: profitable if mid < entry
+                                if intent.copy_side == "SELL":
+                                    profitable = follower_px > entry_price
+                                else:
+                                    profitable = follower_px < entry_price
+                    except Exception:
+                        profitable = False
+                    if not profitable:
+                        # Outside tolerance AND not profitable: rest GTC at leader price, do not send IOC
+                        # Double-rest prevention: check if this sleeve already has a tolerance rest
+                        with self._resting_lock:
+                            existing_rest = self._standing_closes.get(intent.sleeve_id)
+                            if existing_rest and existing_rest.get("oid"):
+                                # Already has a resting tolerance close; do not rest again, alert instead
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_DUPLICATE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={intent.fill.price}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; duplicate rest prevented; existing oid={existing_rest.get('oid')}")
+                                return False, "TOLERANCE_REST_ALREADY_ACTIVE", {"status": "TOLERANCE_REST_ALREADY_ACTIVE", "exchange_called": False, "write_send_attempt": False, "notes": "duplicate tolerance rest prevented; existing standing close remains active"}
+                            else:
+                                rest_gtc_at_leader = True
+                                tolerance_rest = True
+                                limit_px = intent.fill.price  # leader price
+                                gtc_px = limit_px
+                                rest_now = True
+                                tolerance_alert_status = "TOLERANCE_REST_AT_LEADER"
+                                self.audit.append_reconciliation(
+                                    "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_REST",
+                                    leader_wallet=intent.fill.leader_wallet,
+                                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                                    notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; not profitable; resting GTC at leader price")
+                    else:
+                        # Outside tolerance BUT profitable: alert only, send marketable (IOC)
+                        self.audit.append_reconciliation(
+                            "CLOSE_TOLERANCE", "CLOSE_OUTSIDE_TOLERANCE_PROFITABLE",
+                            leader_wallet=intent.fill.leader_wallet,
+                            leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                            notes=f"adverse_bps={adverse_bps:.2f}; limit={limit_px}; mid={follower_px}; tol_pct={close_tolerance_pct}; profitable; sending marketable")
         wire_size = self._floor_wire_size(intent.copy_size, sz_dec)
         wire_notional = abs(wire_size * limit_px)
         cfg_min_for_uplift = DEFAULT_MIN_NOTIONAL
@@ -6267,7 +9618,12 @@ class SenderGateway:
             if uplift_size > wire_size:
                 wire_size = uplift_size
                 wire_notional = abs(wire_size * limit_px)
+        wire_size, _ = self._merge_pending_close(intent, wire_size, sz_dec, limit_px, timing, resolved)
+        wire_size = self._exit_min_notional_uplift(intent, wire_size, sz_dec, limit_px, timing, resolved)
         if wire_size <= 0:
+            _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "rounds to zero at the lot size")
+            if _held is not None:
+                return False, _held[1]["status"], _held[1]
             _err = (f"wire_size<=0 after rounding; coin={sdk_coin}; copy_size={intent.copy_size}; "
                     f"sz_dec={sz_dec}; intent_id={intent.intent_id}")
             return False, "SEND_NOT_ATTEMPTED_INVALID_SIZE", {
@@ -6327,10 +9683,11 @@ class SenderGateway:
         # Runs after exchange client creation so sdk_coin/wire_size/limit_px are
         # all final. Catches: raw numbered assets that slipped through resolution,
         # and EXIT closes whose notional dusted below the exchange minimum.
-        _max_order = self.cfg.max_order_notional()
-        if lifecycle in {"ENTRY", "ADD"} and _max_order > 0 and abs(wire_size * limit_px) > _max_order + 1e-9:
-            detail = (f"final wire notional {abs(wire_size * limit_px):.6f} > max order {_max_order}; "
-                      f"sdk_coin={sdk_coin}; intent_id={intent.intent_id}")
+        _cap_raw = self.cfg.global_controls.get("max_order_notional_usd")
+        _cap_reason = _order_cap_refusal(lifecycle, _cap_raw, abs(wire_size * limit_px))
+        if _cap_reason:
+            detail = (f"{_cap_reason}: final wire notional {abs(wire_size * limit_px):.6f}; "
+                      f"max_order_notional_usd={_cap_raw!r}; sdk_coin={sdk_coin}; intent_id={intent.intent_id}")
             return False, "SEND_NOT_ATTEMPTED_MAX_ORDER_NOTIONAL", {
                 "status": "MAX_ORDER_NOTIONAL_EXCEEDED_AT_WIRE", "error": detail, "exchange_response": {}, "oid": "",
                 "exchange_called": False, "write_send_attempt": True, "notes": detail,
@@ -6345,8 +9702,7 @@ class SenderGateway:
             return False, _gate_block["status"], _gate_block
         # â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
         # Exchange call â€" exchange_called=True from this point.
-        # EXIT/REDUCE closes (and any reduce_only_intended intent) MUST be reduce-only
-        # so the exchange can never flip the position through flat. ENTRY/ADD = False.
+        # The sleeve cap in _close_wire_plan protects other leaders on the shared account; closes are not reduce-only.
         if lifecycle in {"EXIT", "REDUCE"}:
             wire_size, standing_block = self._withdraw_standing_close(exchange, intent, wire_size, sz_dec, timing)
             if standing_block is not None:
@@ -6375,6 +9731,7 @@ class SenderGateway:
                 timing["close_to_target_size"] = f"{wire_size}->{close_size_planned}"
                 wire_size = close_size_planned
         netting_note = ""
+        recovery_live = False
         gtc_px = limit_px if rest_now else 0.0  # a resting limit is in flight: never re-send it after an exception
         # T1a: write the pending_send row (with the cloid) before the one physical call, then replace it below
         cloid = str(timing.get("send_cloid") or generate_cloid(intent.intent_id))
@@ -6382,6 +9739,8 @@ class SenderGateway:
         try:
             self._begin_pending_send(intent, "Gtc" if rest_now else "Ioc", "REAL_GTC" if rest_now else "REAL_IOC",
                                      limit_px, wire_size, cloid, timing)
+            timing["_prepared_physical_cloid"] = cloid
+            self._audit_outage_open = False  # a pending-send row was written: any audit outage has cleared
         except Exception as exc:  # fail closed: no crash record means no order (the caller releases any exit reservation)
             log_error("begin_pending_send", exc)
             return False, "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED", {
@@ -6391,18 +9750,97 @@ class SenderGateway:
                 "reject_category": "AUDIT_WRITE_FAILED", "terminal_state": "AUDIT_WRITE_FAILED",
                 "operator_action": "CHECK_DISK_AND_AUDIT_FILES", "timing": timing,
             }
+        if closing_now and self.ledger:
+            self.ledger.settle_close(intent.intent_id, hold=True)
         timing["pending_send_done_ms"] = utc_now_ms()
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid)
+                                         cloid=cloid, lifecycle=lifecycle, intent=intent)
             timing["exchange_call_finished_ms"] = utc_now_ms()
+            self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
-                return self._resting_entry_result(
-                    intent, sdk_coin, response, limit_px, wire_size, timing, missed,
-                    "price moved beyond tolerance before the copy")
+                if tolerance_rest:
+                    # Tolerance rest: register in _standing_closes (close path), not _resting_entries (missed-entry path)
+                    ok, status, oid, parsed_error = self._parse_hl_response(response)
+                    if ok and status == "ORDER_RESTING" and oid:
+                        with self._resting_lock:
+                            self._standing_closes[intent.sleeve_id] = {
+                                "oid": str(oid), "coin": intent.fill.coin, "sdk_coin": sdk_coin, "size": wire_size,
+                                "side": intent.copy_side, "intent_id": intent.intent_id, "leader_fill_id": intent.fill.leader_fill_id,
+                                "position_id": intent.position_id, "limit_px": limit_px, "sz_dec": sz_dec,
+                                "placed_ms": utc_now_ms(),
+                                "reduce_only": bool(use_reduce_only), "sleeve_signed": self._sleeve_now(intent), "wallet": intent.fill.leader_wallet,
+                                "led_net": self.ledger.coin_net(canonical_coin_key(intent.fill.coin)) if self.ledger else 0.0,
+                                "sleeve_tol": 0.0,
+                            }
+                            atomic_write_json(STANDING_CLOSES_FILE, dict(self._standing_closes))
+                    if ok and status == "ORDER_RESTING" and oid:
+                        # Return tolerance-specific status only for a registered resting close.
+                        return False, "TOLERANCE_REST_AT_LEADER", {
+                            "exchange_response": response, "oid": oid, "limit_px": limit_px, "wire_size": wire_size,
+                            "copy_notional": abs(wire_size * limit_px), "exchange_called": True, "error": parsed_error, "timing": timing,
+                            "reject_category": "", "terminal_state": "TOLERANCE_REST_AT_LEADER",
+                            "operator_action": "MONITOR_TOLERANCE_REST", "order_type": "REAL_GTC_TOLERANCE_REST",
+                            "reduce_only_sent": use_reduce_only,
+                            "notes": f"close outside tolerance not profitable; rested GTC at leader price {limit_px}"}
+                else:
+                    return self._resting_entry_result(
+                        intent, sdk_coin, response, limit_px, wire_size, timing, missed,
+                        "price moved beyond tolerance before the copy")
             ok, status, oid, parsed_error = self._parse_hl_response(response)
             reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
+            close_attempts = 1 if closing_now else 0
+            close_recovery_audited = False
+            while (not ok and status == "ORDER_REJECTED" and closing_now
+                   and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}
+                   and close_attempts < close_max_attempts):
+                retry_mid = follower_mid(sdk_coin)
+                if retry_mid <= 0:
+                    retry_mid = follower_position_mark(sdk_coin)
+                if retry_mid <= 0:
+                    self.audit.append_reconciliation(
+                        "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED",
+                        leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=intent.fill.coin, action="CRITICAL_CLOSE_FAILURE",
+                        severity="CRITICAL", reject_category=reject_category,
+                        terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                        notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
+                              f"follower mid and position mark unavailable; last_error={parsed_error}; last_limit={limit_px}")
+                    close_recovery_audited = True
+                    # The last IOC was rejected with nothing filled or resting: release the close hold first, so the standing
+                    # close sized from the same owned size can reserve it (the rest step is what keeps the close alive).
+                    if closing_now and self.ledger and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}:
+                        self.ledger.settle_close(intent.intent_id, final_size=0.0)
+                    recovery_live = self._queue_exit_recovery_if_needed(
+                        exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
+                    break
+                close_attempts += 1
+                retry_offset = min(close_base_bps + (close_attempts - 1) * close_step_bps, close_cap_bps)
+                retry_mult = (1.0 + retry_offset / 10000.0) if intent.copy_side == "BUY" else (1.0 - retry_offset / 10000.0)
+                retry_px = self._format_limit_px(retry_mid * retry_mult, price_max_dec)
+                retry_mag = int(math.floor(math.log10(abs(limit_px)))) if limit_px else 0
+                retry_dec = min(max(0, int(price_max_dec)), max(0, 4 - retry_mag))
+                tick = 10 ** (-retry_dec)
+                retry_px = max(retry_px, limit_px + tick) if intent.copy_side == "BUY" else min(retry_px, limit_px - tick)
+                timing["close_ioc_retry_started_ms"] = utc_now_ms()
+                retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
+                                                   retry_px, "Ioc", use_reduce_only, timing,
+                                                   "close_ioc_retry_exchange_started_ms", cloid=cloid,
+                                                   lifecycle=lifecycle, intent=intent)
+                timing["close_ioc_retry_finished_ms"] = utc_now_ms()
+                response = retry_response
+                limit_px = retry_px
+                wire_notional = abs(wire_size * retry_px)
+                self._pending_close_settle_sent(intent, timing, retry_response)
+                ok, status, oid, parsed_error = self._parse_hl_response(retry_response)
+                reject_category = classify_reject_category(parsed_error, retry_response) if status == "ORDER_REJECTED" else ""
+            # A definitive IOC rejection (no immediate match, or a tick/price reject) means nothing filled and nothing rests.
+            # Release the close hold taken before the send, so a later standing or rest close can reserve the owned size
+            # again. Any other outcome (exchange error, unknown) keeps the hold: the close may still be live.
+            if (closing_now and self.ledger and not ok and status == "ORDER_REJECTED"
+                    and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"}):
+                self.ledger.settle_close(intent.intent_id, final_size=0.0)
             if (
                 not ok
                 and status == "ORDER_REJECTED"
@@ -6423,8 +9861,12 @@ class SenderGateway:
                     retry_safe, retry_unsafe = self._pre_exchange_asset_safety(intent, resolved, retry_px, wire_size)
                     if more_aggressive and retry_safe and retry_notional <= max(wire_notional * 1.5, wire_notional + 5.0):
                         timing["entry_ioc_retry_started_ms"] = utc_now_ms()
+                        # ORD-001: a changed-price retry is a new order with its own durable identity, derived from the
+                        # retry price. Reusing the first attempt's cloid made the two attempts indistinguishable on the send rows.
+                        retry_cloid = generate_cloid(f"{intent.intent_id}:ioc-retry:{retry_px}")
                         retry_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size,
-                                                           retry_px, "Ioc", False)
+                                                           retry_px, "Ioc", False, cloid=retry_cloid, lifecycle=lifecycle,
+                                                           intent=intent)
                         timing["entry_ioc_retry_finished_ms"] = utc_now_ms()
                         retry_ok, retry_status, retry_oid, retry_error = self._parse_hl_response(retry_response)
                         if retry_ok:
@@ -6448,8 +9890,11 @@ class SenderGateway:
                 if rest_safe and rest_px > 0 and self.resting_entry_for(intent.fill.leader_wallet, intent.fill.coin,
                                                                         intent.copy_side) is None:
                     gtc_px = rest_px
+                    # ORD-001: the resting GTC is a new physical order at a new price, so it gets its own durable cloid.
+                    rest_cloid = generate_cloid(f"{intent.intent_id}:rest-gtc:{rest_px}")
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
-                                                      "Gtc", False, timing, "missed_entry_limit_started_ms")
+                                                      "Gtc", False, timing, "missed_entry_limit_started_ms",
+                                                      cloid=rest_cloid, lifecycle=lifecycle, intent=intent)
                     return self._resting_entry_result(intent, sdk_coin, rest_response, rest_px, wire_size, timing, missed,
                                                       f"copy order found no match ({parsed_error})")
             if (not ok and status == "ORDER_REJECTED"
@@ -6463,12 +9908,13 @@ class SenderGateway:
                 # coin is sent meanwhile) and resend once without reduce-only if they now agree.
                 deadline = time.monotonic() + max(0.0, fnum(os.getenv("HL_LIVE_NETTING_RETRY_WAIT_SEC"), 3.0))
                 while True:
-                    if not self._reduce_only_on_wire(intent, wire_size):
+                    if not self._reduce_only_on_wire(intent, wire_size, exchange_required=False):
                         first_error = parsed_error
                         timing["netting_close_retry_started_ms"] = utc_now_ms()
                         response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
-                                                     "Ioc", False)
+                                                     "Ioc", False, cloid=cloid, lifecycle=lifecycle, intent=intent)
                         ok, status, oid, parsed_error = self._parse_hl_response(response)
+                        self._pending_close_settle_sent(intent, timing, response)  # the first attempt was rejected, so it settled nothing
                         reject_category = classify_reject_category(parsed_error, response) if status == "ORDER_REJECTED" else ""
                         use_reduce_only = False
                         netting_note = (f"leaders net on one account: close resent without reduce-only once the ledger "
@@ -6482,21 +9928,48 @@ class SenderGateway:
                 repair_note = self._repair_ledger_if_exchange_flat(intent, parsed_error)
                 if repair_note:
                     netting_note = (netting_note + "; " if netting_note else "") + repair_note
-            if not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"} and reject_category == "IOC_NO_IMMEDIATE_MATCH":
-                self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response, parsed_error, sz_dec=sz_dec)
+            if not ok and closing_now and not close_recovery_audited:
+                self.audit.append_reconciliation(
+                    "EXIT_RECOVERY", "EXIT_RECOVERY_REQUIRED",
+                    leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=intent.fill.coin, action="CRITICAL_CLOSE_FAILURE",
+                    severity="CRITICAL", reject_category=reject_category,
+                    terminal_state="EXIT_RECOVERY_REQUIRED", operator_action="EXIT_RECOVERY_REQUIRED",
+                    notes=f"severity=CRITICAL; close remains owed after {close_attempts} IOC attempt(s); "
+                          f"last_error={parsed_error}; last_limit={limit_px}")
+            if (not ok and status == "ORDER_REJECTED" and lifecycle in {"REDUCE", "EXIT"}
+                    and reject_category in {"IOC_NO_IMMEDIATE_MATCH", "PRICE_OR_TICK_REJECTED"} and self.ledger):
+                # The IOC ladder is the recovery attempt. Persist only the new close amount;
+                # prior owed and pending-close balances are already queued and must not be counted twice.
+                newly_owed = round(max(0.0, abs(wire_size) - fnum(timing.get("owed_drain"), 0.0)
+                                       - fnum(timing.get("pending_close_merged"), 0.0)), 10)
+                if newly_owed > POSITION_EPSILON:
+                    try:
+                        self.owed.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, newly_owed,
+                                      intent.intent_id, utc_now_ms(), held=True)
+                    except Exception as exc:
+                        log_error("owe_failed_close", exc)
             if ok and status == "ORDER_FILLED" and lifecycle in {"REDUCE", "EXIT"}:
                 # a close that only part-filled (thin book) leaves the rest standing as a reduce-only close at the
                 # same price, so the position still goes flat (run 4: leftovers stayed open as dust)
                 filled = self._filled_size(response)
+                self._settle_owed_drain(intent, timing, filled)
                 left = self._floor_wire_size(round(wire_size - filled, 10), sz_dec) if filled > 0 else 0.0
+                # Cap the standing remainder at what this intent OWES. A minimum-notional uplift makes the wire larger than
+                # the owed close; the uplift is only to clear the minimum on the first attempt, so its unfilled part is
+                # not re-sent as an extra close (12-10: ARB 94.57 wire vs 83.82 owed sent 34.57 more after a 60 fill).
+                if left > 0 and abs(intent.copy_size) > POSITION_EPSILON:
+                    left = min(left, self._floor_wire_size(round(max(0.0, abs(intent.copy_size) - filled), 10), sz_dec))
                 if left > 0:
-                    self._queue_exit_recovery_if_needed(exchange, sdk_coin, intent, limit_px, wire_size, response,
-                                                        f"close part-filled {filled} of {wire_size}", remainder=left, sz_dec=sz_dec)
+                    recovery_live = self._queue_exit_recovery_if_needed(
+                        exchange, sdk_coin, intent, limit_px, wire_size, response,
+                        f"close part-filled {filled} of {wire_size}", remainder=left, sz_dec=sz_dec)
             return ok, status, {
-                "exchange_response": response, "oid": oid,
+                "exchange_response": response, "oid": oid, "cloid": timing.get("send_cloid", ""),
                 "limit_px": limit_px, "wire_size": wire_size, "copy_notional": wire_notional,
                 "exchange_called": True, "error": parsed_error, "timing": timing,
                 "reject_category": reject_category,
+                "recovery_live": recovery_live,
                 "reduce_only_sent": use_reduce_only,
                 **({"notes": netting_note} if netting_note else {}),
             }
@@ -6508,10 +9981,25 @@ class SenderGateway:
             error_text = repr(exc)
             reject_category = classify_reject_category(error_text, {})
             self._note_exchange_rate_limit(error_text)
+            if gtc_px > 0 and not timing.get("_physical_order_called"):
+                # INVARIANT: review of 886f4402 (2), coordinator 20261211 14:12Z. A refusal raised before the one wire call
+                # (switch OFF or CLOSE-only, a bad cloid, a failed check) sent nothing, so it gets no open-order lookup
+                # and is not reported as a resting or unknown send.
+                return False, "SEND_REFUSED_BEFORE_WIRE", {
+                    "exchange_response": {}, "oid": "", "limit_px": gtc_px, "wire_size": wire_size,
+                    "exchange_called": False, "cloid": timing.get("send_cloid", ""), "error": error_text,
+                    "timing": timing, "reject_category": reject_category,
+                    "terminal_state": "NO_SEND_REFUSED_BEFORE_WIRE", "operator_action": "NO_SEND",
+                    "reduce_only_sent": False, "write_send_attempt": True,
+                    "notes": f"refused before the exchange call ({error_text}); no order was sent",
+                }
             if gtc_px > 0:
                 oid = ""
                 try:
-                    oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size)
+                    # INVARIANT: review of 28b76b28 (1), coordinator 20261211 14:58Z: the attempt that went out may carry a
+                    # distinct cloid (IOC-to-GTC fallback), so look up the identity _place_order recorded for it.
+                    oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size,
+                                                     cloid=str(timing.get("send_cloid") or cloid))
                 except Exception as find_exc:
                     log_error("find_open_entry_order", find_exc)
                 if oid:
@@ -6522,11 +10010,12 @@ class SenderGateway:
                           "not found in open orders; check open orders on the exchange")
                 return False, "EXCHANGE_ERROR", {
                     "exchange_response": {}, "oid": "", "limit_px": gtc_px, "wire_size": wire_size,
-                    "exchange_called": True, "error": error_text, "timing": timing, "reject_category": reject_category,
+                    "exchange_called": True, "cloid": timing.get("send_cloid", ""),
+                    "error": error_text, "timing": timing, "reject_category": reject_category,
                     "terminal_state": "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN", "operator_action": "MANUAL_REVIEW_CHECK_OPEN_ORDERS",
                     "reduce_only_sent": False, "notes": detail,
                 }
-            if reject_category == "RATE_LIMIT_OR_TIMEOUT":
+            if reject_category == "RATE_LIMIT_OR_TIMEOUT" and not timing.get("_physical_order_called"):
                 recovery = self._entry_add_rate_limit_recovery(
                     exchange,
                     sdk_coin,
@@ -6544,9 +10033,12 @@ class SenderGateway:
             return False, "EXCHANGE_ERROR", {
                 "exchange_response": {}, "oid": "",
                 "limit_px": limit_px, "wire_size": wire_size,
-                "exchange_called": True, "error": error_text, "timing": timing,
+                "exchange_called": bool(timing.get("_physical_order_called")),
+                "cloid": timing.get("send_cloid", ""), "error": error_text, "timing": timing,
                 "reject_category": reject_category,
                 "reduce_only_sent": use_reduce_only,
+                # INVARIANT: review of dbc5f3ee (2): a refusal before the wire call is a durable no-send row, not a dropped detail
+                "write_send_attempt": not bool(timing.get("_physical_order_called")),
             }
 
     def _get_account(self, Account: Any, private_key: str) -> Any:
@@ -6577,10 +10069,40 @@ class SenderGateway:
         )
         if cache_key not in self._exchange_cache:
             exchange_kwargs: Dict[str, Any] = {"base_url": base_url, "account_address": account_address}
+            # The SDK passes this straight to requests.post(timeout=...); its default is None, i.e. an unbounded
+            # order call that can wedge a worker forever with no error and no terminal row.
+            exchange_kwargs["timeout"] = max(1.0, fnum(os.getenv("HL_LIVE_ORDER_TIMEOUT_SEC"), 10.0))
             if perp_dexs is not None:
                 exchange_kwargs["perp_dexs"] = perp_dexs
             self._exchange_cache[cache_key] = Exchange(account, **exchange_kwargs)
+            self._tune_exchange_pool(self._exchange_cache[cache_key])
         return self._exchange_cache[cache_key]
+
+    @staticmethod
+    def _tune_exchange_pool(exchange: Any) -> None:
+        """Keep-alive pool for the send session: a missing module or attribute only means cold connections."""
+        if connection_warm is None:
+            return
+        for sess in (getattr(exchange, "session", None), getattr(getattr(exchange, "info", None), "session", None)):
+            if sess is not None:
+                try:
+                    connection_warm.tune_session(sess)
+                except Exception as exc:
+                    log_error("tune_exchange_pool", exc)
+
+    def _start_connection_warmer(self, base_url: str) -> None:
+        """Four keep-alive connections to the info endpoint, on the warmer's OWN session (never the send session).
+        Read-only posts in a daemon thread: never on the send path, never an /exchange post (a retried order must
+        not happen). Stopped at process exit."""
+        if connection_warm is None or getattr(self, "_conn_warmer", None) is not None:
+            return
+        try:
+            self._conn_warmer = connection_warm.ConnectionWarmer(connection_warm.new_warm_session(), base_url + "/info", 4, interval_s=20.0)
+            self._conn_warmer.start()
+            import atexit
+            atexit.register(self._conn_warmer.stop)
+        except Exception as exc:
+            log_error("start_connection_warmer", exc)
 
     def warm_symbol_cache(self) -> None:
         self._fetch_core_meta()
@@ -6601,7 +10123,8 @@ class SenderGateway:
             if base_url.endswith("/exchange"):
                 base_url = base_url[:-len("/exchange")]
             account_address = os.getenv("HL_LIVE_HL_ACCOUNT_ADDRESS", "").strip() or None
-            self._get_exchange_client(HLAccount, HLExchange, private_key, base_url, account_address, None)
+            main_exchange = self._get_exchange_client(HLAccount, HLExchange, private_key, base_url, account_address, None)
+            self._start_connection_warmer(base_url)
             dex_sets: set[Tuple[str, ...]] = set()
             for item in self._meta_cache.values():
                 if not isinstance(item, dict):
@@ -7114,7 +10637,7 @@ class SenderGateway:
     def _closes_whole_account_position(self, intent: "Intent", wire_size: float) -> bool:
         """The exchange accepts a close under its $10 minimum only when it closes the account's WHOLE position in the
         coin (run 5: a $0.005 reduce-only sliver of a larger PNUT position was rejected; Build 4 EXC-008: sub-minimum
-        residue is closed only by account-net convergence). True when the exchange's position in the coin is exactly
+        residue is closed only by a leader fill). True when the exchange's position in the coin is exactly
         this close, and the ledger agrees with the exchange."""
         exchange, reason = self._persisted_exchange_positions()
         if reason:
@@ -7125,6 +10648,224 @@ class SenderGateway:
         tol = max(POSITION_EPSILON, 1e-9 * max(1.0, abs(ex_net)))
         led_net = self.ledger.coin_net(key) if self.ledger else ex_net
         return abs(ex_net) > tol and abs(ex_net + delta) <= tol and abs(led_net - ex_net) <= tol
+
+    def _pending_close_eligible(self, intent: "Intent", size: float, hold_only: bool = False) -> Optional[float]:
+        """Sleeve-only eligibility (Boss 2026-12-07 sleeve-cap rule). The account's aggregate net neither caps nor vetoes
+        this leader's close: an opposing sleeve can make the account read flat or flip while our owned close is valid.
+        Cap = min(this leader's sleeve, fill-proven ownership). Unknown ownership (fills unreadable) keeps the pending
+        balance and returns None. Only a confirmed zero (fills read, nothing owned) with a flat sleeve clears it."""
+        if classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return None
+        _exchange, reason = self._persisted_exchange_positions()
+        if reason or not self.ledger:
+            return None
+        key = canonical_coin_key(intent.fill.coin)
+        sleeve = fnum(self.ledger.sleeve(intent.fill.leader_wallet, key).get("signed_size"), 0.0)
+        owned = SenderGateway._fill_proven_owned_strict(self, intent)
+        fault_key = (str(intent.fill.leader_wallet).lower(), key)
+        logged = self.__dict__.setdefault("_close_ownership_unknown_logged", set())
+        if owned is not None:
+            logged.discard(fault_key)  # the fault is cleared: a new fault is logged again
+        if owned is None:
+            # unknown ownership: keep the pending balance for retry on the next cycle; one row and one alert per fault
+            # until it clears (no per-cycle churn)
+            if fault_key in logged:
+                return None
+            logged.add(fault_key)
+            try:
+                self.audit.append_reconciliation(
+                    "CLOSE_OWNERSHIP_UNKNOWN_RETRY", "CLOSE_OWNERSHIP_UNKNOWN", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, coin=key, action="RETRY_NEXT_CYCLE",
+                    terminal_state="CLOSE_OWNERSHIP_UNKNOWN", engine_can_send="False",
+                    notes=f"sleeve size {abs(sleeve)}: fills unreadable, ownership unproven; retrying, never sized beyond the sleeve cap")
+            except Exception as exc:
+                log_error("close_ownership_unknown_alert", exc)
+            return None
+        if abs(sleeve) <= POSITION_EPSILON and owned <= POSITION_EPSILON:
+            self.pending_close.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing
+            return None
+        if abs(sleeve) <= POSITION_EPSILON or owned <= POSITION_EPSILON:
+            return None
+        if hold_only:
+            new_sleeve = sleeve + ManualLedger.signed_delta(intent.copy_side, abs(size))
+            if abs(new_sleeve) > abs(sleeve) + POSITION_EPSILON or sleeve * new_sleeve < 0:
+                return None
+        return min(abs(sleeve), owned)  # the cap: never more than our own sleeve or what our fills prove we own
+
+    def _pending_close_defer(self, intent: "Intent", sdk_coin: str, requested: float, limit_px: float, timing: Dict[str, Any],
+                             reason: str) -> Optional[Tuple[bool, Dict[str, Any]]]:
+        """Hold a sub-minimum or sub-lot close in the pending balance instead of dropping it (PENDING_CLOSE_DEFERRED).
+        Returns None when the close may not be held, so the caller keeps its block."""
+        if _is_pending_release(intent):
+            return None  # a release already owns this balance: a refusal must not add it back a second time
+        size = abs(fnum(requested, 0.0))
+        if size <= POSITION_EPSILON or not bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True):
+            return None
+        eligible_cap = self._pending_close_eligible(intent, size, hold_only=True)
+        if eligible_cap is None:
+            return None
+        try:
+            before = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+            # Store the eligibility cap (this leader's sleeve AND fill-proven ownership), never the raw sleeve.
+            self.pending_close.add(intent.fill.leader_wallet, intent.fill.coin, intent.copy_side, size, utc_now_ms(),
+                                   cap=abs(eligible_cap))
+        except Exception as exc:  # fail closed: a close that could not be held is not sent
+            log_error("pending_close_add", exc)
+            return None
+        held = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+        added = held - before
+        dropped_excess = size - added
+        detail = (f"{reason}: close requested {size}; added={added}; held={held}; "
+                  f"dropped_excess={dropped_excess}; coin={sdk_coin}; "
+                  f"intent_id={intent.intent_id}; leader_wallet={intent.fill.leader_wallet}")
+        timing["pending_close_deferred"] = size
+        try:
+            self.audit.append_reconciliation("PENDING_CLOSE_DEFERRED", "HELD_UNTIL_SENT",
+                                            leader_wallet=normalise_wallet(intent.fill.leader_wallet),
+                                            coin=canonical_coin_key(intent.fill.coin), action="HOLD_PENDING_CLOSE",
+                                            terminal_state="PENDING_CLOSE_DEFERRED", notes=detail)
+        except Exception as exc:
+            log_error("pending_close_audit", exc)
+        return False, {
+            "status": "PENDING_CLOSE_DEFERRED", "error": "", "exchange_response": {}, "oid": "",
+            "exchange_called": False, "write_send_attempt": True, "notes": detail,
+            "reject_category": "SIZE_OR_NOTIONAL_REJECTED", "terminal_state": "PENDING_CLOSE_DEFERRED",
+            "operator_action": "HOLD_PENDING_CLOSE", "timing": timing, "limit_px": limit_px, "wire_size": 0.0,
+        }
+
+    def release_parked_min_notional_closes(self, send: Any = None, mid_fn: Any = None, now_ms: Optional[int] = None) -> List[Tuple[str, str]]:
+        """Startup sweep (8 Dec incident). Each parked balance that is still below the minimum notional is re-armed ONCE, as
+        one EXIT through the normal send gates, priced from a fresh follower mid. The balance stays owed and is settled in
+        the send path on the confirmed fill; the merge and defer paths skip release intents, so it is never counted twice.
+        A refused send clears the marker (retried at the next startup); a marker written before the send means a crash in
+        between never resends. A row the uplift cannot cover (cap, no mid) stays parked."""
+        send = send or self.send_if_allowed
+        mid_fn = mid_fn or follower_mid
+        now = utc_now_ms() if now_ms is None else int(now_ms)
+        marker_path = PENDING_CLOSE_FILE.with_name("pending_close_released.json")
+        released = load_json(marker_path, {})
+        released = released if isinstance(released, dict) else {}
+        out: List[Tuple[str, str]] = []
+        cfg_min = self._effective_symbol_min_notional({})
+        for k, e in [(k, dict(v)) for k, v in self.pending_close._data.items()]:
+            wallet, coin = k.split("|", 1)
+            side, amount = str(e.get("side") or ""), fnum(e.get("balance"), 0.0)
+            marker = "%s|%d" % (k, int(e.get("created_ms") or 0))
+            if amount <= POSITION_EPSILON or side not in {"BUY", "SELL"} or marker in released:
+                continue
+            mid = fnum(mid_fn(coin), 0.0)
+            if not (math.isfinite(mid) and mid > 0) or amount * mid >= cfg_min:
+                continue  # no fresh mid, or not a min-notional row: left parked
+            intent = self._release_intent(wallet, coin, side, amount, mid, now)
+            if self._exit_min_notional_uplift(intent, amount, None, mid, {}, {}) <= amount + POSITION_EPSILON:
+                continue  # the uplift cannot cover it within the cap: stays parked, never sent
+            released[marker] = now
+            atomic_write_json(marker_path, released)  # written BEFORE the send: a crash in between never resends
+            try:
+                ok, reason = send(intent)  # the balance stays owed until the fill is confirmed (settled in the send path)
+            except Exception as exc:
+                log_error("pending_release_send", exc)  # outcome unknown: balance kept owed, marker kept, never resent here
+                try:  # a raised send must be VISIBLE, not just a log line: balance stays owed, but the operator gets a row
+                    self.audit.append_reconciliation(
+                        "RELEASE_SEND_EXCEPTION", "RELEASE_SEND_EXCEPTION",
+                        leader_wallet=wallet, leader_fill_id=str(getattr(intent.fill, "leader_fill_id", "")),
+                        intent_id=str(getattr(intent, "intent_id", "")), coin=canonical_coin_key(coin),
+                        action="REVIEW_RELEASE_EXCEPTION", reject_category="RELEASE_SEND_EXCEPTION",
+                        terminal_state="RELEASE_SEND_EXCEPTION",
+                        notes="startup release raised; balance kept owed and not resent; see errors.csv for the traceback",
+                    )
+                except Exception:
+                    pass
+                out.append((k, "EXCEPTION"))
+                continue
+            if not ok:
+                released.pop(marker, None)
+                atomic_write_json(marker_path, released)  # refused before any order: the row is retried next startup
+            out.append((k, str(reason)))
+        return out
+
+    def _release_intent(self, wallet: str, coin: str, side: str, amount: float, mid: float, now: int) -> "Intent":
+        """One EXIT intent for a parked balance (copy side as recorded: BUY closes a short)."""
+        fill = LeaderFill(f"pending_release:{wallet}:{coin}:{now}", wallet, coin, side, mid, amount, now, "PENDING_RELEASE")
+        sleeve = fnum(self.ledger.sleeve(wallet, coin).get("signed_size"), 0.0)
+        return Intent(f"pending_release:{wallet}:{coin}:{now}", fill, side, amount, amount * mid, "ON", "fixed", "EXIT_ALLOWED",
+                      "EXIT", ManualLedger.sleeve_id(wallet, coin), "", "SHORT" if side == "BUY" else "LONG", sleeve,
+                      fnum(self.ledger.coin_net(coin), 0.0), True, True, created_at_ms=now,
+                      notes="lifecycle=EXIT;source=PENDING_RELEASE")
+
+    def _exit_min_notional_uplift(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
+                                  timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> float:
+        """EXIT/REDUCE only (8 Dec incident: ARB/ADA/ONDO/POL shorts left open after the leader closed, because each
+        partial close was below the $10 minimum and was held with nothing to release it). A reduce-only close below the
+        minimum notional is rounded UP to the minimum, so it is sent instead of parked. Capped at the position, so it can never flip the side (the wire reduce-only flag is still set by _close_wire_plan). It can never open
+        exposure. Capped at the account position and our own sleeve, and the over-close is bounded by
+        HL_LIVE_EXIT_UPLIFT_MAX_ABS_USD. Otherwise the wire size is returned unchanged (the existing hold applies)."""
+        if not bool(intent.reduce_only_intended) or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return wire_size
+        if not (math.isfinite(limit_px) and limit_px > 0) or not (math.isfinite(wire_size) and wire_size > 0):
+            return wire_size
+        cfg_min = self._effective_symbol_min_notional(resolved or {})
+        if abs(wire_size * limit_px) >= cfg_min:
+            return wire_size
+        cap = self._pending_close_eligible(intent, wire_size)
+        if cap is None:
+            return wire_size  # ledger and exchange disagree, or no position: nothing to uplift against
+        dec = sz_dec if sz_dec is not None else 8
+        target = self._ceil_wire_size(cfg_min * 1.01 / limit_px, dec)
+        if target <= wire_size or target > abs(cap) + POSITION_EPSILON:
+            return wire_size  # a close that would have to exceed what we hold stays held
+        max_over_usd = max(0.0, fnum(os.getenv("HL_LIVE_EXIT_UPLIFT_MAX_ABS_USD"), 10.0))
+        if (target - wire_size) * limit_px > max_over_usd + 1e-9:
+            return wire_size
+        timing["exit_min_notional_uplift"] = f"{wire_size}->{target}"
+        return target
+
+    def _merge_pending_close(self, intent: "Intent", wire_size: float, sz_dec: Optional[int], limit_px: float,
+                            timing: Dict[str, Any], resolved: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+        if _is_pending_release(intent):
+            return wire_size, 0.0  # the release's own balance is settled on its fill, never merged into the wire again
+        """The close plus the held balance, once that is a whole lot at the minimum notional and never more than the exchange
+        holds in the coin. Returns (size, consumed); consumed is the part of the balance this close carries.
+        (wire_size, 0.0) when nothing is taken from the balance."""
+        ex_net = self._pending_close_eligible(intent, wire_size)
+        if ex_net is None:
+            return wire_size, 0.0
+        held = self.pending_close.balance(intent.fill.leader_wallet, intent.fill.coin)
+        if held <= POSITION_EPSILON:
+            return wire_size, 0.0
+        size = min(wire_size + held, abs(ex_net))
+        size = self._floor_wire_size(round(size, 10), sz_dec) if sz_dec is not None else round(size, 10)
+        consumed = round(size - wire_size, 10)
+        if consumed <= POSITION_EPSILON or abs(size * limit_px) < self._effective_symbol_min_notional(resolved or {}):
+            return wire_size, 0.0
+        timing["pending_close_base"] = wire_size
+        timing["pending_close_merged"] = consumed
+        return size, consumed
+
+    def _pending_close_settle_sent(self, intent: "Intent", timing: Dict[str, Any], response: Any) -> None:
+        """Settle the held balance only on a confirmed fill of this close: a rejected close keeps it, and a partial fill
+        settles only the part that filled (the rest stays held)."""
+        if _is_pending_release(intent):
+            _ok, status, _oid, _err = self._parse_hl_response(response)
+            try:
+                filled = fnum(response["response"]["data"]["statuses"][0]["filled"]["totalSz"], 0.0) if status == "ORDER_FILLED" else 0.0
+            except Exception:
+                filled = 0.0
+            if filled > POSITION_EPSILON:  # only what filled leaves the balance; a partial fill keeps the rest owed
+                self.pending_close.settle(intent.fill.leader_wallet, intent.fill.coin, filled)
+            return
+        merged = float(timing.get("pending_close_merged") or 0.0)
+        base = float(timing.get("pending_close_base") or 0.0)
+        _ok, status, _oid, _err = self._parse_hl_response(response)
+        if status != "ORDER_FILLED":
+            return
+        try:
+            filled = fnum(response["response"]["data"]["statuses"][0]["filled"]["totalSz"], 0.0)
+        except Exception:
+            return
+        consumed = min(merged, max(0.0, round(filled - base, 10)))
+        if consumed > POSITION_EPSILON:
+            self.pending_close.settle(intent.fill.leader_wallet, intent.fill.coin, consumed)
 
     def _validate_final_wire_order(
         self,
@@ -7223,11 +10964,14 @@ class SenderGateway:
         cfg_min = self._effective_symbol_min_notional(resolved)
         dust_close = (bool(intent.reduce_only_intended) and "lifecycle=EXIT" in str(intent.notes or "")
                       and bval(os.getenv("HL_LIVE_DUST_CLOSE_ATTEMPT"), True)
-                      and self._reduce_only_for_intent(intent)  # sent reduce-only (see _close_wire_plan): never a sub-minimum order that could open
+                      and self._is_close_intent(intent)  # sent reduce-only (see _close_wire_plan): never a sub-minimum order that could open
                       and self._closes_whole_account_position(intent, wire_size))
         if wire_notional < cfg_min and dust_close:
             timing["dust_close_below_min_notional"] = f"{wire_notional:.4f}<{cfg_min:.2f}"
         if wire_notional < cfg_min and not dust_close:
+            _held = self._pending_close_defer(intent, sdk_coin, intent.copy_size, limit_px, timing, "below min notional")
+            if _held is not None:
+                return _held
             error = (
                 f"blocked before exchange: notional < min_notional; "
                 f"coin={sdk_coin}; raw_coin={raw_coin}; "
@@ -7419,6 +11163,19 @@ class SenderGateway:
         }
 
     @staticmethod
+    def _close_ioc_retry_limit_px(intent: Intent, candidate_px: float, price_max_dec: int) -> float:
+        """Widen timed close retries and keep them strictly more aggressive than the rejected IOC."""
+        is_timed_close_retry = classify_send_lifecycle(intent) in {"EXIT", "REDUCE"} and "timed_close_retry" in str(intent.notes or "").lower()
+        previous_px = fnum(intent.fill.price, 0.0)
+        if not is_timed_close_retry or previous_px <= 0 or candidate_px <= 0:
+            return candidate_px
+        mag = int(math.floor(math.log10(previous_px)))
+        factor = 10 ** min(price_max_dec, max(0, 5 - 1 - mag))
+        tick = 1.0 / factor
+        raw_px = max(candidate_px, previous_px + tick) if intent.copy_side == "BUY" else min(candidate_px, previous_px - tick)
+        return SenderGateway._px_passive(raw_px, price_max_dec, intent.copy_side == "BUY")
+
+    @staticmethod
     def _format_limit_px(raw_px: float, price_max_dec: int) -> float:
         """Format a perp limit price to Hyperliquid precision.
         Enforces both â‰¤price_max_dec (=6-szDecimals) decimal places AND â‰¤5 significant figures.
@@ -7450,6 +11207,23 @@ class SenderGateway:
         except Exception:
             pass
         return False, "ORDER_UNKNOWN", "", ""
+
+    @staticmethod
+    def _settlement_evidence(status: str, oid: str, response: Any) -> Dict[str, bool]:
+        """Derive settlement facts only from the exchange's terminal status payload."""
+        accepted = bool(str(oid or "").strip())
+        rejected = False
+        if status == "ORDER_REJECTED" and isinstance(response, dict):
+            body = response.get("response")
+            data = body.get("data") if isinstance(body, dict) else None
+            statuses = data.get("statuses", []) if isinstance(data, dict) else []
+            rejected = (str(response.get("status") or "").lower() == "err"
+                        or any(isinstance(row, dict) and bool(row.get("error")) for row in statuses))
+        return {
+            "terminal_reject": rejected and not accepted,
+            "no_fill_proved": rejected and not accepted,
+            "oid_accepted": accepted,
+        }
 
     def _append_real_attempt(self, intent: Intent, status: str, result: Dict[str, Any]) -> None:
         delta = ManualLedger.signed_delta(intent.copy_side, intent.copy_size)
@@ -7844,7 +11618,6 @@ class WSManager:
                 # every other process on this machine). Never silent: counted, kept verbatim, shown in the health.
                 _txt = str(payload.get("data"))[:300]
                 self._refusals += 1
-                HEADROOM.note_refusal("ws_users", str(payload.get("data"))[:300])
                 self._last_refusal, self._last_refusal_ms = _txt, utc_now_ms()
                 if _txt != self._logged_refusal:
                     self._logged_refusal = _txt
@@ -7875,7 +11648,7 @@ class WSManager:
                 if not isinstance(raw, dict):
                     continue
                 raw_with_receive = dict(raw)
-                raw_with_receive.setdefault("ws_received_ms", received_ms)
+                raw_with_receive["ws_received_ms"] = received_ms
                 fill = self.ingestor.parse_fill(channel_wallet, raw_with_receive, source)
                 if fill:
                     w = fill.leader_wallet
@@ -7923,6 +11696,9 @@ class WSManager:
         any_ack_or_msg = bool(self._subscribed) or any(int(v) > 0 for v in self.last_msg_ms.values())
         subscribe_pending = bool(socket_open and not any_ack_or_msg and self._socket_opened_at_ms
                                  and (now - self._socket_opened_at_ms) > sub_grace_ms)
+        # a socket that is open but has not answered our app ping for 2 heartbeats is a silent dead feed, not WS_OK
+        pong_stalled = bool(socket_open and self._last_ping_ms
+                            and now - max(self._last_pong_ms, self._socket_opened_at_ms) > 2 * self._heartbeat_interval * 1000)
         wallets: Dict[str, Any] = {}
         stale_count = 0
         for w in self.wallets:
@@ -7959,6 +11735,8 @@ class WSManager:
         elif subscribe_pending:
             # R0: socket open but no wallet acked or delivered a message within the bound.
             ws_status, worst_grade = "WS_DEGRADED", "DEGRADED"
+        elif pong_stalled:
+            ws_status, worst_grade = "WS_DEGRADED", "DEGRADED"
         elif socket_open and stale_count == 0:
             ws_status, worst_grade = "WS_OK", "OK"
         elif socket_open and stale_count > 0:
@@ -7980,13 +11758,14 @@ class WSManager:
             "last_refusal": self._last_refusal,
             "last_refusal_ms": self._last_refusal_ms,
             "wallets_without_feed": max(0, len(self.wallets) - len(self._subscribed)),
-            "headroom": dict(getattr(HEADROOM, "_last", {}) or {}),
             "last_subscribe_ms": self._last_subscribe_ms,
             "message_errors": self._message_errors,
             "thread_alive": thread_alive,
             "last_socket_error": self._last_socket_error,
             "last_ping_ms": self._last_ping_ms,
             "last_pong_ms": self._last_pong_ms,
+            "pong_stalled": pong_stalled,
+            "socket_opened_at_ms": self._socket_opened_at_ms,
         }
         payload = {"created_at": utc_now_iso(), "created_at_ms": now, "ws_summary": summary, "wallets": wallets}
         atomic_write_json(LIVE_WS_HEALTH_FILE, payload)
@@ -8082,6 +11861,22 @@ class CopyFillMatcher:
         self.intent_lifecycle_by_id = self._load_intent_lifecycle_index()
         self.recovery_oid_index = self._load_recovery_oid_index()  # recovery GTC OID → EXIT_RECOVERY_REQUIRED send_attempt row
 
+    def _book_copy_fill(self, intent: Intent, copy_fill: Dict[str, Any]) -> Dict[str, Any]:
+        result = self.ledger.apply_copy_fill(intent, copy_fill)
+        if result.get("ownership_breach"):
+            fill_size = fnum(copy_fill.get("size", copy_fill.get("sz", intent.copy_size)))
+            self.audit.append_reconciliation(
+                "COPY_FILL", "OWNERSHIP_GATE_FILL_BOOKING_BREACH",
+                terminal_state="OWNERSHIP_GATE_FILL_BOOKING_BREACH",
+                leader_wallet=intent.fill.leader_wallet, leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id, copy_fill_id=result["copy_fill_id"],
+                coin=intent.fill.coin, action="REAL_FILL_RECORDED_PARTIALLY",
+                notes=(f"reason={result['ownership_breach_reason']}; fill_size={fill_size}; "
+                       f"applied_size={fill_size - result['ownership_breach_size']}; "
+                       f"breach_size={result['ownership_breach_size']}; real exchange fill remains in live_fills"),
+            )
+        return result
+
     @staticmethod
     def copy_fill_id(raw: Dict[str, Any]) -> str:
         return CopyAccountIngestor.copy_fill_id(raw)
@@ -8100,7 +11895,14 @@ class CopyFillMatcher:
         try:
             return str(int(stripped))
         except (ValueError, TypeError):
-            return stripped
+            pass
+        try:  # a float-typed oid (66710584062.0) is the same integer id; exact below 2**53
+            f = float(stripped)
+            if f.is_integer() and abs(f) < 2 ** 53:
+                return str(int(f))
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return stripped
 
     def _intent_from_send_attempt(self, sent_row: Dict[str, str]) -> Optional["Intent"]:
         intent_id = str(sent_row.get("intent_id") or "").strip()
@@ -8251,7 +12053,7 @@ class CopyFillMatcher:
             return False
         # Pre-set copy_fill_id so apply_copy_fill uses the execution-event key (hash:tid)
         # rather than hash alone, ensuring the sleeve and live_fills both track by execution event.
-        if not claim_copy_fill_process_marker(copy_id):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -8261,7 +12063,7 @@ class CopyFillMatcher:
             return False
         copy_fill = dict(copy_fill)
         copy_fill["copy_fill_id"] = copy_id
-        result = self.ledger.apply_copy_fill(synthetic_intent, copy_fill)
+        result = self._book_copy_fill(synthetic_intent, copy_fill)
         self.matched_intent_ids.add(synthetic_intent.intent_id)
         self.matched_copy_fill_ids.add(copy_id)
         side_norm = normalise_copy_fill_side(copy_fill.get("side", synthetic_intent.copy_side))
@@ -8269,6 +12071,7 @@ class CopyFillMatcher:
             "created_at": utc_now_iso(),
             "created_at_ms": utc_now_ms(),
             "copy_fill_id": copy_id,
+            **leader_timing_columns(synthetic_intent.fill, utc_now_ms()),
             "intent_id": synthetic_intent.intent_id,
             "leader_fill_id": synthetic_intent.fill.leader_fill_id,
             "leader_wallet": synthetic_intent.fill.leader_wallet,
@@ -8394,7 +12197,14 @@ class CopyFillMatcher:
             intent_id = str(row.get("intent_id") or "").strip()
             if not intent_id or intent_id in self.matched_intent_ids:
                 continue
-            if str(row.get("terminal_state") or "") != "EXIT_RECOVERY_REQUIRED":
+            if str(row.get("terminal_state") or "") not in {
+                "EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+            }:
+                continue
+            row_fill_id = str(row.get("leader_fill_id") or "").strip()
+            fill_id = str(copy_fill.get("leader_fill_id") or "").strip()
+            if (str(row.get("terminal_state") or "") == "EXIT_RECOVERY_REQUIRED"
+                    and fill_id and row_fill_id != fill_id):
                 continue
             if str(row.get("coin") or "").upper() != coin or normalise_copy_fill_side(row.get("side") or "") != side:
                 continue
@@ -8543,7 +12353,7 @@ class CopyFillMatcher:
                 exchange_net=start + delta, action="MANUAL_REVIEW_LIQUIDATION", terminal_state="LIQUIDATION_NOT_APPLIED",
                 notes=f"exchange liquidation {side} {size} @ {price}: {why}; ledger left unchanged")
             return False
-        if not claim_copy_fill_process_marker(copy_id):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             return False
         left = size
         for i, (wallet, sz) in enumerate(sorted(sleeves, key=lambda r: -abs(r[1]))):
@@ -8621,7 +12431,7 @@ class CopyFillMatcher:
                 candidates.append((normalise_wallet(wallet), sleeve, manual_size))
         if len(candidates) != 1:
             return False
-        if not claim_copy_fill_process_marker(copy_id):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -8658,9 +12468,48 @@ class CopyFillMatcher:
         )
         return True
 
+    def _applied_check(self, copy_id: str) -> bool:
+        try:
+            return bool(self.ledger.has_applied_copy_fill(copy_id))
+        except Exception:
+            return False
+
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
-        with prof("send_lock:copy_fill_apply"):
-            return self._match_and_apply(copy_fill, intents_by_id)
+        copy_id = self.copy_fill_id(copy_fill)
+        retry_claim = False
+        result = False
+        try:
+            with prof("send_lock:copy_fill_apply"):
+                result = self._match_and_apply(copy_fill, intents_by_id)
+        except CopyFillClaimRetry:
+            retry_claim = True
+        finally:  # only the claim this thread holds is finished or released here; a live sibling's claim is untouched
+            me = threading.get_ident()
+            with _INFLIGHT_CLAIMS_LOCK:
+                my_token = _INFLIGHT_CLAIM_TOKENS.get(copy_id, "") if _INFLIGHT_CLAIM_OWNERS.get(copy_id) == me else ""
+                sibling_holds = bool(_INFLIGHT_CLAIM_TOKENS.get(copy_id)) and not my_token
+                if my_token:
+                    _INFLIGHT_CLAIMS.discard(copy_id)
+                    if not result:  # failed or raised: nothing was applied, so the claim is released for a replay
+                        _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                        _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        if result and my_token:
+            commit_copy_fill_process_marker(copy_id, my_token)
+            with _INFLIGHT_CLAIMS_LOCK:
+                if _INFLIGHT_CLAIM_TOKENS.get(copy_id) == my_token:
+                    _INFLIGHT_CLAIM_TOKENS.pop(copy_id, None)
+                    _INFLIGHT_CLAIM_OWNERS.pop(copy_id, None)
+        elif result and not sibling_holds:
+            commit_copy_fill_process_marker(copy_id)  # applied with no claim in flight: record it as done
+        if retry_claim:
+            cb = self.__dict__.get("on_retry")
+            if cb is not None:
+                cb(copy_id)
+            return False
+        cb = self.__dict__.get("on_complete")
+        if cb is not None:  # reached only when no exception escaped: the outcome is on record, persist the id
+            cb(copy_id)
+        return result
 
     def _match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
@@ -8721,7 +12570,7 @@ class CopyFillMatcher:
                 notes=f"copy fill has no matching intent; side={side}; oid={oid}; reason={reason}; terminal_state={terminal_state}",
             )
             return False
-        if not claim_copy_fill_process_marker(copy_id):
+        if not _claim_copy_fill_process_marker(copy_id, self._applied_check):
             self.audit.append_reconciliation(
                 "COPY_FILL", "COPY_FILL_DUPLICATE",
                 copy_fill_id=copy_id,
@@ -8731,7 +12580,7 @@ class CopyFillMatcher:
             return False
         copy_fill = dict(copy_fill)
         copy_fill["copy_fill_id"] = copy_id
-        result = self.ledger.apply_copy_fill(intent, copy_fill)
+        result = self._book_copy_fill(intent, copy_fill)
         self.matched_intent_ids.add(intent.intent_id)
         self.matched_copy_fill_ids.add(copy_id)
         exchange_order_id = self._exchange_oid_for_intent_match(copy_fill, intent)
@@ -8739,6 +12588,7 @@ class CopyFillMatcher:
             "created_at": utc_now_iso(),
             "created_at_ms": utc_now_ms(),
             "copy_fill_id": copy_id,
+            **leader_timing_columns(intent.fill, utc_now_ms()),
             "intent_id": intent.intent_id,
             "leader_fill_id": intent.fill.leader_fill_id,
             "leader_wallet": intent.fill.leader_wallet,
@@ -8777,6 +12627,7 @@ class ExchangeReconciler:
     def __init__(self, ledger: ManualLedger, audit: AuditLogWriter):
         self.ledger = ledger
         self.audit = audit
+        self._known_external_last: Dict[str, Tuple[float, str]] = {}
 
     def fetch_snapshot(self) -> Tuple[Dict[str, Any], str]:
         if not USER_WALLET or requests is None:
@@ -8789,8 +12640,32 @@ class ExchangeReconciler:
                 # clearinghouseState omits XYZ/exotic perp positions; supplement from fill history.
                 xyz_positions = self._xyz_positions_from_app_snapshot()
                 xyz_positions.update(xyz_state_positions(include_zero=False))
+                xyz_exchange = _fetch_xyz_dex_positions()
+                if xyz_exchange is not None:
+                    xyz_positions = xyz_exchange
                 positions_by_coin.update(xyz_positions)
-                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin}
+                # the account mode decides whether spot USDC is margin at all; an unanswered read is 'unknown' (fails closed)
+                account_mode = "unknown"
+                try:
+                    ar = requests.post(HL_INFO_URL, json={"type": "userAbstraction", "user": USER_WALLET}, timeout=HTTP_TIMEOUT_SEC)
+                    account_mode = classify_account_abstraction(ar.json())
+                except Exception as aexc:
+                    log_error("fetch_exchange_account_mode", aexc)
+                # unified account collateral is spot USDC; a failed spot read is recorded as unreadable, never as zero
+                spot_total, spot_ok = None, False
+                try:
+                    sr = requests.post(HL_INFO_URL, json={"type": "spotClearinghouseState", "user": USER_WALLET}, timeout=HTTP_TIMEOUT_SEC)
+                    sdata = sr.json()
+                    if isinstance(sdata, dict) and isinstance(sdata.get("balances"), list):
+                        usdc = [b for b in sdata["balances"] if isinstance(b, dict) and str(b.get("coin") or "").upper() == "USDC"]
+                        if usdc:
+                            spot_total, spot_ok = fnum(usdc[0].get("total"), 0.0), True
+                        else:
+                            spot_total, spot_ok = 0.0, True  # read succeeded and holds no USDC
+                except Exception as sexc:
+                    log_error("fetch_exchange_spot_state", sexc)
+                snapshot = {"created_at": utc_now_iso(), "created_at_ms": utc_now_ms(), "raw": data, "positions_by_coin": positions_by_coin, "xyz_read_ok": xyz_exchange is not None,
+                            "spot_usdc_total": spot_total, "spot_usdc_read_ok": spot_ok, "account_mode": account_mode, "snapshot_id": os.urandom(8).hex()}
                 atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, snapshot)
                 return snapshot, "SNAPSHOT_OK"
         except Exception as exc:
@@ -8992,11 +12867,19 @@ class ExchangeReconciler:
         if not isinstance(exchange, dict):
             exchange = {}
         manual = {coin: fnum(v.get("signed_size"), 0.0) for coin, v in (self.ledger.data.get("by_coin_net") or {}).items() if isinstance(v, dict)}
+        known_external = {canonical_coin_key(coin) for coin in (load_json(LIVE_CONFIG_FILE, {}).get("known_external_coins") or [])}
         all_coins = sorted(set(manual) | set(exchange))
         mismatch = False
         for coin in all_coins:
             m = fnum(manual.get(coin), 0.0)
             e = self._exchange_signed_size(exchange.get(coin))
+            if abs(m) <= POSITION_EPSILON and canonical_coin_key(coin) in known_external:
+                state = (e, "KNOWN_EXTERNAL_POSITION_LEFT_ALONE")
+                previous = self._known_external_last.get(coin)
+                if previous is None or previous[1] != state[1] or abs(previous[0] - e) > POSITION_EPSILON:
+                    self.audit.append_reconciliation("EXCHANGE_RECON", "KNOWN_EXTERNAL_POSITION_LEFT_ALONE", coin=coin, manual_net=m, exchange_net=e, notes="known external position is not adopted into the manual ledger")
+                    self._known_external_last[coin] = state
+                continue
             if abs(m - e) > POSITION_EPSILON:
                 mismatch = True
                 self.audit.append_reconciliation("EXCHANGE_RECON", "LEDGER_EXCHANGE_NET_MISMATCH", coin=coin, manual_net=m, exchange_net=e, notes="manual ledger differs from exchange snapshot; no auto-correction")
@@ -9005,9 +12888,98 @@ class ExchangeReconciler:
         return "LEDGER_EXCHANGE_NET_MISMATCH" if mismatch else "EXCHANGE_MANUAL_NET_MATCH"
 
 
+_HEARTBEATS: List["ServiceStateWriter"] = []
+
+
+def stop_all_heartbeats() -> None:
+    """Stop every heartbeat before the process stops describing an engine it no longer runs."""
+    for writer in list(_HEARTBEATS):
+        try:
+            writer.stop_heartbeat()
+        except Exception:
+            pass
+
+
 class ServiceStateWriter:
+    @staticmethod
+    def active_exit_guard_state(sender: "SenderGateway", now_ms: int) -> Dict[str, Any]:
+        active: List[Tuple[int, str]] = []
+        with sender._pending_exit_lock:
+            for (key, rec) in sender._pending_exit_guard.items():
+                if isinstance(rec, dict) and rec.get("in_flight"):
+                    age_ms = max(0, now_ms - int(fnum(rec.get("ts_ms"), now_ms)))
+                    intent_id = str(rec.get("intent_id") or "")
+                    label = f"intent {intent_id}" if intent_id else f"sleeve {key[0] if isinstance(key, tuple) else key}"
+                    active.append((age_ms, label))
+        for intent_id, rec in list(getattr(sender.ledger, "_reserved", {}).items()) if getattr(sender, "ledger", None) else []:
+            active.append((max(0, now_ms - int(rec["ts_ms"])), f"intent {intent_id}"))
+        with sender._resting_lock:
+            for sleeve, rec in sender._standing_closes.items():
+                if isinstance(rec, dict):
+                    age_ms = max(0, now_ms - int(fnum(rec.get("placed_ms"), now_ms)))
+                    active.append((age_ms, f"sleeve {sleeve}"))
+        age_ms, label = max(active, default=(0, ""))
+        return {"oldest_active_exit_guard_age_ms": age_ms, "oldest_active_exit_guard_label": label}
+
     def __init__(self) -> None:
         self._worker = _LatestStatusWriteWorker("live-service-state")
+        self._hb_stop = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
+        self._hb_interval = 5.0
+        self._hb_last: Optional[Tuple[Any, Any, Any]] = None
+        self._hb_lock = threading.Lock()
+        self._hb_integrity_interval = max(1.0, fnum(os.getenv("HL_LIVE_INTEGRITY_HEARTBEAT_SEC"), 30.0))
+        self._hb_next_integrity = 0.0
+
+    def start_heartbeat(self, interval_sec: float = 5.0) -> None:
+        """Publish the status documents on their own timer, independent of the cycle.
+
+        A cycle that takes minutes must not leave the surface minutes behind. Writes are handed to the
+        coalescing _LatestStatusWriteWorker, so a heartbeat write and a cycle write can never interleave
+        inside one document: at most one write executes and the newest pending one replaces an older wait.
+        """
+        with self._hb_lock:
+            if self._hb_thread is not None and self._hb_thread.is_alive():
+                return
+            self._hb_interval = max(1.0, float(interval_sec))
+            self._hb_stop.clear()
+            self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="live-status-heartbeat", daemon=True)
+            thread = self._hb_thread
+            _HEARTBEATS.append(self)
+            thread.start()
+        atexit.register(self.stop_heartbeat)  # F3: never leave it publishing after shutdown
+
+    def stop_heartbeat(self) -> None:
+        # Close admission before waiting; a heartbeat may be blocked inside submit.
+        self._hb_stop.set()
+        thread = self._hb_thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=_STATUS_WRITE_SHUTDOWN_TIMEOUT_SEC)
+            if thread.is_alive():
+                self.report_failure(TimeoutError("heartbeat did not stop before shutdown deadline"))
+
+    def _heartbeat_loop(self) -> None:
+        while not self._hb_stop.wait(self._hb_interval):
+            try:
+                with self._hb_lock:  # read and enqueue atomically with cycle publication and stop
+                    if self._hb_stop.is_set():
+                        return
+                    last = self._hb_last
+                    if last is not None:
+                        self._worker.submit(self._write_now, last[0], last[1], last[2], stop_event=self._hb_stop)
+                    if self._hb_stop.is_set():
+                        return
+                    try:
+                        # the integrity builder scans the append-only files, so it runs on a slower clock than the
+                        # heartbeat: a 200 s cycle must not trigger 40 full rebuilds against itself
+                        _now = time.monotonic()
+                        if _now >= self._hb_next_integrity:
+                            self._hb_next_integrity = _now + self._hb_integrity_interval
+                            _LIVE_INTEGRITY_WRITER.submit(write_live_integrity_status, 0.0, stop_event=self._hb_stop)
+                    except Exception as exc:
+                        self.report_failure(exc)
+            except Exception as exc:
+                self.report_failure(exc)
 
     @staticmethod
     def ws_summary_from_file() -> Dict[str, Any]:
@@ -9017,13 +12989,38 @@ class ServiceStateWriter:
             return summary
         return {"ws_status": "WS_DISABLED", "wallet_count": 0, "open_count": 0, "stale_count": 0, "total_reconnect_count": 0, "worst_health_grade": "DISABLED"}
 
-    def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
-        self._worker.submit(self._write_now, summary, dedupe, cfg)
+    def seed_heartbeat(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None) -> None:
+        with self._hb_lock:
+            if self._hb_last is None:
+                # Never publish the summary object while its first cycle is mutating it.
+                self._hb_last = (replace(summary), dedupe, cfg)
+
+    def write(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"] = None,
+              *, cycle_started: Optional[float] = None) -> None:
+        global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
+        with self._hb_lock:
+            if cycle_started is not None:
+                # Publish completion telemetry and its summary as one generation.
+                cycle_ms = int((time.monotonic() - cycle_started) * 1000)
+                summary.budget_exceeded = cycle_ms > int(fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0) * 1000)
+                _CYCLE_MS_RECENT.append(cycle_ms)
+                del _CYCLE_MS_RECENT[:-500]
+                _CYCLE_STARTED_MONO = None
+                _CYCLE_LAST_COMPLETED_MS = utc_now_ms()
+            self._hb_last = (summary, dedupe, cfg)
+            self._worker.submit(self._write_now, summary, dedupe, cfg)
 
     def report_failure(self, exc: Exception) -> None:
         self._worker.report_failure(exc)
 
     def _write_now(self, summary: CycleSummary, dedupe: DedupeStore, cfg: Optional["ConfigManager"]) -> None:
+        # A queued write can start after a newer cycle completes. Capture matching
+        # summary and timing together, then release the lock before any file I/O.
+        with self._hb_lock:
+            if self._hb_last is not None:
+                summary, dedupe, cfg = self._hb_last
+            telemetry = _cycle_telemetry()
+            cycle_stats = _cycle_ms_stats(_CYCLE_MS_RECENT)
         ws = self.ws_summary_from_file()
         state_write_ms = utc_now_ms()
         _eff_gc: Dict[str, Any] = {}
@@ -9033,11 +13030,7 @@ class ServiceStateWriter:
                 cfg.global_controls.get("allow_symbols") or
                 cfg.global_controls.get("allowlist") or []
             )
-            _eff_block = list(
-                cfg.global_controls.get("symbol_blocklist") or
-                cfg.global_controls.get("block_symbols") or
-                cfg.global_controls.get("blocklist") or []
-            )
+            _eff_block = effective_symbol_blocklist(cfg.global_controls)
             _eff_gc = {
                 "max_total_live_exposure_usd": cfg.max_total_exposure(),
                 "max_asset_directional_exposure_usd": cfg.max_asset_directional_exposure(),
@@ -9059,7 +13052,9 @@ class ServiceStateWriter:
             "argv": list(sys.argv),
             "config_path": str(LIVE_CONFIG_FILE.resolve()),
             **asdict(summary),
-            "cycle_time_budget_exceeded": summary.budget_exceeded,
+            "cycle_time_budget_exceeded": telemetry["cycle_over_budget"],
+            **telemetry,
+            **cycle_stats,
             "budget_exceeded_note": "cycle_timing_only — not a financial cap; applies no order blocks",
             "effective_global_controls": _eff_gc,
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},
@@ -9155,6 +13150,11 @@ class LiveCopyCore:
                 + "). Fix or remove the file, then restart; do not start with a partial dedupe set.")
         if not self.dedupe.live_start_ms:
             self.dedupe.live_start_ms = utc_now_ms()
+            with RUNTIME_STATE_LOCK:  # persist now: a restart before any cycle write must keep this cutover
+                _rt = load_json(CORE_RUNTIME_STATE_FILE, {})
+                _rt = _rt if isinstance(_rt, dict) else {}
+                _rt["live_start_ms"] = self.dedupe.live_start_ms
+                atomic_write_json(CORE_RUNTIME_STATE_FILE, _rt)
         self.wallets = self.cfg.stream_wallets()
         self._send_lock = TimedLock()  # held for local ledger/intent work only: no network call under it (run 5)
         # PRE-SEND IDEMPOTENCY GUARD â€" plain Lock (not RLock), so re-entrancy from the
@@ -9178,14 +13178,11 @@ class LiveCopyCore:
         # Run 3: one worker took ~3.5 s per order and lag grew to 81 s. Fills are spread over several workers by
         # coin: one coin always goes to the same worker, so its fills (every leader's, as they net on one
         # account) stay in order, while different coins are sent in parallel.
-        self.hot_send_workers = max(1, min(32, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 4))))
+        self.hot_send_workers = max(1, min(32, int(fnum(os.getenv("HL_LIVE_HOT_SEND_WORKERS"), 24))))
         self._hot_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
         self._hot_queue = self._hot_queues[0]
-        # run 5: convergence closes waited ~7.7 min behind a worker's batch of entries and were re-queued every few
-        # minutes without ever being sent. Closes (leader exits and convergence) get their own lane per worker,
-        # which the worker empties before every fill it sends.
+        # Leader exits get their own lane per worker, which the worker empties before every fill it sends.
         self._prio_queues: List["queue.Queue[LeaderFill]"] = [queue.Queue(maxsize=50000) for _ in range(self.hot_send_workers)]
-        self._converge_queued: set = set()  # sleeves with a convergence close still waiting on a worker
         self._queued_keys: set = set()  # guard keys of fills waiting on a worker
         self._pending_ts: Dict[str, Tuple[str, int]] = {}  # guard key -> (leader wallet, fill time) while queued or in flight
         self._coin_lane: Dict[str, Tuple[int, int]] = {}  # coin -> (lane, count of queued+in-flight fills)
@@ -9193,13 +13190,10 @@ class LiveCopyCore:
         self._deferred: Dict[str, Tuple[LeaderFill, float]] = {}  # fills held for unreadable exchange truth: guard key -> (fill, due)
         self._deferred_lock = threading.Lock()
         self._deferred_thread: Optional[threading.Thread] = None
+        self._admission_hold_logged: set[str] = set()
         self.async_dispatch = False  # main() turns this on in loop mode: polled fills go to the workers too
         # R0: pass a live provider, not a snapshot, so a wallet enabled later (or after a restart) is subscribed.
         self.ws = WSManager(lambda: self.cfg.stream_wallets(), self.ingestor, self._enqueue_hot_ws_fill)
-        HEADROOM.ws_provider = lambda: {"acked": len(self.ws._subscribed), "wanted": len(self.ws.wallets),
-                                        "refused": bool(self.ws._refusals), "last_refusal": self.ws._last_refusal}
-        if self.ws.enabled and bval(os.getenv("HL_LIVE_FOREIGN_WS_SCAN"), True):  # other local processes on the feed host share its quota: alert, never act
-            HEADROOM.foreign_ws_scanner = lambda: scan_foreign_ws(HL_WS_URL)
         self.intent_builder = IntentBuilder(self.cfg, self.ledger)
         self.sender = SenderGateway(self.cfg, self.audit, self.ledger)
         if self.cfg.auto_send_enabled and not bval(os.getenv("HL_LIVE_MOCK_SEND"), False) and bval(os.getenv("HL_LIVE_PREWARM_SYMBOL_META"), True):
@@ -9208,6 +13202,8 @@ class LiveCopyCore:
             self.sender.warm_exchange_client()
         self.copy_ingestor = CopyAccountIngestor()
         self.matcher = CopyFillMatcher(self.ledger, self.audit)
+        self.matcher.on_complete = self.dedupe.confirm_copy  # a copy fill id is persisted only once its outcome is on record
+        self.matcher.on_retry = self.dedupe.release_copy
         self.reconciler = ExchangeReconciler(self.ledger, self.audit)
         self.sender.truth_refresh = self._refresh_truth_for_gate
         self.intent_builder.resting_exposure = self.sender.resting_entry_exposure
@@ -9221,14 +13217,11 @@ class LiveCopyCore:
         self._copy_ingest_lock = threading.RLock()  # copy-fill ownership from the cycle and from limit withdrawals
         self._copy_poll_lock = threading.Lock()  # one copy read at a time (cycle or copy thread)
         self._snapshot_lock = threading.Lock()
-        self._last_copy_sweep = 0.0
+        # never swept yet: the first hot read is a full sweep whatever the clock says. A 0.0 sentinel compared against
+        # time.monotonic() (seconds since boot) made the first read a plain hot read on a host up less than 60 s.
+        self._last_copy_sweep = float("-inf")
         self._copy_thread: Optional[threading.Thread] = None
         self._copy_last: Dict[str, Any] = {}
-        self._converge_thread: Optional[threading.Thread] = None
-        self._converge_seen: Dict[Tuple[str, str, str], int] = {}   # sleeve -> first read showing the leader left
-        self._converge_sent: Dict[Tuple[str, str, str], int] = {}   # sleeve -> last close queued
-        self._converge_tries: Dict[Tuple[str, str, str], int] = {}  # sleeve -> closes queued so far
-        self._converge_last: Dict[str, Any] = {}
         self._hot_threads: List[threading.Thread] = []
         self._pending_seen: Dict[str, Tuple[int, str, str, str]] = {}  # guard key -> (queued at ms, wallet, coin, fill id)
         self._pending_rowed: set = set()
@@ -9256,10 +13249,10 @@ class LiveCopyCore:
                 t.join(timeout=1.0)
         _drain_status_write_workers()
 
-    def _prewarm_with_parity(self, fill: LeaderFill, local_block: bool, converge: bool = False) -> None:
+    def _prewarm_with_parity(self, fill: LeaderFill, local_block: bool) -> None:
         """The exchange reads a send needs (IntentBuilder.prewarm) plus the parity gate's leader read, side by side."""
         parity_warm = None
-        if (not local_block and not converge and self.cfg.liq_parity_enabled()
+        if (not local_block and self.cfg.liq_parity_enabled()
                 and not _fill_dir(fill).startswith(("close", "liquidat"))):  # the gate only judges entries and adds
             def _warm_parity():
                 try:
@@ -9267,9 +13260,12 @@ class LiveCopyCore:
                 except Exception as exc:
                     log_error("liq_parity_prewarm", exc)
             parity_warm = _PREWARM_POOL.submit(_warm_parity)
+        if not local_block and not _fill_dir(fill).startswith(("close", "liquidat")):
+            self.sender.note_book_coin(fill.coin)  # memory only: the cycle refreshes watched books, never the fill path
         self.intent_builder.prewarm(fill, local_block=local_block)
         if parity_warm is not None:
             parity_warm.result()
+        # The guard reads only the book cache, which the cycle refreshes (kick_watched_books). A miss allows the send.
 
     def _early_prewarm(self, fill: LeaderFill) -> None:
         """Start the reads when the fill ARRIVES, so they overlap the queue wait (PC run on 5e88e89: 371 ms from receipt to
@@ -9313,7 +13309,7 @@ class LiveCopyCore:
             self._pending_seen[key] = (utc_now_ms(), str(fill.leader_wallet), str(fill.coin), str(fill.leader_fill_id))
             # Dynamic per-coin lane assignment (P2a):
             # - If coin already has queued/in-flight fills, use its lane (order kept)
-            # - For close fills (CONVERGE or leader exit) with no existing lane, use shard-based assignment
+            # - For leader exits with no existing lane, use shard-based assignment
             #   so they go to the same lane as manually queued entries for that coin
             # - Otherwise pick the lane with the fewest queued+in-flight fills
             if coin_key in self._coin_lane:
@@ -9406,8 +13402,6 @@ class LiveCopyCore:
                 notes=f"worker {tname} has been on this fill for {(now - at) // 1000}s; all thread stacks written to stuck_threads_{now}.txt")
 
     def _is_close_fill(self, fill: LeaderFill) -> bool:
-        if fill.source == "CONVERGE":
-            return True
         try:
             return self.ledger.classify_leader_side_for_wallet(fill.leader_wallet, fill.coin, fill.side)[0] == "EXIT"
         except Exception:
@@ -9501,9 +13495,6 @@ class LiveCopyCore:
                 self._pending_ts.pop(_gk, None)
                 self._pending_seen.pop(_gk, None)
                 self._pending_rowed.discard(_gk)
-                if f.source == "CONVERGE":
-                    raw = f.raw if isinstance(f.raw, dict) else {}
-                    self._converge_queued.discard((f.leader_wallet, canonical_coin_key(f.coin), str(raw.get("position_id") or "")))
                 # Decrement coin lane count (P2a dynamic lanes)
                 coin_key = canonical_coin_key(f.coin)
                 if coin_key in self._coin_lane:
@@ -9655,6 +13646,21 @@ class LiveCopyCore:
                 self._release_queued(batch, q)
 
     def _append_send_terminal(self, fill: LeaderFill, intent: Intent, send_status: str) -> None:
+        if (send_status == "INTENT_NOT_SEND_ALLOWED" and intent.decision == "SYMBOL_UNAVAILABLE"
+                and "24H_NOTIONAL_UNREADABLE" in str(intent.reason or "")
+                and classify_send_lifecycle(intent) in {"ENTRY", "ADD"}):
+            coin = canonical_coin_key(fill.coin)
+            with _DAY_NOTIONAL_ALERT_LOCK:
+                if coin not in _DAY_NOTIONAL_UNREADABLE_ALERTED:
+                    self.audit.append_reconciliation(
+                        "ALERT", "24H_NOTIONAL_UNREADABLE",
+                        leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=coin, action="OPEN_ADD_BLOCKED_LIQUIDITY_UNREADABLE",
+                        reject_category="LIQUIDITY_READ_FAILURE", terminal_state="24H_NOTIONAL_UNREADABLE",
+                        severity="CRITICAL", engine_can_send=False,
+                        notes=f"severity=CRITICAL; 24h notional unreadable for {coin}; opens/adds remain fail closed",
+                    )
+                    _DAY_NOTIONAL_UNREADABLE_ALERTED.add(coin)
         if send_status == "SEND_BLOCKED_LEADER_ALREADY_REDUCED":
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
@@ -9696,6 +13702,19 @@ class LiveCopyCore:
                 terminal_state=terminal_state,
                 notes=f"lifecycle={lifecycle}; exchange_error=real sender unavailable; order_type=REAL_IOC; side={intent.copy_side}; limit_price={fill.price}; copy_size={intent.copy_size}; leader_to_send_attempt_ms=",
             )
+            self.audit.append_send_attempt({
+                "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
+                "attempt_id": generate_attempt_id(intent.intent_id), "intent_id": intent.intent_id,
+                "leader_fill_id": fill.leader_fill_id, "leader_wallet": fill.leader_wallet,
+                "leader_fill_timestamp_ms": fill.timestamp_ms, "coin": fill.coin, "side": intent.copy_side,
+                "order_type": "REAL_IOC", "limit_price": fill.price, "copy_size": intent.copy_size,
+                "copy_notional": intent.copy_notional, "reduce_only_sent": str(intent.reduce_only_intended),
+                "sleeve_id": intent.sleeve_id, "position_id": intent.position_id,
+                "wallet_position_before": intent.wallet_position_before, "coin_net_before": intent.coin_net_before,
+                "status": send_status, "terminal_state": terminal_state, "exchange_order_id": "",
+                "error": "real sender unavailable; no exchange call",
+                "notes": f"lifecycle={lifecycle}; timed retry required; no exchange call",
+            })
         elif send_status in {"AUTO_SEND_DISABLED", "MASTER_REAL_ORDERS_OFF"} and intent.send_allowed:
             lifecycle = classify_send_lifecycle(intent)
             terminal_state = classify_terminal_state(send_status, "MASTER_REAL_ORDERS_OFF", lifecycle, False)
@@ -9728,7 +13747,7 @@ class LiveCopyCore:
                     f"coin={fill.coin}; side={fill.side}; reason={intent.reason}"
                 ),
             )
-        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", "STALE_REPLAY_IGNORED"}:
+        elif send_status in {"STALE_WS_SNAPSHOT_IGNORED", STALE_WS_SNAPSHOT_DEFERRED}:
             self.audit.append_reconciliation(
                 "STALE_SNAPSHOT_REPLAY_SKIPPED", send_status,
                 leader_wallet=fill.leader_wallet,
@@ -9796,6 +13815,8 @@ class LiveCopyCore:
                     f"side={fill.side}; copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
+        elif send_status in {"ADD_HELD_PENDING_CLOSE", "ADD_BLOCKED_CLOSE_FAULT", "ENTRY_BLOCKED_ONE_SIDED_BOOK"}:
+            return  # the sender wrote the hold and any overdue critical review row atomically
         elif send_status == "INTENT_NOT_SEND_ALLOWED" and not str(intent.decision or "").startswith("SEND_BLOCKED"):
             # A fill blocked before send_if_allowed (wallet OFF/CLO, symbol unavailable, etc.)
             # must still leave an audit row — never vanish silently.
@@ -9820,12 +13841,7 @@ class LiveCopyCore:
                     f"coin={fill.coin}; side={fill.side}; copy_size={intent.copy_size}; exchange_called=false"
                 ),
             )
-        elif (intent.send_allowed
-              and not send_status.startswith("OWNERSHIP_GATE_")
-              and send_status != "MOCK_ORDER_SUPPRESSED"
-              and send_status != "PENDING_EXIT_GUARD_ACTIVE"  # recorded where it is decided: the sleeve's close is in flight
-              and send_status not in {"ORDER_REJECTED", "ORDER_FILLED", "ORDER_RESTING", "ORDER_UNKNOWN", "EXCHANGE_ERROR"}
-              and not send_status.startswith("SEND_NOT_ATTEMPTED_")):
+        elif intent.send_allowed and send_block_needs_unclassified_terminal(send_status):  # PENDING_EXIT_GUARD_ACTIVE is recorded where decided
             # Catch-all: send_allowed intent with unhandled block status — write explicit terminal
             # to prevent silent copy-required intents with no terminal proof.
             lifecycle = classify_send_lifecycle(intent)
@@ -9847,6 +13863,48 @@ class LiveCopyCore:
                 ),
             )
 
+    def _retry_close_recovery_rows(self) -> int:
+        """Retry durable close rows after a short delay; another IOC miss uses the normal rest-or-diff path."""
+        delay_ms = max(1, int(fnum(os.getenv("HL_LIVE_CLOSE_RETRY_INTERVAL_MS"), 5000)))
+        now_ms = utc_now_ms()
+        latest: Dict[str, Dict[str, str]] = {}
+        for row in send_attempt_recovery_rows():
+            intent_id = str(row.get("intent_id") or "").strip()
+            if intent_id:
+                latest[intent_id] = row
+        latest_attempt: Dict[str, Dict[str, str]] = {}
+        for row in send_attempt_rows():
+            intent_id = str(row.get("intent_id") or "").strip()
+            if intent_id:
+                latest_attempt[intent_id] = row
+        retried = 0
+        for row in latest.values():
+            state = str(row.get("terminal_state") or "").upper()
+            if state not in {"EXIT_RECOVERY_REQUIRED", "ENGINE_CLOSE_RETRY_REQUIRED", "EXIT_RECOVERY_PENDING_SDK_RETRY"}:
+                continue
+            current = latest_attempt.get(str(row.get("intent_id") or ""), row)
+            if str(current.get("terminal_state") or "").upper() != state:
+                continue
+            created_ms = int(fnum(row.get("created_at_ms"), 0))
+            if created_ms <= 0 or now_ms - created_ms < delay_ms:
+                continue
+            intent = self.matcher._intent_from_send_attempt(row)
+            if intent is None:
+                continue
+            intent.notes = (intent.notes + "; timed_close_retry").strip("; ")
+            sent, status = self.sender.send_if_allowed(intent, "")
+            retried += 1
+            if sent:
+                self.audit.append_reconciliation(
+                    "SEND_TERMINAL", "CLOSE_RETRY_SENT", leader_wallet=intent.fill.leader_wallet,
+                    leader_fill_id=intent.fill.leader_fill_id, intent_id=intent.intent_id, coin=intent.fill.coin,
+                    action="CLOSE_RETRY_SENT", terminal_state="CLOSE_RETRY_SENT", engine_can_send="True",
+                    notes="timed close retry reached the sender",
+                )
+            else:
+                self._append_send_terminal(intent.fill, intent, status)
+        return retried
+
     @staticmethod
     def _guard_key(fill: LeaderFill) -> str:
         _fid = str(fill.leader_fill_id or "").strip()
@@ -9866,6 +13924,10 @@ class LiveCopyCore:
                                               "merged_ids": ",".join(str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or [])[:20])})
         try:
             _res = self._process_leader_fill_inner(fill, summary, entry_block_reason)
+            if (_res[1] == "OWNERSHIP_GATE_NO_MATCHING_WALLET_SLEEVE"
+                    and self.audit.has_durable_fill_row(fill.leader_fill_id)):
+                with self._idem_lock:
+                    self._idem_accepted.add(self._guard_key(fill))
             self._fill_trace("proc_end", fill, {"status_of": _res})
             self._rows_for_merged_siblings(fill, _res)
             return _res
@@ -9900,17 +13962,39 @@ class LiveCopyCore:
             except Exception as exc:
                 log_error("held_sibling_row", exc)
 
+    def _record_late_closed(self, fill: LeaderFill, why: str) -> None:
+        """Catch-up: log enabled-wallet fills only; pre-enable history is silent but durably deduped."""
+        newly_accepted = False
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            # Pre-enable history is durably deduped but silent: the first accept must not count as newly accepted
+            # (a row is for enabled-wallet fills only; A1/late_closed rule: fill before enabled_at = silent).
+            self.dedupe.accept_leader(fill.leader_fill_id)
+            self.dedupe.confirm_leader(fill.leader_fill_id)
+            for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
+                self.dedupe.accept_leader(sid)
+                self.dedupe.confirm_leader(sid)
+        newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id) or newly_accepted
+        if newly_accepted:
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
+                terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
+                notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
+        self.dedupe.confirm_leader(fill.leader_fill_id)
+        self._rows_for_closed_late_siblings(fill, why)
+
     def _rows_for_closed_late_siblings(self, fill: LeaderFill, why: str) -> None:
         """A stale net fill skipped because the leader went flat later carries the ids it replaced: each gets its row and is marked handled."""
         for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
             try:
-                self.dedupe.processed.add(sid)
+                self.dedupe.accept_leader(sid)
                 with self._idem_lock:
                     self._idem_accepted.add(sid)
                 self.audit.append_reconciliation(
                     "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet, leader_fill_id=sid,
                     coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT", terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED",
                     engine_can_send="False", notes=f"stale fills netted into {fill.leader_fill_id} (net {fill.side} {fill.size}) not copied: {why}")
+                self.dedupe.confirm_leader(sid)  # persisted only once its row is on record, so a restart does not re-log it
             except Exception as exc:
                 log_error("closed_late_sibling_row", exc)
 
@@ -9946,13 +14030,13 @@ class LiveCopyCore:
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
         now = utc_now_ms()
         first = firsts.setdefault(key, now)
-        within = now - first <= int(fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) * 1000)
+        _max = _defer_max_sec()
+        within = _max == 0 or (_max > 0 and now - first <= int(_max * 1000))
         past_send = key in self._past_send_keys
         if not past_send and within:  # nothing reached the exchange yet: hold it and offer it again
             with self._idem_lock:
                 self._idem_accepted.discard(key)  # the head only; merged siblings stay marked and ride with it
-            with self.dedupe._lock:
-                self.dedupe.processed.discard(fill.leader_fill_id)
+            self.dedupe.release_leader(fill.leader_fill_id)
             if first == now:  # one row per fill, not one per retry
                 self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_PROCESS_EXCEPTION")
                 self.audit.append_reconciliation(
@@ -9976,26 +14060,79 @@ class LiveCopyCore:
                 notes=f"{type(exc).__name__}: {str(exc)[:300]}; "
                       + ("the error came after the exchange call may have started: check the exchange" if past_send else "retries exhausted"))
 
+    def _withdraw_and_own_resting_for_leader_fill(self, fill: LeaderFill) -> None:
+        """Withdraw this leader's resting entries that the fill supports no longer, and own the fills they took. Same two
+        steps as the send path (network read first, then the ledger under the send lock); the send path's own call finds
+        nothing left to do afterwards."""
+        withdrawn = self.sender.cancel_resting_entries_against(fill)
+        if not withdrawn:
+            return
+        withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn)
+        with self._send_lock:
+            self._apply_fills_of_withdrawn_limits(withdrawn, withdrawn_fills)
+
+    def _fill_already_handled(self, fill: LeaderFill) -> bool:
+        """Processed, accepted, or in flight: such a fill must not cancel anything before it is rejected."""
+        fid = str(fill.leader_fill_id)
+        if fid in self.dedupe.processed or self._guard_key(fill) in self._idem_accepted:
+            return True
+        me = threading.get_ident()  # this thread's own entry is the fill being processed, not a duplicate of it
+        return any(v and str(v[0]) == fid for tid, v in list(getattr(self, "_inflight", {}).items()) if tid != me)
+
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         stamp_fill(fill, "process_started_ms")
+        # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
+        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+            self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
+            return False, "PRE_START_HISTORY_SILENT", None
+        admission = self.cfg.wallet_admission(fill.leader_wallet)
+        self._admission_hold_logged.discard(self._guard_key(fill))
+        if admission:
+            try:
+                admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                    fill.leader_wallet, fill.coin, fill.side)
+            except Exception:
+                admission_lifecycle = ""
+            if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
+                # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
+                # Integration review: a stale or already-handled fill is rejected before anything is cancelled.
+                if not stale_snapshot_replay_reason(fill) and not self._fill_already_handled(fill):
+                    self._withdraw_and_own_resting_for_leader_fill(fill)
+                try:
+                    admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
+                        fill.leader_wallet, fill.coin, fill.side)
+                except Exception:
+                    admission_lifecycle = ""
+                if admission_lifecycle not in {"EXIT", "REDUCE"}:
+                    self._hold_wallet_admission(fill, admission)
+                    return False, "WALLET_ADMISSION_HELD", None
         stale_reason = stale_snapshot_replay_reason(fill)
         if stale_reason:
-            self.audit.append_reconciliation(
-                "STALE_SNAPSHOT_REPLAY_SKIPPED", stale_reason,
-                leader_wallet=fill.leader_wallet,
-                leader_fill_id=fill.leader_fill_id,
-                coin=fill.coin,
-                action="NO_SEND_STALE_SNAPSHOT_REPLAY",
-                reject_category=stale_reason,
-                terminal_state=stale_reason,
-                notes=(
-                    f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
-                    f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
-                    f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
-                    "blocked before intent build and exchange.order"
-                ),
-            )
+            # idempotent: a re-offered stale fill writes its deferral row once, not on every replay pass
+            _defer_seen = self.__dict__.setdefault("_stale_defer_rows_written", set())
+            _defer_key = (fill.leader_fill_id, stale_reason)
+            if _defer_key not in _defer_seen:
+                if len(_defer_seen) > 100000:
+                    _defer_seen.clear()
+                _defer_seen.add(_defer_key)
+                self.audit.append_reconciliation(
+                    "REPLAY_DEFERRED", stale_reason,
+                    leader_wallet=fill.leader_wallet,
+                    leader_fill_id=fill.leader_fill_id,
+                    coin=fill.coin,
+                    action="DEFERRED_TO_CURSOR_POLL",
+                    reject_category=stale_reason,
+                    terminal_state=stale_reason,
+                    notes=(
+                        f"source={fill.source}; leader_fill_timestamp_ms={fill.timestamp_ms}; "
+                        f"raw_created_at_ms={(fill.raw or {}).get('created_at_ms', '')}; "
+                        f"core_started_at_ms={PROCESS_STARTED_AT_MS}; stale_replay_grace_ms={STALE_REPLAY_GRACE_MS}; "
+                        "blocked before intent build and exchange.order"
+                    ),
+                )
             return False, stale_reason, None
+        # Pre-enable silence is the single rule in dedupe.pre_enable (checked above): enabled_at_ms, engine start as fallback.
         # PRE-SEND IDEMPOTENCY GUARD â€" checked before _send_lock so it catches:
         #   â€¢ same fill_id from two WS messages (duplicate delivery)
         #   â€¢ same fill_id in both hot-queue and ws.queue / source CSV
@@ -10029,15 +14166,12 @@ class LiveCopyCore:
         # A resting missed-entry limit the leader no longer supports is withdrawn, and any fill it got is owned by
         # the ledger, BEFORE this fill is classified: the leader's close must find that position. The cancel and the
         # fill read are network calls, so they are made before the send lock; only the ledger update is under it.
-        converge = str(fill.source or "").upper() == "CONVERGE"
-        # a convergence close is not a leader fill: it must not stamp the leader's side with the local clock (that
-        # would refuse the leader's next real entry) nor withdraw limits
-        withdrawn = [] if converge else self.sender.cancel_resting_entries_against(fill)
+        withdrawn = self.sender.cancel_resting_entries_against(fill)
         withdrawn_fills = self._read_fills_of_withdrawn_limits(withdrawn) if withdrawn else None
         # only fills that can reach the exchange pay for the mid/exposure reads (a locally blocked fill keeps only
         # the cached leader-equity read that sizing needs)
         local_block = self.intent_builder.blocked_locally(fill, entry_block_reason)
-        self._prewarm_with_parity(fill, local_block, converge)
+        self._prewarm_with_parity(fill, local_block)
         stamp_fill(fill, "prewarm_done_ms")
         with self._send_lock:
             stamp_fill(fill, "lock_acquired_ms")
@@ -10050,18 +14184,10 @@ class LiveCopyCore:
                     fill.leader_wallet, fill.coin, fill.side)
             except Exception:
                 _lc = ""
-            if converge:
-                _sl = self.ledger.sleeve(fill.leader_wallet, fill.coin)
-                _want = (fill.raw or {})
-                if (_lc != "EXIT" or str(_sl.get("position_id") or "") != str(_want.get("position_id") or "")
-                        or fnum(_sl.get("signed_size")) * fnum(_want.get("sleeve_size")) <= 0):
-                    self.audit.append_reconciliation(
-                        "CONVERGE_CLOSE", "CONVERGE_CLOSE_DROPPED_SLEEVE_CHANGED", leader_wallet=fill.leader_wallet,
-                        coin=fill.coin, leader_fill_id=fill.leader_fill_id, action="NO_SEND",
-                        notes=(f"queued for position {_want.get('position_id')} size {_want.get('sleeve_size')}; now "
-                               f"{_sl.get('position_id')} size {_sl.get('signed_size')} ({_lc}): never opened or added to"))
-                    return False, "CONVERGE_CLOSE_DROPPED_SLEEVE_CHANGED", None
             _is_exit_or_reduce = _lc in {"EXIT", "REDUCE"}
+            if admission and not _is_exit_or_reduce:
+                self._hold_wallet_admission(fill, admission)
+                return False, "WALLET_ADMISSION_HELD", None
             if _is_exit_or_reduce:
                 # Always re-attempt exits across session restarts. Track in processed so the
                 # fill isn't endlessly retried — one attempt per session is enough.
@@ -10079,10 +14205,19 @@ class LiveCopyCore:
                 return False, "DEDUPED", None
             self.dedupe.processed.update(merged_ids)
             with prof("send_lock:intent_build"):
-                intent = self.intent_builder.build(fill)
-            if not converge and self._defer_unreadable_truth(fill, intent, merged_ids):
+                intents = self.intent_builder.build_all(fill, entry_block_reason)  # stale truth blocks before entry/add sizing
+            intent = intents[-1]
+            if len(intents) > 1 and self._is_unreadable_truth_open(intent):
+                _pre = _parse_leader_start((fill.raw or {}).get("startPosition"))
+                _pre_sign = 1 if _pre > 0 else (-1 if _pre < 0 else 0)  # the leader's side before the flip
+                if not self._hold_flip_open_leg(intent, _pre_sign, intents[0].intent_id):  # durable BEFORE the close is sent and before the fill is confirmed
+                    self._release_failed_flip_hold(fill.leader_fill_id, merged_ids, fill)
+                    return False, "FLIP_OPEN_NOT_DURABLE", intent  # fail closed: no close is sent
+                intents = intents[:-1]  # a flip: only the stale opening leg waits; its close leg is eligible now
+            elif self._defer_unreadable_truth(fill, intent, merged_ids):
                 return False, "REPLAY_DEFERRED_TRUTH_UNREADABLE", intent
-            self.intents_by_id[intent.intent_id] = intent
+            for _built in intents:
+                self.intents_by_id[_built.intent_id] = _built
             self._intent_inserts = getattr(self, "_intent_inserts", 0) + 1
             if self._intent_inserts % 500 == 0:  # bounded: copy-fill matching only looks back COPY_MATCH_WINDOW_MS; an older
                 cutoff = utc_now_ms() - int(fnum(os.getenv("HL_LIVE_INTENT_RETAIN_SEC"), 3600.0) * 1000)  # fill matches by order id
@@ -10090,59 +14225,345 @@ class LiveCopyCore:
                     self.intents_by_id.pop(_iid, None)
             if summary is not None:
                 summary.leader_intents_written += 1
-            is_pre_cutover = self.dedupe.live_start_ms > 0 and fill.timestamp_ms < self.dedupe.live_start_ms
-        # The audit row is written AFTER the send lock is released (and still before any order can be sent): the
+            is_pre_cutover = self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms)
+        # The audit rows are written AFTER the send lock is released (and still before any order can be sent): the
         # CSV append waits on the shared file lock, which a big audit read can hold for seconds, and held inside the
         # send lock that wait stopped every other worker from building its intent (replay throughput, run 6).
+        # Every intent of the fill is on record before the fill is confirmed and before any order goes out.
         with prof("intent_append"):
-            self.audit.append_order_intent(intent)
+            for _built in intents:
+                self.audit.append_order_intent(_built)
+        # the intents are durably on record: only now is the leader fill id persisted (once, before any send).
+        self.dedupe.confirm_leader(fill.leader_fill_id)
+        # from here the fill is owned by its intent: an error after this point must not release it for a re-offer
+        self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
-        for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
-            try:
+        result = (False, "NO_INTENTS", None)
+        for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
+            if _wallet_admission_holds_intent(admission, intent):
+                self._hold_wallet_admission(fill, admission)
+                self._hold_built_entry(fill, intent, admission)
+                if not result[0]:
+                    result = (False, "WALLET_ADMISSION_HELD", intent)
+                continue
+            for _mid in merged_ids:  # a merged fill is never silent: its own row says which order carries it
+                try:
+                    self.audit.append_reconciliation(
+                        "FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", leader_wallet=fill.leader_wallet, leader_fill_id=_mid,
+                        intent_id=intent.intent_id, coin=fill.coin, action="COPIED_WITH_MERGED_ORDER", engine_can_send="False",
+                        notes=f"merged with leader fill {fill.leader_fill_id} into one copy order (intent {intent.intent_id})")
+                except Exception as exc:
+                    log_error("merged_fill_row", exc)
+            if is_pre_cutover:
                 self.audit.append_reconciliation(
-                    "FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", leader_wallet=fill.leader_wallet, leader_fill_id=_mid,
-                    intent_id=intent.intent_id, coin=fill.coin, action="COPIED_WITH_MERGED_ORDER", engine_can_send="False",
-                    notes=f"merged with leader fill {fill.leader_fill_id} into one copy order (intent {intent.intent_id})")
-            except Exception as exc:
-                log_error("merged_fill_row", exc)
-        if is_pre_cutover:
-            self.audit.append_reconciliation(
-                "SEND_TERMINAL", "PRE_CUTOVER_NOT_SENT", leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
-                intent_id=intent.intent_id, coin=fill.coin, action="NO_SEND_BEFORE_LIVE_START", terminal_state="PRE_CUTOVER_NOT_SENT",
-                engine_can_send="False", notes=f"leader fill at {fill.timestamp_ms} is older than the saved live start {self.dedupe.live_start_ms}: recorded, not copied")
-            return True, "PRE_CUTOVER", intent
-        self._past_send_keys.add(self._guard_key(fill))  # an error from here on must not offer the fill again (no double order)
-        try:
-            sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
-        except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
-            log_error("send_if_allowed", exc)
+                    "SEND_TERMINAL", "PRE_CUTOVER_NOT_SENT", leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                    intent_id=intent.intent_id, coin=fill.coin, action="NO_SEND_BEFORE_LIVE_START", terminal_state="PRE_CUTOVER_NOT_SENT",
+                    engine_can_send="False", notes=f"leader fill at {fill.timestamp_ms} is older than the saved live start {self.dedupe.live_start_ms}: recorded, not copied")
+                result = (True, "PRE_CUTOVER", intent)
+                continue
+            self._past_send_keys.add(self._guard_key(fill))  # an error from here on must not offer the fill again (no double order)
             try:
-                self.audit.append_reconciliation(
-                    "SEND_TERMINAL", "BLOCKED_SEND_EXCEPTION", leader_wallet=fill.leader_wallet,
-                    leader_fill_id=fill.leader_fill_id, intent_id=intent.intent_id, coin=fill.coin,
-                    action="SEND_TERMINAL_EXCEPTION", reject_category="SEND_EXCEPTION",
-                    terminal_state="BLOCKED_SEND_EXCEPTION", engine_can_close=True, engine_can_send=False,
-                    notes=f"{type(exc).__name__}: {str(exc)[:300]}; exchange call state unknown, check the exchange")
-            except Exception as exc2:
-                log_error("send_exception_audit", exc2)
-            return False, "SEND_EXCEPTION", intent
-        if sent:
-            if summary is not None:
-                summary.leader_sends_attempted += 1
-        else:
-            try:
-                self._append_send_terminal(fill, intent, send_status)
-            except Exception as exc:
-                log_error("append_send_terminal", exc)
-            if not self.audit.has_fill_row(fill.leader_fill_id):  # the invariant: no fill ends without a row, whatever the status
-                self.audit.append_reconciliation(
-                    "SEND_TERMINAL", "BLOCKED_NO_TERMINAL_RECORDED", leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
-                    intent_id=intent.intent_id, coin=fill.coin, action="MANUAL_REVIEW_UNRECORDED_BLOCK",
-                    reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
-                    notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
-        return sent, send_status, intent
+                sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
+            except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
+                log_error("send_if_allowed", exc)
+                _tstate, _tcat = _send_exception_state(exc)
+                try:
+                    self.audit.append_reconciliation(
+                        "SEND_TERMINAL", _tstate, leader_wallet=fill.leader_wallet,
+                        leader_fill_id=fill.leader_fill_id, intent_id=intent.intent_id, coin=fill.coin,
+                        action="SEND_TERMINAL_EXCEPTION", reject_category=_tcat,
+                        terminal_state=_tstate, engine_can_close=True, engine_can_send=False,
+                        notes=f"{type(exc).__name__}: {str(exc)[:300]}; exchange call state unknown, check the exchange")
+                except Exception as exc2:
+                    log_error("send_exception_audit", exc2)
+                result = (False, "SEND_EXCEPTION", intent)
+                continue
+            if sent:
+                if summary is not None:
+                    summary.leader_sends_attempted += 1
+            elif self._hold_failed_close(fill, intent, send_status):
+                pass  # A1 requeue: a close the audit could not record is held, never dropped; its audit row is already written
+            else:
+                try:
+                    self._append_send_terminal(fill, intent, send_status)
+                except Exception as exc:
+                    log_error("append_send_terminal", exc)
+                if not self.audit.has_fill_row(fill.leader_fill_id):  # the invariant: no fill ends without a row, whatever the status
+                    self.audit.append_reconciliation(
+                        "SEND_TERMINAL", "BLOCKED_NO_TERMINAL_RECORDED", leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id,
+                        intent_id=intent.intent_id, coin=fill.coin, action="MANUAL_REVIEW_UNRECORDED_BLOCK",
+                        reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
+                        notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
+            result = (sent, send_status, intent)
+        return result
 
-    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean")
+    _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
+    _TRUTH_HOLD_PREFIXES = ("UNRECOGNISED_HOLD",)  # exact reason codes that hold a fill; no loose substring match
+
+    def _hold_built_entry(self, fill: LeaderFill, intent: "Intent", reason: str) -> None:
+        """A flip's entry held by the alias gate after its owned close went out. The fill is already confirmed, so a
+        re-offer of the fill would be dropped as a duplicate: the exact built intent is kept, written to disk, and sent
+        once the wallet is admitted again. A restart reads the file back (_load_held_entries)."""
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[intent.intent_id] = (fill, intent, reason)
+        self._persist_held_entries()
+        self._start_held_entry_thread()
+
+    _CLOSE_AUDIT_HOLD = "SEND_NOT_ATTEMPTED_AUDIT_WRITE_FAILED"
+
+    def _hold_failed_close(self, fill: LeaderFill, intent: "Intent", send_status: str) -> bool:
+        """A1 requeue (10 Dec): an EXIT/REDUCE the pre-send audit could not record is never dropped. It goes on the existing
+        held-entry path (durable, restart-safe) and is re-offered through the normal close gates, so it is sent at most
+        once and stays capped at the sleeve. Returns True when held."""
+        if send_status != self._CLOSE_AUDIT_HOLD or classify_send_lifecycle(intent) not in {"EXIT", "REDUCE"}:
+            return False
+        self._hold_built_entry(fill, intent, "CLOSE_AUDIT_WRITE_FAILED")
+        return True
+
+    _FLIP_OPEN_NOTE = "FLIP_OPEN_HELD"
+
+    def _is_unreadable_truth_open(self, intent: "Intent") -> bool:
+        """Side-effect-free test: an opening leg refused only because exchange truth could not be read."""
+        reason = str(getattr(intent, "reason", "") or "")
+        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
+        return (intent.decision == "SEND_BLOCKED_RISK"
+                and (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
+                and classify_send_lifecycle(intent) in {"ENTRY", "ADD"})
+
+    def _hold_flip_open_leg(self, intent: "Intent", pre_sign: int = 0, close_intent_id: str = "") -> bool:
+        """Flip opening leg deferred on unreadable truth, kept as a durable held ENTRY on its own fill id (10 Dec design).
+        Written to disk before the close is sent and before the parent fill is confirmed, so a restart between close and
+        open keeps it. lifecycle=ENTRY is forced in the notes, so it can never be read as an EXIT while the close is
+        unsettled. A held flip open is never terminal: it is re-offered only when truth is readable and the fill fresh.
+        Returns True only when the held record is confirmed on disk. On a failed write the in-memory entry is removed and
+        a CRITICAL row is raised, so the caller sends nothing (fail closed)."""
+        forced = replace(intent, notes=f"lifecycle=ENTRY;{self._FLIP_OPEN_NOTE};pre_flip_sign={int(pre_sign)};"
+                                       f"flip_close={close_intent_id};"
+                                       + str(intent.notes or ""))
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            held[forced.intent_id] = (forced.fill, forced, "FLIP_OPEN_HELD_TRUTH_UNREADABLE")
+        if self._persist_held_entries_strict():
+            self._start_held_entry_thread()
+            return True
+        with self._deferred_lock:
+            held.pop(forced.intent_id, None)
+        try:
+            self.audit.append_reconciliation(
+                "HELD_FLIP_OPEN", "HELD_FLIP_OPEN_NOT_DURABLE", leader_wallet=forced.fill.leader_wallet,
+                leader_fill_id=forced.fill.leader_fill_id, intent_id=forced.intent_id, coin=forced.fill.coin,
+                action="FAIL_CLOSED_NO_CLOSE_SENT", severity="CRITICAL", terminal_state="HELD_FLIP_OPEN_NOT_DURABLE",
+                engine_can_send="False",
+                notes="severity=CRITICAL; flip opening leg could not be written to held_entries on disk; "
+                      "the close was NOT sent and the fill stays unconfirmed for replay")
+        except Exception as exc:
+            log_error("held_flip_open_not_durable_row", exc)
+        return False
+
+    def _persist_held_entries_strict(self, path: Optional[Path] = None) -> bool:
+        """Like _persist_held_entries, but reports failure: True only when the held records are on disk."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+            return True
+        except Exception as exc:
+            log_error("held_entries_persist_strict", exc)
+            return False
+
+    def _flip_close_settled(self, intent: "Intent") -> bool:
+        """The close of this flip has SETTLED: the ledger has left the leader's pre-flip side. A close that was only sent
+        is not enough. An unknown pre-flip side fails closed."""
+        pre = 0
+        for part in str(intent.notes or "").split(";"):
+            if part.startswith("pre_flip_sign="):
+                try:
+                    pre = int(part.split("=", 1)[1])
+                except ValueError:
+                    pre = 0
+        if pre not in (1, -1):
+            return False
+        # Proof per closing intent: the flip's own close must be off the reservation book AND have a durable settlement
+        # record from its own exchange answer. A missing reservation alone, or a sleeve that crossed the sign, is not proof.
+        close_id = ""
+        for part in str(intent.notes or "").split(";"):
+            if part.startswith("flip_close="):
+                close_id = part.split("=", 1)[1]
+        if not close_id:
+            return False
+        try:
+            if close_id in self.ledger._close_reserved():
+                return False
+            if close_id not in self.ledger._close_settled_records():
+                return False  # no positive settlement record for this closing intent: fail closed
+        except Exception as exc:
+            log_error("flip_close_settled_reservations", exc)
+            return False
+        sleeve = self.ledger.wallet_coin_position(intent.fill.leader_wallet, intent.fill.coin)
+        return sleeve * pre <= POSITION_EPSILON
+
+    def _flip_open_ready(self, intent: "Intent") -> bool:
+        """Re-offer only when the fill is fresh (not a stale WS snapshot), exchange truth reads cleanly, and the close has
+        settled in the ledger."""
+        if stale_snapshot_replay_reason(intent.fill):
+            return False
+        _positions, truth_reason = self.sender._persisted_exchange_positions()
+        return not truth_reason and self._flip_close_settled(intent)
+
+    def _resize_flip_open(self, intent: "Intent") -> Optional["Intent"]:
+        """Never reuse the zero size recorded when the open was blocked: rebuild it from live truth. A zero or non-entry
+        fresh result keeps the open held (None)."""
+        if not self._flip_open_ready(intent):
+            return None
+        fresh = self.intent_builder.build(intent.fill, "")
+        if fresh.copy_size <= POSITION_EPSILON or not fresh.send_allowed or classify_send_lifecycle(fresh) != "ENTRY":
+            return None
+        return fresh
+
+    def _release_failed_flip_hold(self, parent_fill_id: str, merged_ids: Any, fill: LeaderFill) -> None:
+        """A failed durable write sent nothing: clear the dedupe latch for the parent fill AND every merged leader fill,
+        so replay can offer them again."""
+        ids = {str(parent_fill_id or "")} | {str(m) for m in (merged_ids or [])}
+        for fid in ids:
+            if fid:
+                self.dedupe.release_leader(fid)
+        with self._idem_lock:
+            self._idem_accepted.discard(self._guard_key(fill))
+            # merged fills were added to _idem_accepted under their own ids; release them with the durable ids (F2)
+            self._idem_accepted.difference_update(i for i in ids if i)
+
+    def _alert_flip_open_held(self, intent_id: str, fill: LeaderFill, why: str) -> None:
+        """One visible row per held flip open (not terminal): it stays held and is re-checked every round."""
+        seen = self.__dict__.setdefault("_flip_open_alerted", set())
+        if intent_id in seen:
+            return
+        seen.add(intent_id)
+        try:
+            self.audit.append_reconciliation(
+                "HELD_FLIP_OPEN", "HELD_FLIP_OPEN_WAITING", leader_wallet=fill.leader_wallet,
+                leader_fill_id=fill.leader_fill_id, intent_id=intent_id, coin=fill.coin,
+                action="HOLD_NOT_TERMINAL", terminal_state="HELD_FLIP_OPEN_WAITING", engine_can_send="False",
+                notes=f"flip opening leg held, not dropped: {why}; re-offered as ENTRY once truth is readable and the fill is fresh")
+        except Exception as exc:
+            log_error("held_flip_open_alert", exc)
+
+    def _start_held_entry_thread(self) -> None:
+        with self._deferred_lock:
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
+
+    def _persist_held_entries(self, path: Optional[Path] = None) -> None:
+        """Write every held entry to disk. A failed write is loud and the in-memory entry stays held."""
+        with self._deferred_lock:
+            records = [_held_entry_record(f, i, r) for (f, i, r) in self.__dict__.get("_held_entries", {}).values()]
+        target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        try:
+            atomic_write_json(target, records)
+        except Exception as exc:
+            log_error("held_entries_persist", exc)
+
+    def _load_held_entries(self) -> int:
+        """Startup: re-read the held flip entries so none is dropped by a restart. A file that cannot be read stops
+        the start rather than letting held entries vanish silently."""
+        path = getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
+        if not Path(path).exists():
+            return 0
+        try:
+            records = json.loads(Path(path).read_text(encoding="utf-8"))
+            restored = [_held_entry_from_record(rec) for rec in records]
+        except Exception as exc:
+            raise RuntimeError(f"HELD_ENTRIES_UNREADABLE: {path}: {type(exc).__name__}: {exc}") from exc
+        held = self.__dict__.setdefault("_held_entries", {})
+        with self._deferred_lock:
+            for fill, intent, reason in restored:
+                held[intent.intent_id] = (fill, intent, reason)
+        if held:
+            self._start_held_entry_thread()
+        return len(restored)
+
+    def _retry_held_entries(self) -> None:
+        """Send each held flip entry once its wallet is admitted again. It waits while the alias is unresolved. An intent
+        that already has a send row is closed out, never sent twice. It leaves memory and disk only after its outcome is
+        on record, so a crash mid-send leaves it on disk."""
+        with self._deferred_lock:
+            items = list(self.__dict__.get("_held_entries", {}).items())
+        path = getattr(self, "_send_attempts_path", None) or SEND_ATTEMPTS_CSV
+        changed = False
+        for intent_id, (fill, intent, _reason) in items:
+            if self.cfg.wallet_admission(fill.leader_wallet):
+                continue
+            history = _intent_send_history(intent_id, path)
+            if history is None:
+                _log_held_error(f"{intent_id}:{path}", "held_entry_send_history", OSError(f"unreadable: {path}"))
+                continue  # stays held: an unreadable history is never guessed clean
+            if history:
+                try:
+                    self.audit.append_reconciliation(
+                        "SEND_TERMINAL", "HELD_ENTRY_ALREADY_SENT", leader_wallet=fill.leader_wallet,
+                        leader_fill_id=fill.leader_fill_id, intent_id=intent_id, coin=fill.coin,
+                        action="NO_RESEND_INTENT_ALREADY_SENT", terminal_state="HELD_ENTRY_ALREADY_SENT",
+                        engine_can_send="False",
+                        notes="held entry not re-sent: the send history already holds a row for this intent id")
+                except Exception as exc:
+                    log_error("held_entry_skip_record", exc)
+                    continue
+            else:
+                is_close = classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}
+                if is_close:
+                    due = self.__dict__.setdefault("_close_hold_due", {})
+                    if time.monotonic() < due.get(intent_id, 0.0):
+                        continue  # paced: one re-offer per retry interval, not every deferred round
+                    due[intent_id] = time.monotonic() + max(0.0, fnum(os.getenv("HL_LIVE_CLOSE_RETRY_INTERVAL_MS"), 5000.0)) / 1000.0
+                flip_open = self._FLIP_OPEN_NOTE in str(intent.notes or "")
+                if flip_open:
+                    fresh = self._resize_flip_open(intent)
+                    if fresh is None:
+                        self._alert_flip_open_held(intent_id, fill, "waiting: close not settled, truth unreadable, fill stale, or live size zero")
+                        continue  # never terminal: stays held in memory and on disk
+                    intent = fresh  # re-sized from live truth, never the zero recorded at hold time
+                try:
+                    sent, status = self.sender.send_if_allowed(intent, "")
+                except Exception as exc:
+                    _log_held_error(f"{intent_id}:{path}", "held_entry_send", exc)
+                    continue  # still held in memory and on disk: offered again next round
+                if not sent and flip_open:
+                    self._alert_flip_open_held(intent_id, fill, f"send refused ({status}); kept held")
+                    continue  # a held flip open is never terminal-dropped
+                if not sent and status == self._CLOSE_AUDIT_HOLD and classify_send_lifecycle(intent) in {"EXIT", "REDUCE"}:
+                    continue  # A1 requeue: a close the audit still refuses stays held; it is never terminal-dropped
+                if not sent:
+                    try:
+                        self._append_send_terminal(fill, intent, status)
+                    except Exception as exc:
+                        log_error("append_send_terminal", exc)
+            with self._deferred_lock:
+                self.__dict__.get("_held_entries", {}).pop(intent_id, None)
+            changed = True
+        if changed:
+            self._persist_held_entries()
+
+    def _hold_wallet_admission(self, fill: LeaderFill, reason: str) -> None:
+        key = self._guard_key(fill)
+        if key not in self._admission_hold_logged:
+            self._admission_hold_logged.add(key)
+            self.audit.append_reconciliation(
+                "FILL_ADMISSION_HELD", "WALLET_ADMISSION_HELD",
+                leader_wallet=fill.leader_wallet, leader_fill_id=fill.leader_fill_id, coin=fill.coin,
+                action="HOLD_UNTIL_WALLET_ENABLED_AND_ALIAS_RESOLVES", reject_category=reason,
+                terminal_state="WALLET_ADMISSION_HELD", engine_can_send="False",
+                notes=f"fill held without dedupe until this leader is enabled and its explicit sender alias resolves; reason={reason}",
+            )
+        delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
+        with self._deferred_lock:
+            self._deferred[key] = (fill, time.monotonic() + delay)
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
+                self._deferred_thread.start()
 
     def _defer_unreadable_truth(self, fill: LeaderFill, intent: Intent, merged_ids: List[str]) -> bool:
         """A fill whose entry was refused only because exchange truth could not be read right now (startup snapshot not
@@ -10153,28 +14574,27 @@ class LiveCopyCore:
         reason = str(getattr(intent, "reason", "") or "")
         key = self._guard_key(fill)
         firsts = self.__dict__.setdefault("_defer_first_ms", {})
-        if (intent.decision != "SEND_BLOCKED_RISK" or not any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS)
+        is_hold = reason.startswith(self._TRUTH_HOLD_PREFIXES)
+        if (intent.decision != "SEND_BLOCKED_RISK" or not (is_hold or any(m in reason.lower() for m in self._TRUTH_UNREADABLE_MARKERS))
                 or classify_send_lifecycle(intent) not in {"ENTRY", "ADD"}):
             firsts.pop(key, None)  # decided (sent or a real block): nothing left to track
             return False
         now = utc_now_ms()
         new_fill = key not in firsts
         first = firsts.setdefault(key, now)
-        max_sec = fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0)  # 0 = hold until readable (Boss rule 16 Oct: never a terminal block)
-        if max_sec < 0 or (max_sec > 0 and now - first > int(max_sec * 1000)):  # negative = no hold at all (tests)
+        if fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 0.0) < 0:  # negative = no hold at all (tests only); else held until readable (never terminal)
             firsts.pop(key, None)
             return False
         with self._idem_lock:  # release the HEAD only: merged siblings stay marked handled, so a poll re-read cannot
             self._idem_accepted.discard(key)  # order one of them alone while the merged copy waits
-        with self.dedupe._lock:
-            self.dedupe.processed.discard(fill.leader_fill_id)
+        self.dedupe.release_leader(fill.leader_fill_id)
         if new_fill:  # one row per fill, not one per retry
             try:
                 self.audit.append_reconciliation(
                     "REPLAY_DEFERRED", "REPLAY_DEFERRED_TRUTH_UNREADABLE", leader_wallet=fill.leader_wallet,
                     leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="RETRY_WHEN_READABLE", terminal_state="REPLAY_DEFERRED_TRUTH_UNREADABLE", engine_can_send="False",
-                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s up to "
-                          f"{fnum(os.getenv('HL_LIVE_DEFER_MAX_SEC'), 300.0):g}s")
+                    notes=f"entry held, not lost: {reason}; retried every {fnum(os.getenv('HL_LIVE_DEFER_RETRY_SEC'), 5.0):g}s until readable; "
+                          f"alert after {fnum(os.getenv('HL_LIVE_DEFER_ALERT_SEC'), 300.0):g}s")
             except Exception as exc:
                 log_error("defer_row", exc)
             self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_TRUTH_UNREADABLE")
@@ -10187,10 +14607,10 @@ class LiveCopyCore:
         return True
 
     def _alert_held_past_limit(self) -> None:
-        """A held fill must be decided within HL_LIVE_DEFER_MAX_SEC (plus a grace for the worker that holds its slot). One still
-        held after that is a visible ALERT row (one per fill) and an error-log line; it stays held and is retried, and the
-        classifier keeps counting it as unresolved (REPLAY_DEFERRED prefix) until a real outcome row exists."""
-        limit_ms = int((fnum(os.getenv("HL_LIVE_DEFER_MAX_SEC"), 300.0) + fnum(os.getenv("HL_LIVE_DEFER_ALERT_GRACE_SEC"), 60.0)) * 1000)
+        """A held fill still undecided after HL_LIVE_DEFER_ALERT_SEC is a visible ALERT row (one per fill) and an error-log
+        line. It stays held and keeps being retried, and the classifier keeps counting it as unresolved (REPLAY_DEFERRED
+        prefix) until a real outcome row exists. Holds are never terminal blocks."""
+        limit_ms = int(fnum(os.getenv("HL_LIVE_DEFER_ALERT_SEC"), 300.0) * 1000)
         firsts = self.__dict__.get("_defer_first_ms", {})
         alerted = self.__dict__.setdefault("_defer_alerted", set())
         now = utc_now_ms()
@@ -10213,29 +14633,37 @@ class LiveCopyCore:
         if len(alerted) > 5000:
             alerted.intersection_update({k for k, _f in held})
 
+    def _replay_due_held(self, now: Optional[float] = None) -> None:
+        """Offer every due held fill again. A hold is released only after its dispatch is accepted: a refused offer (full
+        queue) or an error leaves the fill held for the next round, never dropped."""
+        now = time.monotonic() if now is None else now
+        with self._deferred_lock:
+            due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
+        for k, f in due:
+            with self._queued_lock:
+                busy = k in self._queued_keys
+            if busy:
+                continue  # the worker that held it has not released its slot yet: stay held, try next round
+            try:
+                offered = self._dispatch_fill(f)
+            except Exception as exc:
+                log_error("deferred_dispatch", exc)
+                continue
+            if not offered:
+                continue  # refused: stays held
+            with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
+                self._deferred.pop(k, None)
+
     def _deferred_loop(self) -> None:
         """One scheduler for every held fill (not a thread per fill): when due, and the fill's queue slot is free, offer it to
         the workers again. Held fills also keep the leader poll cursor from moving past them (leader_cursor_next)."""
         while not self._hot_stop_event.is_set():
             time.sleep(0.5)
             self._alert_held_past_limit()
-            now = time.monotonic()
+            self._retry_held_entries()
+            self._replay_due_held()
             with self._deferred_lock:
-                due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
-            for k, f in due:
-                with self._queued_lock:
-                    busy = k in self._queued_keys
-                if busy:
-                    continue  # the worker that held it has not released its slot yet: stay held, try next round
-                try:
-                    self._dispatch_fill(f)
-                except Exception as exc:
-                    log_error("deferred_dispatch", exc)
-                    continue
-                with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
-                    self._deferred.pop(k, None)
-            with self._deferred_lock:
-                if not self._deferred:
+                if not self._deferred and not self.__dict__.get("_held_entries"):
                     self._deferred_thread = None
                     return
 
@@ -10308,7 +14736,7 @@ class LiveCopyCore:
 
     def leader_poll_interval_sec(self) -> float:
         """How often the leaders are polled. The live feed healthy (socket open and HL acked a subscription): the
-        poll is only a backstop, every HL_LIVE_LEADER_POLL_INTERVAL_SEC (30 s). Feed down, or open but never
+        poll is only a backstop, every HL_LIVE_LEADER_POLL_INTERVAL_SEC (60 s). Feed down, or open but never
         acked: the poll IS the detector, so it runs faster, scaled to the info rate limit (about 20 weight per
         wallet read, ~600 of the 1200/min budget: 2.2 s per active leader, never under 5 s)."""
         ws = self.ws
@@ -10320,22 +14748,18 @@ class LiveCopyCore:
         # the poll set may be larger than the feed set (poll-all-active), which is by design
         feed_ok = bool(ws.enabled and getattr(ws, "_socket_open", False) and feed_set and feed_set <= acked)
         if feed_ok:
-            return max(0.0, fnum(os.getenv("HL_LIVE_LEADER_POLL_INTERVAL_SEC"), 30.0))
+            return max(0.0, fnum(self.cfg.global_controls.get("leader_poll_interval_sec"), fnum(os.getenv("HL_LIVE_LEADER_POLL_INTERVAL_SEC"), 60.0)))
         n = max(1, len(self.cfg.active_wallets()))
         auto = max(2.0, 2.2 * n)
         env = os.getenv("HL_LIVE_LEADER_POLL_NOFEED_SEC")
         fast = max(1.0, fnum(env, auto)) if env else auto
-        return min(fast, max(0.0, fnum(os.getenv("HL_LIVE_LEADER_POLL_INTERVAL_SEC"), 30.0)))
+        return min(fast, max(0.0, fnum(self.cfg.global_controls.get("leader_poll_interval_sec"), fnum(os.getenv("HL_LIVE_LEADER_POLL_INTERVAL_SEC"), 60.0))))
 
     def _leader_poll_due(self) -> bool:
         """The live feed is the hot path; the poll is the missed-fill backstop. While the feed's socket is open the
-        leaders are polled every HL_LIVE_LEADER_POLL_INTERVAL_SEC (default 30 s, within the info rate limit for
+        leaders are polled every HL_LIVE_LEADER_POLL_INTERVAL_SEC (default 60 s, within the info rate limit for
         10 busy wallets); without the feed, every cycle."""
         now = utc_now_ms()
-        try:
-            HEADROOM.evaluate()
-        except Exception as exc:
-            log_error("headroom_evaluate", exc)
         interval = self.leader_poll_interval_sec()
         if interval and now - getattr(self, "_last_leader_poll_ms", 0) < interval * 1000:
             return False
@@ -10522,6 +14946,10 @@ class LiveCopyCore:
             self._hot_stop_event.wait(max(30.0, fnum(os.getenv("HL_LIVE_SCOPE_SWEEP_SEC"), 300.0)) if clean
                                       else max(15.0, fnum(os.getenv("HL_LIVE_SCOPE_RETRY_SEC"), 30.0)))
 
+    def _builder_dex_list_block(self) -> str:
+        """Entries require a loaded follower perpDexs list; no inferred scope is safe."""
+        return "" if _follower_dex_names() is not None else "BUILDER_DEX_LIST_UNAVAILABLE"
+
     def _scope_sweep_block(self) -> str:
         """Entries stop until a full sweep has succeeded within HL_LIVE_SCOPE_SWEEP_MAX_AGE_SEC (unknown
         fails closed): only then is every follower holding known to sit inside the DEX scope (the sweep
@@ -10557,6 +14985,14 @@ class LiveCopyCore:
         poll_end_ms = utc_now_ms()
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
+        fetched_copy_fills = copy_fills
+        if copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
+            retained = copy_state.get("pending_copy_fills", [])
+            retained = [row for row in retained if isinstance(row, dict)] if isinstance(retained, list) else []
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for raw_copy in retained + [row for row in fetched_copy_fills if isinstance(row, dict)]:
+                by_id.setdefault(CopyAccountIngestor.copy_fill_id(raw_copy), raw_copy)
+            copy_fills = list(by_id.values())
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
         copy_resume_ms = 0
@@ -10570,9 +15006,10 @@ class LiveCopyCore:
         lags: List[int] = []
         lock_wait_ms = 0
         deferred = 0
+        deferred_cursor_ms = 0
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills:
             try:
-                update_xyz_position_state_from_fills(copy_fills, "copy_account_poll")
+                update_xyz_position_state_from_fills(fetched_copy_fills, "copy_account_poll")
             except Exception as exc:
                 log_error("xyz_position_state_update", exc)
         if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills and not self.dedupe.copy_account_baseline_set:
@@ -10614,6 +15051,7 @@ class LiveCopyCore:
                                        or self.matcher._fresh_sent_row_for_oid(oid) is not None)
                 if not known and now_ms - fill_ms < COPY_FILL_UNKNOWN_OID_GRACE_MS:
                     deferred += 1  # its send row is not written yet: the next read owns it by order id
+                    deferred_cursor_ms = min(deferred_cursor_ms or fill_ms, fill_ms)
                     continue
                 ready.append((raw_copy, copy_id, oid, fill_ms))
             # one lock acquisition per batch of new fills (each would otherwise queue behind the send workers
@@ -10636,23 +15074,39 @@ class LiveCopyCore:
                     else:
                         summary.copy_fills_unmatched += 1
         if copy_status == "COPY_ACCOUNT_POLLED":
+            retry_copy_fills = [
+                raw_copy for raw_copy in copy_fills
+                if CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
+                and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.matcher.matched_copy_fill_ids
+            ]
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
-            next_cursor = copy_resume_ms or poll_end_ms
+            next_cursor = min(copy_resume_ms or poll_end_ms, deferred_cursor_ms or poll_end_ms)
             refresh_interval_ms = int(float(os.getenv("HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC", "5")) * 1000)
             last_snapshot_refresh_ms = int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0))
             snapshot_ms = 0
+            snapshot_id = ""
             if refresh_interval_ms <= 0 or utc_now_ms() - last_snapshot_refresh_ms >= refresh_interval_ms:
                 with self._snapshot_lock:
                     snapshot, snap_status = self.reconciler.fetch_snapshot()
+                snapshot_complete = (
+                    snap_status == "SNAPSHOT_OK"
+                    and isinstance(snapshot, dict)
+                    and isinstance(snapshot.get("positions_by_coin"), dict)
+                    and snapshot.get("xyz_read_ok") is True
+                    and snapshot.get("spot_usdc_read_ok") is True
+                    and snapshot.get("account_mode") not in (None, "", "unknown")
+                )
                 if snapshot:
                     try:
                         self.reconciler.audit_orphan_attribution(snapshot)
                     except Exception as exc:
                         log_error("audit_orphan_attribution", exc)
-                    snapshot_ms = utc_now_ms()
                     summary.exchange_recon_status = snap_status
+                    if snapshot_complete:
+                        snapshot_ms = utc_now_ms()
+                        snapshot_id = str(snapshot.get("snapshot_id") or "")
                 elif summary.exchange_recon_status == "SNAPSHOT_SKIPPED":
                     summary.exchange_recon_status = snap_status
             stats = {"at_ms": utc_now_ms(), "hot": hot, "sweep": sweep, "window_ms": poll_end_ms - start_ms,
@@ -10664,7 +15118,9 @@ class LiveCopyCore:
                      "poll_ms": int((time.monotonic() - t0) * 1000), "status": summary.copy_account_status,
                      "slowest_sections": prof_take()}
             small = {"last_copy_poll_ms": next_cursor,
+                     "pending_copy_fills": retry_copy_fills,
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
+                     "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
@@ -10707,115 +15163,6 @@ class LiveCopyCore:
         if os.getenv("HL_LIVE_HTTP_KEEPALIVE", "1") != "0" and not bval(os.getenv("HL_LIVE_DISABLE_NETWORK_REFRESH"), False):
             _XNET.start_keepalive(sorted({HL_INFO_URL, HL_LEADER_INFO_URL}), fnum(os.getenv("HL_LIVE_HTTP_KEEPALIVE_SEC"), 20.0))
 
-    # ---- convergence: no leader exit is ever lost ------------------------------------------------------------------
-    def converge_once(self) -> Dict[str, Any]:
-        """Close every engine sleeve whose leader is now flat or on the other side (run 5: 2,523 leader exits were
-        dropped while sending was off and 20 sleeves sat on leaders that had already left). Only while armed; the
-        leader's CURRENT position on the leader network is the truth, read twice at least
-        HL_LIVE_CONVERGE_CONFIRM_SEC (20 s) apart before acting; an unreadable leader is never acted on. The close is
-        an ordinary leader-close copy through the send queue, so every gate (ownership, pending exit, reduce-only)
-        applies. One close per sleeve per HL_LIVE_CONVERGE_RETRY_SEC (120 s)."""
-        out: Dict[str, Any] = {"at_ms": utc_now_ms(), "checked": 0, "candidates": 0, "queued": 0, "unreadable": 0}
-        if not self.cfg.master_switch_now() or self.sender.sender_key_invalid:
-            out["status"] = "SENDING_OFF"
-            self._converge_last = out
-            return out
-        with self._send_lock:
-            sleeves = [(w, c, fnum(r.get("signed_size")), str(r.get("position_id") or ""))
-                       for w, m in (self.ledger.data.get("by_wallet") or {}).items() if isinstance(m, dict)
-                       for c, r in m.items() if isinstance(r, dict) and abs(fnum(r.get("signed_size"))) > POSITION_EPSILON]
-        by_wallet: Dict[str, List[Tuple[str, float, str]]] = {}
-        for w, c, size, pid in sleeves:
-            by_wallet.setdefault(w, []).append((c, size, pid))
-        now = utc_now_ms()
-        confirm_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CONVERGE_CONFIRM_SEC"), 20.0)) * 1000)
-        retry_ms = int(max(0.0, fnum(os.getenv("HL_LIVE_CONVERGE_RETRY_SEC"), 120.0)) * 1000)
-        seen_now: set = set()
-        for wallet, rows in by_wallet.items():
-            dexes = sorted({c.split(":", 1)[0].lower() if ":" in c else "" for c, _s, _p in rows})
-            exp = _XNET.master_exposure(wallet, dexes, fetcher=LEADER_FETCHER, info_url=HL_LEADER_INFO_URL,
-                                        timeout=HTTP_TIMEOUT_SEC)
-            if not exp.get("ok"):
-                out["unreadable"] += 1
-                continue
-            leader_net: Dict[str, float] = {}
-            for k, v in (exp.get("by_coin") or {}).items():
-                leader_net[canonical_coin_key(k)] = leader_net.get(canonical_coin_key(k), 0.0) + fnum((v or {}).get("net"))
-            for coin, size, pid in rows:
-                out["checked"] += 1
-                lead = leader_net.get(canonical_coin_key(coin), 0.0)
-                if abs(lead) > POSITION_EPSILON and lead * size > 0:
-                    continue  # the leader still holds this side
-                key = (wallet, canonical_coin_key(coin), pid)
-                seen_now.add(key)
-                out["candidates"] += 1
-                first = self._converge_seen.setdefault(key, now)
-                px = follower_mid(coin)
-                if px <= 0:
-                    continue
-                # dust (under the minimum order value) the exchange may refuse even reduce-only: retry it rarely
-                wait_ms = max(retry_ms, 1_800_000) if abs(size) * px < self.cfg.min_notional() else retry_ms
-                tries = self._converge_tries.get(key, 0)
-                if tries >= 3:  # three closes did not take: the exchange or a gate refuses it; every 30 min from now
-                    wait_ms = max(wait_ms, 1_800_000)
-                if now - first < confirm_ms or now - self._converge_sent.get(key, 0) < wait_ms:
-                    continue
-                with self._queued_lock:
-                    if key in self._converge_queued:  # the last close is still waiting on a worker: never queue twice
-                        out["still_queued"] = out.get("still_queued", 0) + 1
-                        continue
-                reason = "LEADER_FLAT" if abs(lead) <= POSITION_EPSILON else "LEADER_OPPOSITE_SIDE"
-                close_side = "SELL" if size > 0 else "BUY"
-                fill = LeaderFill(f"converge:{wallet}:{canonical_coin_key(coin)}:{now}", wallet, coin, close_side, px,
-                                  abs(size), now, "CONVERGE", 0,
-                                  {"dir": "Close Long" if size > 0 else "Close Short", "converge_reason": reason,
-                                   "leader_net_now": lead, "position_id": pid, "sleeve_size": size})
-                self.audit.append_reconciliation(
-                    "CONVERGE_CLOSE", f"CONVERGE_{reason}", leader_wallet=wallet, coin=coin,
-                    action="CLOSE_ENGINE_SLEEVE_REDUCE_ONLY", leader_fill_id=fill.leader_fill_id,
-                    notes=(f"leader position now {lead}; engine sleeve {size} (position {pid}); confirmed over "
-                           f"{(now - first) / 1000:.0f}s; queued as a leader close (all exit gates apply)"))
-                self._converge_sent[key] = now
-                self._converge_tries[key] = self._converge_tries.get(key, 0) + 1
-                if self.async_dispatch:
-                    with self._queued_lock:
-                        self._converge_queued.add(key)
-                    if not self._dispatch_fill(fill):
-                        with self._queued_lock:
-                            self._converge_queued.discard(key)
-                else:
-                    self._process_leader_fill(fill, None, self._entry_sends_blocked_reason)
-                out["queued"] += 1
-        for key in [k for k in self._converge_seen if k not in seen_now]:
-            self._converge_seen.pop(key, None)  # the leader is back on our side (or the sleeve closed): start over
-            self._converge_tries.pop(key, None)
-        out["status"] = "CONVERGE_CHECKED"
-        self._converge_last = out
-        return out
-
-    def start_convergence_thread(self, interval_sec: float) -> None:
-        if getattr(self, "_converge_thread", None) is not None:
-            return
-        interval = max(1.0, float(interval_sec))
-
-        def loop() -> None:
-            was_on = False
-            while not self._hot_stop_event.is_set():
-                on = False
-                try:
-                    on = self.cfg.master_switch_now()
-                    if on:
-                        self.converge_once()
-                except Exception as exc:
-                    log_error("converge_thread", exc)
-                # just armed: check again soon, so exits missed while off are confirmed and closed promptly
-                wait = min(interval, 5.0) if on and not was_on else interval
-                was_on = on
-                if self._hot_stop_event.wait(wait):
-                    break
-        self._converge_thread = threading.Thread(target=loop, daemon=True, name="HLCoreConverge")
-        self._converge_thread.start()
-
     def poll_wallets(self) -> List[str]:
         """Leaders the REST backstop reads this cycle. Default (HL_LIVE_POLL_ALL_ACTIVE, on) is every
         active leader whether or not it holds one of the MAX_WALLETS WS slots, so no leader fill is
@@ -10836,6 +15183,9 @@ class LiveCopyCore:
             self.sender.cfg = self.cfg
         except Exception as exc:
             log_error("hot_config_reload", exc)
+            raise  # D2: a failed settings read is an engine fault; never continue on stale config
+        if getattr(self, "dedupe", None) is not None:
+            self.dedupe.set_enable_times({w: self.cfg.enabled_at_ms(w) for w in set(self.poll_wallets()) | set(self.wallets)})
         wallet_modes = self.cfg.wallet_mode_counts()
         master_enabled = self.cfg.master_real_orders_enabled
         summary = CycleSummary(
@@ -10851,15 +15201,34 @@ class LiveCopyCore:
         state_for_age = load_json(CORE_RUNTIME_STATE_FILE, {})
         last_copy_poll_ms = copy_cursor_ms()
         summary.last_copy_poll_age_ms = max(0, utc_now_ms() - last_copy_poll_ms) if last_copy_poll_ms else 0
+        copy_poll_state = load_json(COPY_POLL_STATE_FILE, {})
+        copy_poll_state = copy_poll_state if isinstance(copy_poll_state, dict) else {}
+        last_follower_truth_ms = int(fnum(
+            copy_poll_state.get("last_exchange_snapshot_refresh_ms"),
+            fnum(state_for_age.get("last_exchange_snapshot_refresh_ms"), 0)
+            if isinstance(state_for_age, dict) else 0,
+        ))
         # Per-wallet leader poll cursor: avoids re-fetching the full 24h window every cycle.
-        _leader_poll_cursors: Dict[str, int] = {}
-        if isinstance(state_for_age, dict):
-            _raw_cursor = state_for_age.get("last_leader_poll_cursor_ms")
-            if isinstance(_raw_cursor, dict):
-                _leader_poll_cursors = {str(k): int(fnum(v, 0)) for k, v in _raw_cursor.items()}
+        _leader_poll_cursors: Dict[str, int] = read_leader_poll_cursors(state_for_age)
         _block = ""  # evaluated in full, then published once: the hot path never sees a half-run gate set
         started = time.monotonic()
+        global _CYCLE_STARTED_MONO, _CYCLE_LAST_COMPLETED_MS
+        _CYCLE_STARTED_MONO = started
         try:
+            # Only the real ServiceStateWriter has a heartbeat to seed; injected stub writers do not.
+            if isinstance(self.state_writer, ServiceStateWriter):
+                try:
+                    self.state_writer.seed_heartbeat(summary, self.dedupe, self.cfg)
+                except Exception as exc:
+                    self.state_writer.report_failure(exc)
+            try:
+                self.sender._owed_stuck_check()
+            except Exception as exc:
+                log_error("owed_sweep_cycle", exc)
+            try:
+                self.sender._consume_close_retry_rows()
+            except Exception as exc:
+                log_error("close_retry_consume_cycle", exc)
             self.sender.refresh_asset_universe()
             ws_health = self.ws.write_health()
             # --- Cycle-level entry safety gates ---
@@ -10870,10 +15239,10 @@ class LiveCopyCore:
             if (not _block and bval(os.getenv("HL_LIVE_WS_ENABLED"), False)
                     and ws_health.get("ws_summary", {}).get("worst_health_grade") == "DEGRADED"):
                 _block = "WS_FEED_STALE"
-            # Gate 2: copy poll stale — only fires after at least one successful poll
-            if not _block:
-                _copy_block_ms = int(os.getenv("HL_LIVE_COPY_POLL_ENTRY_BLOCK_MS", "300000"))
-                if last_copy_poll_ms > 0 and summary.last_copy_poll_age_ms > _copy_block_ms:
+            # Gate 2: missing or stale scoped follower truth blocks new exposure.
+            # It must still run after a WS alert: alert-only gates are cleared below.
+            if _block in {"", "WS_FEED_STALE"}:
+                if _validated_truth_stale_reason():
                     _block = "COPY_POLL_STALE"
             # Gate 3: previous-cycle integrity shows stale unreconciled filled sends
             if (not _block
@@ -10892,10 +15261,14 @@ class LiveCopyCore:
             # Gate 6: the full-DEX sweep must have covered the whole follower account recently (fails closed)
             if not _block:
                 _block = self._scope_sweep_block()
-            # Boss rule 16 Oct (decision card, testnet): nothing that was not in the two-month engine blocks an entry. A cycle
-            # gate (feed stale, poll stale, unreconciled sends, wallet slots, sweep, unreadable P&L, rejected key) is an ALERT:
-            # one GATE_WOULD_BLOCK row, the entry proceeds. The daily loss LIMIT the operator sets stays a hard stop (old build).
-            if _block and _block != "DAILY_LOSS_LIMIT_REACHED" and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True):
+            # Builder list is a hard stop: alert-only cycle gates cannot override an unknown trade scope.
+            _builder_block = self._builder_dex_list_block()
+            if _builder_block:
+                _block = _builder_block
+            # Boss rule 16 Oct (decision card, testnet): cycle status gates are alerts, except stale MASTER copy truth
+            # remains an ENTRY/ADD guard. The daily loss limit and unknown builder scope also remain hard stops.
+            if (_block and _block not in {"DAILY_LOSS_LIMIT_REACHED", "BUILDER_DEX_LIST_UNAVAILABLE", "COPY_POLL_STALE"}
+                    and bval(os.getenv("HL_LIVE_GATES_ALERT_ONLY"), True)):
                 self._gate_would_block(_block)
                 _block = ""
             self._entry_sends_blocked_reason = _block
@@ -10903,8 +15276,14 @@ class LiveCopyCore:
             summary.sender_key_invalid = self.sender.sender_key_invalid
             # --- end entry safety gates ---
             try:
+                self._retry_close_recovery_rows()
+            except Exception as exc:
+                log_error("retry_close_recovery_rows", exc)
+            try:
                 self.sender.prune_standing_closes()
+                self.sender.escalate_stale_closes()
                 self.sender.guard_standing_closes()
+                self.sender.kick_watched_books()  # after the closes are guarded; never blocks the cycle
             except Exception as exc:
                 log_error("prune_standing_closes", exc)
             if self.sender.resting_entries():
@@ -10912,14 +15291,25 @@ class LiveCopyCore:
                     summary.resting_entry_limits = self.sender.refresh_resting_open_sizes()
                 except Exception as exc:
                     log_error("refresh_resting_open_sizes", exc)
-                # sending off: no order of the engine's may keep working on the exchange (run 4: limits kept filling)
-                retried = self.sender.retry_pending_withdrawals()
-                if not master_enabled or self.cfg.send_mode == "CLOSE":  # CLOSE withdraws entry limits like OFF; close limits stay
-                    retried += self.sender.withdraw_resting_entries_sending_off()
-                if retried:
+            # Verified leader-close cancellations survive restart and retry even if no entry limit remains.
+            def apply_retried_withdrawals(retried: List[Dict[str, Any]]) -> None:
+                try:
                     read = self._read_fills_of_withdrawn_limits(retried)
                     with self._send_lock:
                         self._apply_fills_of_withdrawn_limits(retried, read)
+                except Exception as exc:
+                    log_error("retry_pending_withdrawals_ownership", exc)
+            try:
+                self.sender.queue_pending_withdrawal_retry(apply_retried_withdrawals)
+            except Exception as exc:
+                log_error("retry_pending_withdrawals_queue", exc)
+            retried: List[Dict[str, Any]] = []
+            if self.sender.resting_entries() and (not master_enabled or self.cfg.send_mode == "CLOSE"):
+                retried += self.sender.withdraw_resting_entries_sending_off()
+            if retried:
+                read = self._read_fills_of_withdrawn_limits(retried)
+                with self._send_lock:
+                    self._apply_fills_of_withdrawn_limits(retried, read)
             late = self.sender.take_withdrawn_late()
             if late:
                 read = self._read_fills_of_withdrawn_limits(late)
@@ -10942,29 +15332,27 @@ class LiveCopyCore:
             if use_source_csv:
                 since = 0
                 fills.extend(self.ingestor.read_from_csv(self.source_csv, self.wallets, since_ms=since))
+            _cursor_updates: Optional[Dict[str, int]] = None
             if poll_live and self._leader_poll_due():
                 poll_status = "POLL_OK"
                 now = utc_now_ms()
                 _cursor_updates: Dict[str, int] = {}
-                # backstop to the live feed: catches up from the last good poll, however long ago
-                # (HL_LIVE_POLL_MAX_CATCHUP_MS, default 7 days); first poll backfills the 24 h window.
+                # Durable cursors replay without an age limit; first poll backfills the 24 h window.
                 # Run 3: the leaders are read in parallel and re-read only LEADER_POLL_OVERLAP_MS back
                 # (was 5 min of thousands of already-handled fills per busy wallet per cycle).
-                _catchup_ms = max(POLL_WINDOW_MS, int(fnum(os.getenv("HL_LIVE_POLL_MAX_CATCHUP_MS"), 7 * 86400000)))
                 _jobs: List[Tuple[str, int]] = []
                 for w in self.poll_wallets():
                     # Skip wallets that are turned off — no fills to copy, avoids wasteful network calls.
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
                     _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
-                    _start = (max(_cursor - LEADER_POLL_OVERLAP_MS, now - _catchup_ms)
-                              if _cursor > 0 else max(0, now - POLL_WINDOW_MS - POLL_OVERLAP_MS))
-                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - _catchup_ms:
+                    _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS,
+                                                       self.cfg.enabled_at_ms(w))
+                    if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
                         self.audit.append_reconciliation(
-                            "SEND_TERMINAL", "LEADER_HISTORY_GAP", leader_wallet=w,
-                            action="MANUAL_REVIEW_LEADER_HISTORY_GAP", terminal_state="LEADER_HISTORY_GAP",
-                            notes=(f"last good leader poll {_cursor} is older than the catch-up window "
-                                   f"({_catchup_ms} ms); fills before {now - _catchup_ms} are not replayed"))
+                            'SEND_TERMINAL', 'LEADER_HISTORY_GAP', leader_wallet=w,
+                            action='MANUAL_REVIEW_UNBOUNDED_REPLAY', terminal_state='LEADER_HISTORY_GAP',
+                            notes=f'durable cursor {_cursor} is old; unbounded replay from {_start} is being performed')
                     _jobs.append((w, _start))
                 _results: Dict[str, Tuple[List[LeaderFill], str]] = {}
                 if len(_jobs) > 1:
@@ -11004,37 +15392,15 @@ class LiveCopyCore:
                     else:
                         poll_status = status
                         summary.network_errors += 1
-                # Persist status every leader-poll cycle, and cursor updates when
-                # present, so copy-only cycles keep displaying last poll truth.
-                try:
-                  with RUNTIME_STATE_LOCK:
-                    _cs = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    if not isinstance(_cs, dict):
-                        _cs = {}
-                    _ec = _cs.get("last_leader_poll_cursor_ms")
-                    if not isinstance(_ec, dict):
-                        _ec = {}
-                    _active_cursor_wallets = {str(w).lower() for w in self.poll_wallets()}
-                    _ec = {
-                        str(w).lower(): v
-                        for w, v in _ec.items()
-                        if str(w).lower() in _active_cursor_wallets
-                    }
-                    if _cursor_updates:
-                        _ec.update(_cursor_updates)
-                    _cs["last_leader_poll_cursor_ms"] = _ec
-                    _cs["last_leader_poll_status"] = poll_status
-                    _cs["last_leader_poll_status_ms"] = now
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _cs)
-                except Exception as _ce:
-                    log_error("leader_poll_cursor", _ce)
-                summary.poll_loop_status = poll_status
             else:
                 summary.poll_loop_status = str(state_for_age.get("last_leader_poll_status") or "POLL_DISABLED") if isinstance(state_for_age, dict) else "POLL_DISABLED"
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
             summary.leader_fills_seen = len(fills)
             fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled)
-            for _zf, _why in _net_zero:  # a stale run that netted to zero: every id still gets its row and is marked handled
+            for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
+                if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
+                    self.dedupe.processed.add(_zf.leader_fill_id)  # pre-enable history: cursor only, no rows
+                    continue
                 self._fill_trace("catchup_net_zero", _zf)
                 self.dedupe.processed.add(_zf.leader_fill_id)
                 with self._idem_lock:
@@ -11049,13 +15415,7 @@ class LiveCopyCore:
                 why = closed_late.get(fill.leader_fill_id)
                 if why and fill.leader_fill_id not in self.dedupe.processed:
                     self._fill_trace("late_closed_row", fill)
-                    self.dedupe.processed.add(fill.leader_fill_id)
-                    self.audit.append_reconciliation(
-                        "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
-                        leader_fill_id=fill.leader_fill_id, coin=fill.coin, action="NO_ACTION_LEADER_ALREADY_FLAT",
-                        terminal_state="MISSED_ENTRY_LEADER_ALREADY_CLOSED", engine_can_send="False",
-                        notes=(f"late leader {fill.side} {fill.size} @ {fill.price} at {fill.timestamp_ms} not copied: {why}"))
-                    self._rows_for_closed_late_siblings(fill, why)
+                    self._record_late_closed(fill, why)
                     continue
                 if self._already_handled(fill):  # run 3: thousands of re-read fills per cycle starved the loop
                     summary.leader_fills_deduped += 1
@@ -11071,11 +15431,25 @@ class LiveCopyCore:
                     self._fill_trace("poll_queue_full", fill)
                     # queue full: never send on this thread (it would break one-worker-per-coin); the fill is
                     # not marked handled, so the next poll offers it again
+                    if _cursor_updates is not None:
+                        _wallet = str(fill.leader_wallet)
+                        _cursor_updates[_wallet] = min(_cursor_updates.get(_wallet, fill.timestamp_ms), fill.timestamp_ms)
                     log_error("poll_dispatch_deferred", RuntimeError(f"send queue full, fill {fill.leader_fill_id} deferred"))
                     continue
                 sync_fills.append(fill)
             for fill in (self._plan_batch(sync_fills) if sync_fills else []):  # same merging/ordering as the workers
                 self._process_leader_fill(fill, summary, self._entry_sends_blocked_reason)
+            if _cursor_updates is not None:
+                # Persist the cursor only after this cycle's fills are queued or handled.
+                # Recheck after dispatch: this cycle's WS and poll fills were not in _pending_ts when
+                # the proposed cursor was first calculated above.
+                for _w, _cursor in list(_cursor_updates.items()):
+                    _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
+                try:
+                    persist_leader_poll_cursors(CORE_RUNTIME_STATE_FILE, _cursor_updates, self.poll_wallets(), poll_status, now)
+                except Exception as _ce:
+                    log_error("leader_poll_cursor", _ce)
+                summary.poll_loop_status = poll_status
             summary.send_backlog = self.hot_backlog()
             if poll_copy:
                 self.copy_poll_once(summary)
@@ -11096,8 +15470,6 @@ class LiveCopyCore:
             summary.fatal_errors += 1
             log_error("run_cycle", exc)
         finally:
-            if time.monotonic() - started > fnum(os.getenv("HL_LIVE_RECON_CYCLE_BUDGET_SEC"), 5.0):
-                summary.budget_exceeded = True
             try:
                 _LIVE_INTEGRITY_WRITER.submit(
                     write_live_integrity_status,
@@ -11106,7 +15478,11 @@ class LiveCopyCore:
             except Exception as exc:
                 _LIVE_INTEGRITY_WRITER.report_failure(exc)
             try:
-                self.state_writer.write(summary, self.dedupe, self.cfg)
+                summary.__dict__.update(ServiceStateWriter.active_exit_guard_state(self.sender, utc_now_ms()))
+            except Exception as exc:
+                self.state_writer.report_failure(exc)
+            try:
+                self.state_writer.write(summary, self.dedupe, self.cfg, cycle_started=started)
             except Exception as exc:  # a state json write must never end the cycle (or the process)
                 self.state_writer.report_failure(exc)
         return summary
@@ -11223,10 +15599,11 @@ def run_self_test() -> None:
             "global_controls": {"min_notional": 10, "max_order_notional_usd": 0, "marketable_bps": 25},
         })
         _write_csv(RAW_LEADER_FILLS_CSV, [{
-            "fill_id": "leader-a-ton-buy-1", "wallet": wallet_a, "coin": "TON", "side": "BUY", "price": "2.0", "size": "10", "timestamp_ms": "1000", "source": "ws", "recording_method": "WS_CAPTURED",
+            "fill_id": "leader-a-ton-buy-1", "wallet": wallet_a, "coin": "TON", "side": "BUY", "price": "2.0", "size": "10", "timestamp_ms": str(utc_now_ms()), "source": "ws", "recording_method": "WS_CAPTURED",
         }])
         os.environ["HL_LIVE_AUTO_SEND_ENABLED"] = "0"
         os.environ.pop("HL_LIVE_MOCK_SEND", None)
+        atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})  # fills in this block are after the engine start
         core = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         summary = core.run_cycle(use_source_csv=True, poll_live=False, reconcile_exchange=False)
         _check("master gate disabled keeps leader_sends_attempted zero", summary.leader_sends_attempted == 0, str(summary))
@@ -11240,18 +15617,20 @@ def run_self_test() -> None:
         os.environ["HL_LIVE_MOCK_SEND"] = "1"
         cfg_payload = load_json(LIVE_CONFIG_FILE, {})
         cfg_payload["auto_send_enabled"] = True
+        cfg_payload.setdefault("global_controls", {})["send_mode"] = "ON"  # fails closed to OFF; mock sends only (HL_LIVE_MOCK_SEND=1)
         cfg_payload["wallets"][wallet_a]["mode"] = "LIVE"
         atomic_write_json(LIVE_CONFIG_FILE, cfg_payload)
         # Seed audit files so ownership gate can verify proof files exist (non-empty headers).
         ensure_csv_header(SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS)
         ensure_csv_header(LIVE_FILLS_CSV, LIVE_FILL_FIELDS)
         _write_csv(RAW_LEADER_FILLS_CSV, [{
-            "fill_id": "leader-a-eth-buy-1", "wallet": wallet_a, "coin": "ETH", "side": "BUY", "price": "1000", "size": "1", "timestamp_ms": "2000", "source": "ws", "recording_method": "WS_CAPTURED",
+            "fill_id": "leader-a-eth-buy-1", "wallet": wallet_a, "coin": "ETH", "side": "BUY", "price": "1000", "size": "1", "timestamp_ms": str(utc_now_ms()), "source": "ws", "recording_method": "WS_CAPTURED",
         }])
         atomic_write_json(SERVICE_STATE_FILE, {})
         atomic_write_json(CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
         # Exchange snapshot required so ownership gate can verify zero residual.
         atomic_write_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {}})
+        _DAY_NOTIONAL_CACHE.update(ms=utc_now_ms(), vals={"ETH": 1e9, "TON": 1e9})  # fail-closed liquidity gate needs 24h notional; mock only
         core = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         summary = core.run_cycle(use_source_csv=True, poll_live=False, reconcile_exchange=False)
         # Mock sends: intent is built and reaches the send boundary without an exchange call.
@@ -11263,7 +15642,7 @@ def run_self_test() -> None:
                summary.leader_intents_written >= 1, "LIVE wallet generated an intent")
 
         # Copy fill fallback matching: exchange fills do not carry our internal intent_id.
-        core.matcher.match_and_apply({"coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01", "time": 2050, "hash": "copy-eth-1"}, core.intents_by_id)
+        core.matcher.match_and_apply({"coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01", "time": utc_now_ms() + 50, "hash": "copy-eth-1"}, core.intents_by_id)
         _check("copy fill fallback matches by coin/side/time", len(read_csv_rows(LIVE_FILLS_CSV)) == 1)
 
         # Clean-start copy account baseline: historical copy fills become cursor only.
@@ -11453,9 +15832,9 @@ def run_self_test() -> None:
         _co_attempts_before = len(read_csv_rows(SEND_ATTEMPTS_CSV))
         _core_co1 = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         _sum_co1 = _core_co1.run_cycle(use_source_csv=True, poll_live=False)
-        _check("cutover: pre-cutover fill writes intent",
-               _sum_co1.leader_intents_written == 1 and
-               len(read_csv_rows(ORDER_INTENTS_CSV)) == _co_intents_before + 1,
+        _check("cutover: pre-start fill is silent (no intent)",
+               _sum_co1.leader_intents_written == 0 and
+               len(read_csv_rows(ORDER_INTENTS_CSV)) == _co_intents_before,
                str(_sum_co1))
         _check("cutover: pre-cutover fill does not send",
                _sum_co1.leader_sends_attempted == 0 and
@@ -11484,6 +15863,8 @@ def run_self_test() -> None:
                _core_t1.dedupe.live_start_ms > 0)
         _t1 = _core_t1.dedupe.live_start_ms
         _core_t1.run_cycle(use_source_csv=False)
+        for _w in list(_STATUS_WRITE_WORKERS):  # drain queued state writes from the earlier core before reading the file
+            _w.join_until(time.monotonic() + 5.0)
         _core_t2 = LiveCopyCore(source_csv=RAW_LEADER_FILLS_CSV)
         _check("cutover: live_start_ms unchanged across restart",
                _core_t2.dedupe.live_start_ms == _t1,
@@ -12293,8 +16674,8 @@ def run_self_test() -> None:
             {_ro_open.intent_id: _ro_open})
         _ro_exit = _ro_b.build(LeaderFill("rowire-exit", wallet_a, "ZWIRE", "BUY", 2.4, 100.0, _ro_now + 1000, "TEST"))
         _ro_entry = _ro_b.build(LeaderFill("rowire-entry", wallet_a, "ZNEW", "BUY", 2.0, 100.0, _ro_now + 2000, "TEST"))
-        _check("reduce-only helper: EXIT intent -> True", SenderGateway._reduce_only_for_intent(_ro_exit) is True)
-        _check("reduce-only helper: ENTRY intent -> False", SenderGateway._reduce_only_for_intent(_ro_entry) is False)
+        _check("close-intent helper: EXIT intent -> True", SenderGateway._is_close_intent(_ro_exit) is True)
+        _check("close-intent helper: ENTRY intent -> False", SenderGateway._is_close_intent(_ro_entry) is False)
         _check("requirement#3: EXIT lifecycle not in ENTRY/ADD (entry retry/recovery gated out)",
                classify_send_lifecycle(_ro_exit) not in {"ENTRY", "ADD"})
         _check("requirement#5/6: ENTRY keeps fixed-notional sizing (not full-sleeve)",
@@ -12343,7 +16724,7 @@ def run_self_test() -> None:
                str(_core_g.ledger.wallet_coin_position(wallet_a, "ZGUARD")))
 
         def _g_send(intent: Any, timing: Any = None) -> Tuple[bool, str, Dict[str, Any]]:
-            ro = _core_g.sender._reduce_only_for_intent(intent)
+            ro = _core_g.sender._is_close_intent(intent)
             return True, "ORDER_FILLED", {
                 "exchange_response": {"response": {"data": {"statuses": [{"filled": {"oid": "zg-oid"}}]}}},
                 "oid": "zg-oid", "limit_px": intent.fill.price, "wire_size": intent.copy_size,
@@ -12888,7 +17269,7 @@ def repair_adopt_oids(oids: List[str], start_ms: Optional[int] = None, dry_run: 
         if not dry_run:
             applied: List[Dict[str, Any]] = []
             for pl, raw in plans:
-                if not claim_copy_fill_process_marker(pl["copy_fill_id"]):
+                if not claim_copy_fill_process_marker(pl["copy_fill_id"], ledger.has_applied_copy_fill):
                     pl["not_applied"] = "already claimed by a process"
                     continue
                 wallet, coin, side, size = pl["leader_wallet"], pl["coin"], pl["side"], pl["size"]
@@ -12908,6 +17289,7 @@ def repair_adopt_oids(oids: List[str], start_ms: Optional[int] = None, dry_run: 
                 result = ledger.apply_copy_fill(intent, cf)
                 matcher.matched_intent_ids.add(intent.intent_id)
                 matcher.matched_copy_fill_ids.add(pl["copy_fill_id"])
+                commit_copy_fill_process_marker(pl["copy_fill_id"])
                 audit.append_live_fill({
                     "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
                     "copy_fill_id": pl["copy_fill_id"], "intent_id": intent.intent_id,
@@ -12948,10 +17330,13 @@ _GLOBAL_INSTANCE_LOCK = None
 
 def _global_instance_lock_path() -> Path:
     """Machine-wide location for the single-engine lock (never inside a state folder)."""
-    override = str(os.getenv("HL_LIVE_GLOBAL_LOCK_FILE") or "").strip()
-    if override:
-        return Path(override)
-    base = str(os.getenv("LOCALAPPDATA") or os.getenv("XDG_STATE_HOME") or tempfile.gettempdir())
+    if os.name == "nt":
+        import ctypes
+        common_appdata = ctypes.create_unicode_buffer(32768)
+        result = ctypes.windll.shell32.SHGetFolderPathW(None, 0x23, None, 0, common_appdata)
+        base = common_appdata.value if result == 0 and common_appdata.value else r"C:\ProgramData"
+    else:
+        base = tempfile.gettempdir()
     return Path(base) / "HL_Live_Copy_Service_Core" / "engine-global.lock"
 
 
@@ -13118,16 +17503,20 @@ def main() -> None:
         print(f"startup orphan-order check: {_orphan.get('detail')}", file=sys.stderr)
         if not _orphan.get("ok"):
             raise SystemExit(f"STARTUP_ORPHAN_CHECK_FAILED: {_orphan.get('detail')}")
+        _released = core.sender.release_parked_min_notional_closes()  # 8 Dec: re-arm parked min-notional exits, once each
+        _unresolved = core.sender.terminalise_unresolved_sends_at_startup()  # bookkeeping: an abandoned send gets an explicit UNKNOWN outcome
+        print("unresolved-send startup bookkeeping: " + str(_unresolved.get("detail")), file=sys.stderr)
+        print(f"parked min-notional release sweep: {_released}", file=sys.stderr)
         copy_poll_interval = max(0.5, float(args.copy_poll_interval))
         core.copy_poll_interval_seconds = copy_poll_interval if args.poll_copy else 0.0
         if args.ws:
             core.ws.enabled = True
             core.ws.start()
         copy_thread = bool(args.loop and args.poll_copy and bval(os.getenv("HL_LIVE_COPY_POLL_THREAD", "1"), True))
+        core.state_writer.start_heartbeat(fnum(os.getenv("HL_LIVE_HEARTBEAT_SEC"), 5.0))
+        core._load_held_entries()  # held flip entries from before a restart are re-held in EVERY mode, not dropped
         if copy_thread:
             core.start_copy_poll_thread(copy_poll_interval)
-        if args.loop and bval(os.getenv("HL_LIVE_CONVERGE_THREAD", "1"), True):
-            core.start_convergence_thread(fnum(os.getenv("HL_LIVE_CONVERGE_INTERVAL_SEC"), 30.0))
         try:
             next_main_at = 0.0
             next_copy_poll_at = 0.0

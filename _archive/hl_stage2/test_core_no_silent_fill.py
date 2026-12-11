@@ -44,6 +44,8 @@ Prints RESULT:: lines and TOTAL=/FAILED=, exit 0/1. No network, no orders, no re
 from __future__ import annotations
 
 import math
+import json as _json
+import time as _time
 import os
 import sys
 import tempfile
@@ -85,6 +87,11 @@ def p90(values):
 
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="hotbench_"))
+    # a live cycle always has a fresh validated follower stamp; seed one (fail-closed gate)
+    with open(os.path.join(str(tmp), "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
+    with open(os.path.join(str(tmp), "copy_poll_state.json"), "w") as _f:
+        _json.dump({'last_copy_poll_ms': int(_time.time() * 1000), 'last_exchange_snapshot_refresh_ms': int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
     os.environ.update({
         "HL_LIVE_AUDIT_DIR": str(tmp),
         "HL_LEADER_NETWORK": "mainnet",       # cross-network: the send path prices against the leader market
@@ -176,8 +183,8 @@ def main() -> None:
     # config must exist before the core reads it
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
-        "global_controls": {"symbol_blocklist": blocked_coins, "min_notional": 1},
-        "wallets": {LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
+        "global_controls": {"send_mode": "ON", "symbol_blocklist": blocked_coins, "min_notional": 1},
+        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
     })
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY      # placeholder; never printed
@@ -308,7 +315,8 @@ def main() -> None:
     # ---- (8) older than the saved live start: recorded, not copied, and says so --------------------------------------
     core.dedupe.live_start_ms = c.utc_now_ms() + 3_600_000
     core._dispatch_fill(mk("old-1", "BN07", "SELL", "Open Short", c.utc_now_ms()))
-    ids.append("old-1")
+    # Boss ruling (2026-12-06): trades from before a wallet or the engine started are SILENT: no row, no send,
+    # not shown in the UI; they only set the bootstrap baseline. Deliberately not in ids.
     time.sleep(1.5)
     core.dedupe.live_start_ms = 1
     half = len(fills) // 2
@@ -341,7 +349,7 @@ def main() -> None:
           f"states={states('boom-1')} tries={boom['n']} outcome={res.get('boom-1')}")
     check("UNRECORDED_STATUS_GETS_A_FINAL_ROW", "BLOCKED_NO_TERMINAL_RECORDED" in states("odd-1"), f"states={states('odd-1')}")
     check("WAITING_ROW_DOES_NOT_COUNT_AS_FINAL", "FILL_PENDING_QUEUED" in states("odd-2") and "BLOCKED_NO_TERMINAL_RECORDED" in states("odd-2"), f"states={states('odd-2')}")
-    check("PRE_CUTOVER_FILL_SAYS_SO", "PRE_CUTOVER_NOT_SENT" in states("old-1"), f"states={states('old-1')}")
+    check("PRE_START_HISTORY_IS_SILENT_NO_ROW", states("old-1") == [], f"states={states('old-1')}")
     check("STUCK_WORKER_IS_NAMED_AND_DUMPED", "FILL_PENDING_STUCK" in states("slow-1") and list(Path(c.CORE_RUNTIME_STATE_FILE).parent.glob("stuck_threads_*.txt")),
           f"states={states('slow-1')}")
     check("SLOW_FILL_HAS_A_PENDING_ROW", "FILL_PENDING_QUEUED" in states("slow-1"), f"states={states('slow-1')}")

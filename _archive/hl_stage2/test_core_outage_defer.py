@@ -54,6 +54,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# Liquidity floor (min_24h_notional_usd, default 10000) fails closed on unreadable volume. These tests
+# exercise other gates, so every coin reads as liquid here. The floor itself is covered by
+# test_core_liquidity_gate.py.
+class _LiquidEverything(dict):
+    def __init__(self):
+        super().__init__({'_': 1.0})
+    def get(self, key, default=None):
+        return 1e12
+
 RESULTS = []
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "a" * 40
@@ -101,6 +110,8 @@ def main() -> None:
 
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
+    c.DAY_VOLUME_FETCHER = _LiquidEverything
 
     def offline(*_a, **_k):
         raise RuntimeError("offline test: no network")
@@ -155,7 +166,7 @@ def main() -> None:
             self._lock = threading.Lock()
             self._n = 0
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             sent_ms = c.utc_now_ms()
             ctx = getattr(cur, "ctx", None)
             if ctx is not None and not ctx["order_sent_ms"]:
@@ -176,8 +187,8 @@ def main() -> None:
     # config must exist before the core reads it
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
-        "global_controls": {"symbol_blocklist": blocked_coins, "min_notional": 1},
-        "wallets": {LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
+        "global_controls": {"send_mode": "ON", "symbol_blocklist": blocked_coins, "min_notional": 1},
+        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 100}},
     })
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY      # placeholder; never printed
@@ -185,6 +196,12 @@ def main() -> None:
     saved_acct = c.HLAccount, c.HLExchange
     c.HLAccount, c.HLExchange = object, object           # non-None so _send_real proceeds to the stubbed client
 
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
 
     # isolate the send path exactly like the other test files: symbol resolution, the exchange client

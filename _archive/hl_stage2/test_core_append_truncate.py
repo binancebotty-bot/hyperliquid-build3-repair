@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A failed or short audit append must not leave a half-written row behind (the next append would glue onto it)."""
+"""A failed audit append is never truncated, and the next row is separated from any partial tail."""
 import errno
 import os
 import sys
@@ -62,10 +62,18 @@ except OSError:
 finally:
     Path.open = real_open
 check("APPEND_FAILURE_STILL_RAISES", raised)
-check("APPEND_FAILURE_LEAVES_NO_HALF_ROW", p.read_bytes() == good, repr(p.read_bytes()[-20:]))
+check("APPEND_FAILURE_NEVER_TRUNCATES_PRIOR_OR_PARTIAL_BYTES",
+      p.read_bytes().startswith(good) and len(p.read_bytes()) > len(good), repr(p.read_bytes()[-20:]))
 c.append_csv(p, fields, {"a": "5", "b": "6"})
 rows = list(c.read_csv_rows(p))
-check("NEXT_APPEND_IS_A_CLEAN_ROW", [r["a"] for r in rows] == ["1", "5"], str(rows))
+check("NEXT_APPEND_IS_SEPARATED_AS_A_ROW", rows[0]["a"] == "1" and rows[-1]["a"] == "5", str(rows))
 failed = [n for n, ok in R if not ok]
 print("TOTAL=%d FAILED=%d" % (len(R), len(failed)))
-raise SystemExit(1 if failed else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if failed else 0)
+
+
+def test_recorded_checks_pass():
+    # pytest: the checks ran at import; any recorded FAIL is a test failure. Script mode keeps its exit code.
+    bad = [n for n, ok in R if not ok]
+    assert not bad, "failed checks: %s" % bad

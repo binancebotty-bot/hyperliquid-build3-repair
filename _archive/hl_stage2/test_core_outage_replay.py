@@ -94,11 +94,17 @@ def main() -> None:
 
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {
         "auto_send_enabled": True,
-        "global_controls": {"min_notional": 1, "max_order_notional_usd": 100000},
-        "wallets": {LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
+        "global_controls": {"send_mode": "ON", "min_notional": 1, "max_order_notional_usd": 100000},
+        "wallets": {LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}},
     })
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, {"live_start_ms": 1})
 
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core.sender._pre_send_ownership_gate = lambda intent: (True, {})   # live exchange read, stubbed
     # take the hot workers out of the loop so this test drives _plan_batch/_run_plan deterministically

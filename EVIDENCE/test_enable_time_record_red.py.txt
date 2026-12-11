@@ -1,0 +1,12 @@
+test_backfill_keeps_existing_values (__main__.EnableTimeRecord.test_backfill_keeps_existing_values) ... ok
+test_backfill_prefers_earliest_audit_or_fixed_run_start (__main__.EnableTimeRecord.test_backfill_prefers_earliest_audit_or_fixed_run_start) ... ok
+test_disable_preserves_time_and_reenable_records_new_flip (__main__.EnableTimeRecord.test_disable_preserves_time_and_reenable_records_new_flip) ... ok
+test_flip_false_to_true_writes_enabled_at (__main__.EnableTimeRecord.test_flip_false_to_true_writes_enabled_at) ... ok
+test_ssot_save_uses_core_flip_helper_without_local_copy (__main__.EnableTimeRecord.test_ssot_save_uses_core_flip_helper_without_local_copy) ... ok
+test_true_to_true_keeps_existing_enable_time (__main__.EnableTimeRecord.test_true_to_true_keeps_existing_enable_time) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.107s
+
+OK
+exit=0

@@ -1,0 +1,151 @@
+"""Regression checks for fill-proven ownership when the leader ledger lags."""
+import csv
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import HL_Live_Copy_Service_Core as core
+
+
+class LedgerStub:
+    def __init__(self, signed_size, exchange_net):
+        self.signed_size = signed_size
+        self.exchange_net = exchange_net
+
+    def coin_net(self, coin):
+        return self.exchange_net
+
+    signed_delta = core.ManualLedger.signed_delta
+
+
+def make_exit_intent(size):
+    fill = core.LeaderFill(
+        "fill-lag-owned-cap", "leader", "PNUT", "SELL", 1.0, size, 1, "TEST"
+    )
+    return core.Intent(
+        intent_id="intent-lag-owned-cap",
+        fill=fill,
+        copy_side="SELL",
+        copy_size=size,
+        copy_notional=size,
+        wallet_mode="LIVE",
+        copy_mode="fixed",
+        decision="EXIT_ALLOWED",
+        reason="EXIT",
+        sleeve_id="leader|PNUT",
+        position_id="position-lag-owned-cap",
+        position_direction_before="LONG",
+        wallet_position_before=1.0,
+        coin_net_before=5.0,
+        reduce_only_intended=True,
+        reduce_only_sent_planned=True,
+        notes="lifecycle=EXIT",
+    )
+
+
+def plan(size, ledger_may_lag, sleeve=0.0):
+    with tempfile.TemporaryDirectory() as tmp:
+        fills_path = Path(tmp) / "live_fills.csv"
+        with fills_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=core.LIVE_FILL_FIELDS)
+            writer.writeheader()
+            writer.writerow({
+                "leader_wallet": "leader", "coin": "PNUT", "side": "BUY", "fill_size": "1.0"
+            })
+        old_path = core.LIVE_FILLS_CSV
+        core.LIVE_FILLS_CSV = fills_path
+        try:
+            g = SimpleNamespace(
+                ledger=LedgerStub(sleeve, 5.0),
+                owed=core.OwedCloseQueue(),
+                _fresh_exchange_net=lambda coin: 5.0,
+                _sleeve_now=lambda intent: sleeve,
+                _is_close_intent=core.SenderGateway._is_close_intent,
+                _floor_wire_size=core.SenderGateway._floor_wire_size,
+            )
+            if hasattr(core.SenderGateway, "_fill_proven_owned"):
+                g._fill_proven_owned = core.SenderGateway._fill_proven_owned.__get__(g, core.SenderGateway)
+            g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
+            return core.SenderGateway._close_wire_plan(
+                g, make_exit_intent(size), size, 4, None, ledger_may_lag=ledger_may_lag
+            )
+        finally:
+            core.LIVE_FILLS_CSV = old_path
+
+
+class LagOwnedCapTests(unittest.TestCase):
+    def test_sleeve_lookup_requires_a_ledger(self):
+        with self.assertRaisesRegex(RuntimeError, "_sleeve_now requires a ledger"):
+            core.SenderGateway._sleeve_now(SimpleNamespace(ledger=None), make_exit_intent(1.0))
+
+    def test_lagging_zero_sleeve_does_not_drop_fill_proven_close(self):
+        self.assertEqual(plan(1.0, ledger_may_lag=True)[1], 1.0)
+
+    def test_lagging_close_never_exceeds_fill_proven_owned_quantity(self):
+        self.assertEqual(plan(2.0, ledger_may_lag=True)[1], 1.0)
+
+    def test_current_ledger_control_keeps_sleeve_path(self):
+        self.assertEqual(plan(0.5, ledger_may_lag=False, sleeve=1.0)[1], 0.5)
+
+    def _flat_sleeve_gateway(self, cleared):
+        return SimpleNamespace(
+            ledger=LedgerStub(0.0, 5.0),
+            owed=SimpleNamespace(clear=lambda w, c: cleared.append((w, c)), get=lambda *_: None),
+            _fresh_exchange_net=lambda _coin: 5.0,
+            _sleeve_now=lambda _intent: 0.0,
+            _is_close_intent=core.SenderGateway._is_close_intent,
+            _floor_wire_size=core.SenderGateway._floor_wire_size,
+        )
+
+    def _run_lag_plan(self, strict_value, cleared):
+        g = self._flat_sleeve_gateway(cleared)
+        g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
+        saved = (core.SenderGateway._fill_proven_owned_strict, core.SenderGateway._fill_proven_owned)
+        def strict(_self, _intent):
+            self.assertEqual(cleared, [], "owed cleared before ownership was checked")
+            return strict_value
+        core.SenderGateway._fill_proven_owned_strict = strict
+        core.SenderGateway._fill_proven_owned = lambda _self, _intent: 1.0 if strict_value is None else strict_value
+        try:
+            return core.SenderGateway._close_wire_plan(g, make_exit_intent(1.0), 1.0, 4, None, ledger_may_lag=True)
+        finally:
+            core.SenderGateway._fill_proven_owned_strict, core.SenderGateway._fill_proven_owned = saved
+
+    def test_confirmed_zero_ownership_clears_flat_sleeve_owed_after_check(self):
+        cleared = []
+        self._run_lag_plan(0.0, cleared)
+        self.assertEqual(cleared, [("leader", "PNUT")])
+
+    def test_unknown_ownership_never_clears_owed(self):
+        cleared = []
+        result = self._run_lag_plan(None, cleared)
+        self.assertEqual(cleared, [])
+        self.assertEqual(result[1], 1.0)
+    def test_missing_fills_file_is_unknown_and_keeps_owed(self):
+        """Reviewer blocker: a deleted or absent live_fills.csv looks like a fresh install, so it must NOT prove zero."""
+        saved = core.LIVE_FILLS_CSV
+        core.LIVE_FILLS_CSV = Path(tempfile.mkdtemp(prefix="absent_fills_")) / "live_fills.csv"
+        try:
+            intent = make_exit_intent(1.0)
+            self.assertIsNone(core.SenderGateway._fill_proven_owned_strict(self._stub(), intent))
+            cleared = []
+            g = self._flat_sleeve_gateway(cleared)
+            g._held_resend = core.SenderGateway._held_resend.__get__(g, core.SenderGateway)
+            for lag in (True, False):
+                result = core.SenderGateway._close_wire_plan(g, intent, 1.0, 4, None, ledger_may_lag=lag)
+                self.assertEqual(cleared, [], f"owed cleared on missing fills file (ledger_may_lag={lag})")
+                self.assertIsNotNone(result)
+        finally:
+            core.LIVE_FILLS_CSV = saved
+
+    def _stub(self):
+        return SimpleNamespace(
+            _sleeve_now=lambda _intent: 0.0,
+        )
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

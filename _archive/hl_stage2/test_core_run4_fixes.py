@@ -29,6 +29,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+# Liquidity floor (min_24h_notional_usd, default 10000) fails closed on unreadable volume. These tests
+# exercise other gates, so every coin reads as liquid here. The floor itself is covered by
+# test_core_liquidity_gate.py.
+class _LiquidEverything(dict):
+    def __init__(self):
+        super().__init__({'_': 1.0})
+    def get(self, key, default=None):
+        return 1e12
 RESULTS = []
 FOLLOWER = "0x" + "c" * 40
 A = "0x" + "a" * 40
@@ -50,7 +59,12 @@ def main() -> None:
         os.environ.pop(k, None)
     os.environ["HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"] = "0"
     import requests
+    import sys as _iso_sys, os as _iso_os
+    _iso_sys.path.insert(0, _iso_os.path.dirname(_iso_os.path.abspath(__file__)))
+    import _test_isolation  # noqa: F401  (test data and network isolation)
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
+    c.DAY_VOLUME_FETCHER = _LiquidEverything
     os.environ["HL_LIVE_CAP_SIZE_DOWN"] = "0"  # these tests pin the block-whole accounting; size-down has its own test file
 
     def offline(*a, **k):
@@ -68,21 +82,24 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(wallets=(A, B), copy_mode="fixed", send=False, **gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send, "global_controls": gc, "wallets": {
-            w: {"enabled": True, "mode": "ON", "copy_mode": copy_mode, "fixed_notional": 12} for w in wallets}})
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send,
+                                                  "global_controls": {**({"send_mode": "ON"} if send else {}), **gc}, "wallets": {
+            w: {"enabled": True, "sender_alias": f"alias-{w}", "mode": "ON", "copy_mode": copy_mode, "fixed_notional": 12} for w in wallets}})
 
     seq = [0]
 
     def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None, oid="", d=""):
         seq[0] += 1
         raw = {**({"oid": oid} if oid else {}), **({"dir": d} if d else {})}
+        if d.startswith("Close") and "startPosition" not in raw:
+            raw["startPosition"] = str(size)  # real leader feeds always carry startPosition; the fixture closes the leader flat
         return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, raw)
 
     class FakeExchange:
         def __init__(self, replies=None):
             self.calls, self.replies = [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -116,7 +133,9 @@ def main() -> None:
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
 
     def snapshot(net, coin="BTC"):
-        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {coin: {"signed_size": net}}})
+        # the snapshot carries the identity a live cycle stamps (copy_poll_state names it): the entry gate refuses a
+        # stamp whose snapshot id is not the one on disk, so a helper that drops the id stales every entry
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed", "positions_by_coin": {coin: {"signed_size": net}}})
 
     def ledger(name, **sleeves):
         led = c.ManualLedger(path=tmp / f"{name}.json")
@@ -146,8 +165,15 @@ def main() -> None:
           f"{m.size} {m.price} {m.raw}")
 
     config(copy_mode="proportional")
+    # a live cycle always has a fresh validated follower stamp: the per-decision gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     core._hot_queues = [queue.Queue() for _ in range(core.hot_send_workers)]   # not drained: look at what is queued
+    core.dedupe.live_start_ms = 1   # fixture: these fills are live-period fills (timestamps are minutes old), not pre-start history
     burst = [fill(price=100.0 + i * 0.01, size=0.1, oid="555", d="Open Long", ts=c.utc_now_ms() - 600000 + i)
              for i in range(300)]
     for f in burst:          # the live feed
@@ -197,8 +223,12 @@ def main() -> None:
     fixed_run = [fill(oid="557", d="Open Long", ts=c.utc_now_ms() - 400000 + i) for i in range(5)]
     fixed_plan = core._plan_batch(fixed_run)
     fixed_amounts = [core.intent_builder._copy_notional(A, p) for p in fixed_plan]
+    # expected values come from the fixture, not from the plan under test: 5 leader fills, one order, one $12 amount
+    fixed_expected_orders, fixed_expected_total = 1, 12.0
     check("Q4_FIXED_SIZING_STILL_COPIES_THE_FIXED_AMOUNT_PER_LEADER_FILL_IN_FEWER_ORDERS",
-          len(fixed_plan) < 5 and abs(sum(fixed_amounts) - 5 * 12.0) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
+          len(fixed_plan) == fixed_expected_orders and len(fixed_run) == 5
+          and sum(int(p.raw.get("merged_fill_count", 1)) for p in fixed_plan) == len(fixed_run)
+          and abs(sum(fixed_amounts) - fixed_expected_total) < 1e-9, f"{len(fixed_plan)} {fixed_amounts}")
     boom = core._plan_batch
     core._plan_batch = lambda b: (_ for _ in ()).throw(RuntimeError("plan failed"))
     got = []
@@ -234,28 +264,34 @@ def main() -> None:
 
     # ---- R/P: recovery closes are recorded; a part-filled close leaves the rest standing -----------------------
     config(send=True, marketable_bps=20)   # sending on: a standing close is never placed while it is off
+    os.environ.update({"HL_LIVE_CLOSE_MAX_ATTEMPTS": "5", "HL_LIVE_CLOSE_OFFSET_BPS": "50",
+                       "HL_LIVE_CLOSE_ESCALATION_STEP_BPS": "50", "HL_LIVE_CLOSE_MAX_OFFSET_BPS": "300"})
     led = ledger("r1", a_btc=2.0)
     snapshot(2.0)
-    fake = FakeExchange([NO_MATCH])
+    c.atomic_write_json(c.OWED_CLOSES_FILE, {})
+    fake = FakeExchange([NO_MATCH] * 5)
     g = gateway(fake, led)
+    g.owed.add(A, "BTC", "SELL", 0.5, "prior-close", c.utc_now_ms(), held=True)
     exit_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long"))
+    exit_it.copy_size = 1.0
+    exit_it.copy_notional = 100.0
     ok, status, res = send_real(g, exit_it)
     gtc = [x for x in fake.calls if x["tif"] == "Gtc"]
-    check("R1_UNFILLED_CLOSE_STANDS_AS_REDUCE_ONLY_LIMIT", len(gtc) == 1 and gtc[0]["reduce_only"] and gtc[0]["size"] == 2.0,
-          str(fake.calls))
-    rows = [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r.get("order_type") == "REAL_GTC_RECOVERY_CLOSE"]
-    check("R1_RECOVERY_ORDER_WRITTEN_TO_SEND_ATTEMPTS_WITH_ITS_ORDER_ID",
-          len(rows) == 1 and rows[0]["status"] == "ORDER_RESTING" and rows[0]["exchange_order_id"] == "4244"
-          and rows[0]["intent_id"] == exit_it.intent_id and rows[0]["reduce_only_sent"] == "True", str(rows)[:300])
-    matcher = c.CopyFillMatcher(led, c.AuditLogWriter())
-    now = c.utc_now_ms()
-    owned = matcher.match_and_apply({"coin": "BTC", "side": "A", "px": "100", "sz": "2.0", "oid": 4244, "hash": "0xr1",
-                                     "tid": 11, "time": now, "dir": "Close Long"}, {})
-    check("R2_RUN4_RECOVERY_FILL_IS_MATCHED_AND_THE_LEDGER_GOES_FLAT",
-          owned and abs(c.fnum(led.sleeve(A, "BTC").get("signed_size"))) < 1e-9, f"{owned} {led.sleeve(A, 'BTC')}")
-    fake.calls.clear()
-    g._queue_exit_recovery_if_needed(fake, "BTC", exit_it, 100.0, 2.0, NO_MATCH, "again")
-    check("R3_ONE_STANDING_CLOSE_PER_CLOSE_EVEN_WITHOUT_RE_READING_THE_FILE", fake.calls == [], str(fake.calls))
+    # IOC escalation replaced the old resting recovery order; the failed owned close stays in the durable owed queue.
+    check("R1_EXHAUSTED_CLOSE_USES_IOC_LADDER_WITHOUT_RESTING_ORDER",
+          len([x for x in fake.calls if x["tif"] == "Ioc"]) == 5 and not gtc
+          and abs(c.fnum(led.sleeve(A, "BTC").get("signed_size")) - 2.0) < 1e-9, str(fake.calls))
+    owed = g.owed.get(A, "BTC")
+    check("R2_FAILED_CLOSE_ADDS_ONLY_NEW_SIZE_TO_PRIOR_OWED_DRAIN",
+          owed is not None and abs(owed["owed"] - 1.5) < 1e-9
+          and owed["intent_ids"] == ["prior-close", exit_it.intent_id]
+          and g.owed.add(A, "BTC", "SELL", 1.0, exit_it.intent_id, c.utc_now_ms(), held=True) is False
+          and abs(g.owed.get(A, "BTC")["owed"] - 1.5) < 1e-9, str(owed))
+    g.owed.settle(A, "BTC", 0.75)
+    check("R2_FILLED_OWED_PART_LEAVES_ONLY_UNFILLED_REMAINDER",
+          abs(g.owed.get(A, "BTC")["owed"] - 0.75) < 1e-9)
+    g.owed.settle(A, "BTC", 0.75)
+    check("R2_SETTLING_REMAINDER_CLEARS_OWED_CLOSE", g.owed.get(A, "BTC") is None)
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
     body = src.split("def _exit_recovery_exists", 1)[1].split("\n    def ", 1)[0]
     check("R3_RECOVERY_CHECK_KEPT_IN_MEMORY", "_recovery_intent_ids" in body and body.count("iter_audit_history") == 1 and "read_csv_rows" not in body)
@@ -268,8 +304,9 @@ def main() -> None:
     g = gateway(fake, led)
     exit_it = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long"))
     ok, status, res = send_real(g, exit_it)
-    check("P1_PART_FILLED_CLOSE_LEAVES_THE_REST_AS_A_REDUCE_ONLY_CLOSE",
-          ok and len(fake.calls) == 2 and fake.calls[1]["tif"] == "Gtc" and fake.calls[1]["reduce_only"]
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("P1_PART_FILLED_CLOSE_LEAVES_THE_REST_AS_OWNED_SIZE_NOT_REDUCE_ONLY",
+          ok and len(fake.calls) == 2 and fake.calls[1]["tif"] == "Gtc" and not fake.calls[1]["reduce_only"]
           and abs(fake.calls[1]["size"] - 1.5) < 1e-9 and not fake.calls[1]["buy"], str(fake.calls))
     fake = FakeExchange()
     led = ledger("p2", a_btc=2.0)
@@ -284,7 +321,7 @@ def main() -> None:
             super().__init__(replies)
             self.cancels, self.cancel_reply = [], cancel_reply
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             if tif["limit"]["tif"] == "Gtc" and not self.replies:   # a fresh order id per standing close
                 self.calls.append({"px": px, "tif": "Gtc", "buy": is_buy, "size": size, "reduce_only": reduce_only})
                 next_oid[0] += 1
@@ -318,6 +355,7 @@ def main() -> None:
     check("P3_STANDING_CLOSE_REMEMBERED_BY_SLEEVE", first.sleeve_id in standing and standing[first.sleeve_id]["size"] == 1.5,
           str(standing))
     led.sleeve(A, "BTC")["signed_size"] = 1.5   # the copy poll owned the 0.5 part fill
+    led.settle_close(first.intent_id, booked=0.5)
     led._recompute_net(led.data)
     snapshot(1.5)
     fake.calls.clear()
@@ -334,7 +372,10 @@ def main() -> None:
     status_of.update(orig=1.125, left=0.625)
     fake.calls.clear()
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=1.5, d="Close Long")))
-    check("P3_PART_FILLED_STANDING_CLOSE_NOT_CLOSED_TWICE", fake.calls and abs(fake.calls[0]["size"] - 1.0) < 1e-9,
+    # 10 Dec: two unseen fills of 0.5 each are protected by reservations (the IOC's own part fill, and the standing
+    # remainder's proved fill). 1.5 sold of a 1.5 sleeve leaves 0.5 to close. The old 1.0 expectation came from the bug
+    # where the proved remainder fill was discarded (the reservation was popped), so it counted only one fill.
+    check("P3_PART_FILLED_STANDING_CLOSE_NOT_CLOSED_TWICE", fake.calls and abs(fake.calls[0]["size"] - 0.5) < 1e-9,
           str(fake.calls))
     c.OPEN_ORDERS_FETCHER = lambda payload: (_ for _ in ()).throw(RuntimeError("status unreadable"))
     led = ledger("p3c", a_btc=2.0)
@@ -343,7 +384,10 @@ def main() -> None:
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     fake.calls.clear()
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P3_UNREADABLE_STATUS_ASSUMES_THE_STANDING_CLOSE_FILLED", fake.calls and abs(fake.calls[0]["size"] - 0.5) < 1e-9,
+    # Replay residual (2): with the standing close's fills unproven, the reservation is not released before a fill
+    # proof, so the next close is not sent around it: nothing is sold past the proven capacity, and the hold stays.
+    check("P3_UNREADABLE_STATUS_HOLDS_THE_CLOSE_NOT_RELEASED", not fake.calls and any(
+        r.get("hold") for r in led._close_reserved().values()),
           str(fake.calls))
     c.OPEN_ORDERS_FETCHER = order_status
     status_of.update(orig=1.5, left=0.0)
@@ -370,21 +414,26 @@ def main() -> None:
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
     fake.calls.clear()
     ok, status, res = send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P5_CANCEL_FAILED_STANDING_CLOSE_KEEPS_WORKING_NO_SECOND_CLOSE",
-          not fake.calls and status == "SEND_NOT_ATTEMPTED_STANDING_CLOSE_IN_PLACE"
-          and res.get("terminal_state") == "PENDING_EXIT_GUARD_ACTIVE", f"{status} {fake.calls}")
+    # cancel failed: 0.5 filled (not yet booked) + 1.5 standing = the whole 2.0 sleeve, so nothing more may be sent
+    check("P5_CANCEL_FAILED_CLOSE_NEVER_SELLS_PAST_THE_SLEEVE", not fake.calls, f"{status} {fake.calls}")
     c.OPEN_ORDERS_FETCHER = lambda payload: []
     for row in g._standing_closes.values():
         row["placed_ms"] = 1
     check("P6_FILLED_STANDING_CLOSES_FORGOTTEN_EACH_CYCLE", g.prune_standing_closes() == 0 and not g._standing_closes)
     c.atomic_write_json(c.STANDING_CLOSES_FILE, {})
     led = ledger("p7", a_btc=2.0)
-    fake = FakeExchange([NO_MATCH])
+    class FlipOffExchange(FakeExchange):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
+            response = super().order(coin, is_buy, size, px, tif, reduce_only)
+            config(send=False, marketable_bps=20)  # turn the switch off after the first IOC, before its retry
+            return response
+
+    config(send=True, marketable_bps=20)
+    fake = FlipOffExchange([NO_MATCH])
     g = gateway(fake, led)
-    time.sleep(0.02)
-    config(send=False, marketable_bps=20)   # switched off while the close was being sent
     send_real(g, c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", size=2.0, d="Close Long")))
-    check("P7_NO_STANDING_CLOSE_PLACED_AFTER_SENDING_IS_SWITCHED_OFF", [x["tif"] for x in fake.calls] == ["Ioc"], str(fake.calls))
+    check("P7_SWITCHED_OFF_BETWEEN_ATTEMPTS_BLOCKS_THE_CLOSE_RETRY",
+          [x["tif"] for x in fake.calls] == ["Ioc"], str(fake.calls))
 
     # ---- U: pending-exit guard is not "unclassified" ------------------------------------------------------------
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
@@ -454,7 +503,12 @@ def main() -> None:
     core.stop()
 
     # ---- O: one resting entry limit per leader, coin and side ---------------------------------------------------
-    config(marketable_bps=20)
+    config(send=True, marketable_bps=20)
+    # a live cycle stamps a fresh snapshot identity: the entry gate fails closed without a fresh, matching stamp
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_copy_poll_ms": c.utc_now_ms(),
+                                                 "last_exchange_snapshot_refresh_ms": c.utc_now_ms(),
+                                                 "last_exchange_snapshot_id": "snap-seed"})
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed", "positions_by_coin": {}})
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK
     try:

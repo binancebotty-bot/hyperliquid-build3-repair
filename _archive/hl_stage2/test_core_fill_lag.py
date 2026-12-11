@@ -45,6 +45,7 @@ def main() -> None:
                        "HL_LIVE_SNAPSHOT_REFRESH_INTERVAL_SEC": "100000"})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")
@@ -52,7 +53,7 @@ def main() -> None:
     c.requests.post = offline
     c.USER_WALLET = FOLLOWER
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}}})
+        A: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-a", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 12}}})
     slow_cycle = {"sec": 0.0}
     real_integrity = c.write_live_integrity_status
 
@@ -180,10 +181,13 @@ def main() -> None:
     gate = threading.Event()
     blocked = threading.Event()
 
-    def stuck_integrity(*a, **k):
+    # The integrity write now runs on its own status worker, so it no longer holds the cycle. A synchronous step at
+    # the top of run_cycle stands in for the stuck cycle: the cycle blocks there and the copy thread must still own fills.
+    def stuck_cycle_step(*a, **k):
         blocked.set()
         gate.wait(60)
-    c.write_live_integrity_status = stuck_integrity
+    _real_refresh_universe = new.sender.refresh_asset_universe
+    new.sender.refresh_asset_universe = stuck_cycle_step
     cyc = threading.Thread(target=lambda: new.run_cycle(use_source_csv=False, poll_live=False, poll_copy=False), daemon=True)
     cyc.start()
     blocked.wait(30)
@@ -196,6 +200,7 @@ def main() -> None:
           and str(oid1) in {r.get("exchange_order_id") for r in c.read_csv_rows(c.LIVE_FILLS_CSV)})
     gate.set()
     cyc.join(30)
+    new.sender.refresh_asset_universe = _real_refresh_universe
     c.write_live_integrity_status = heavy_integrity
 
     # ---- D2: no exchange read while a send worker holds the send lock ---------------------------------------------
@@ -267,6 +272,8 @@ def main() -> None:
     # ---- S: state write keeps the copy thread's fields; export while adding is safe -----------------------------
     before = c.load_json(c.COPY_POLL_STATE_FILE, {})
     new.state_writer.write(c.CycleSummary(), new.dedupe, new.cfg)
+    # the cycle state write runs on the status worker: wait for it, or the checks read the file before it lands
+    assert new.state_writer._worker.join_until(time.monotonic() + 10), 'state write did not finish'
     check("S1_CYCLE_STATE_WRITE_KEEPS_COPY_CURSOR_AND_LAG_RECORD",
           c.load_json(c.COPY_POLL_STATE_FILE, {}) == before
           and c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_copy_poll_ms") == before.get("last_copy_poll_ms"))
@@ -274,22 +281,40 @@ def main() -> None:
     rt_mtime = c.CORE_RUNTIME_STATE_FILE.stat().st_mtime_ns
     oid2, side2 = engine_order()
     land(oid2, side2)
-    st2 = new.copy_poll_once(hot=True)
+    # The section profile is process-wide and the poll keeps only the 8 slowest sections of ALL threads, and any poll
+    # on any thread clears it. Start from an empty profile and no pending status write, so this poll's own sections are
+    # the only ones recorded and copy_fill_apply is not cut from the top 8 by other threads' timings.
+    with c._PROF_LOCK:
+        c._PROF.clear()
+    c._drain_status_write_workers()
+    # Every section of this poll is kept, not only the 8 slowest: with the profile emptied, most sections are 0 ms and
+    # ties at the cut-off would otherwise decide whether copy_fill_apply makes the list. The engine's own top-8 is
+    # unchanged; only this check widens the window for its one poll.
+    _real_prof_take = c.prof_take
+    c.prof_take = lambda top=8: _real_prof_take(top=10 ** 6)
+    try:
+        st2 = new.copy_poll_once(hot=True)
+    finally:
+        c.prof_take = _real_prof_take
     check("P1_HOT_POLL_LEAVES_THE_RUNTIME_STATE_ALONE", c.CORE_RUNTIME_STATE_FILE.stat().st_mtime_ns == rt_mtime)
     check("P2_POLL_RECORDS_ITS_SLOWEST_SECTIONS", isinstance(st2.get("slowest_sections"), list)
           and any(s["section"] == "send_lock:copy_fill_apply" for s in st2["slowest_sections"])
           and all({"section", "n", "total_ms", "max_ms"} <= set(s) for s in st2["slowest_sections"]),
           str(st2.get("slowest_sections")))
     # P3: parsing a big audit CSV does not hold the file lock (every append on the send path waits for it)
+    # The parser is csv.reader inside _parse_csv_rows_with_recovery (recovery-parity change 3eb04e53); the old spy on
+    # csv.DictReader never fired, so P3 was testing nothing. The rule itself is unchanged: the byte read is under the lock.
     held = []
-    real_reader = c.csv.DictReader
+    real_reader = c.csv.reader
 
     def spy_reader(*a, **k):
         held.append(c.FILE_LOCK._is_owned())
         return real_reader(*a, **k)
-    c.csv.DictReader = spy_reader
-    c.read_csv_rows(c.LIVE_FILLS_CSV)
-    c.csv.DictReader = real_reader
+    c.csv.reader = spy_reader
+    try:
+        c.read_csv_rows(c.LIVE_FILLS_CSV)
+    finally:
+        c.csv.reader = real_reader
     check("P3_CSV_PARSE_OUTSIDE_THE_FILE_LOCK", held == [False], str(held))
     d = c.DedupeStore({})
     errors = []

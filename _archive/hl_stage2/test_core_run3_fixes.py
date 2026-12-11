@@ -47,6 +47,7 @@ def main() -> None:
         os.environ.pop(k, None)
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")
@@ -62,21 +63,23 @@ def main() -> None:
         c._FOLLOWER_MIDS.update(px={}, ms=0)
         c._LEADER_MIDS.update(px={}, ms=0)
 
-    def config(wallets=(A, B), **gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": gc, "wallets": {
+    def config(wallets=(A, B), send_enabled=False, **gc):
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send_enabled,
+                                                  "global_controls": {**({"send_mode": "ON"} if send_enabled else {}), **gc}, "wallets": {
             w: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000} for w in wallets}})
 
     seq = [0]
 
-    def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None):
+    def fill(side="BUY", price=100.0, size=1.0, wallet=A, coin="BTC", ts=None, start=None):
         seq[0] += 1
-        return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, {})
+        raw = {"startPosition": str(start)} if start is not None else {}
+        return c.LeaderFill(f"f{seq[0]}", wallet, coin, side, price, size, ts or (c.utc_now_ms() + seq[0]), "TEST", 0, raw)
 
     config()
 
     # ---- S: defaults ---------------------------------------------------------------------------------
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
-    check("S_FOUR_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 4 and len(core._hot_queues) == 4, str(core.hot_send_workers))
+    check("S_TWENTY_FOUR_SEND_WORKERS_BY_DEFAULT", core.hot_send_workers == 24 and len(core._hot_queues) == 24, str(core.hot_send_workers))
     src = (HERE / "HL_Live_Copy_Service_Core.py").read_text(encoding="utf-8-sig")
     check("S_ORDER_GAP_DEFAULT_250_MS", 'fnum(os.getenv("HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"), 250)' in src)
     check("S_LOOP_MODE_SENDS_POLLED_FILLS_TO_WORKERS", "core.async_dispatch = bool(args.loop)" in src)
@@ -208,6 +211,7 @@ def main() -> None:
 
     # ---- S1: exchange calls overlap, the pacing slot does not ---------------------------------------------
     os.environ["HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS"] = "50"
+    config(send_enabled=True)  # harness switch: the wire call is refused with send mode OFF (MASTER_REAL_ORDERS_OFF)
     gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
     began = []
 
@@ -233,7 +237,7 @@ def main() -> None:
         def __init__(self, replies=None):
             self.calls, self.replies = [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # Triage C: core passes cloid= (T1a)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -266,7 +270,10 @@ def main() -> None:
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
 
     # ---- S2: stale entries ------------------------------------------------------------------------------------
-    config(marketable_bps=20)
+    config(send_enabled=True, marketable_bps=20)   # Triage C: sends need send_mode ON; missing send_mode is OFF
+    # harness: a validated follower snapshot stamp is fresh (entries fail closed on COPY_POLL_STALE without it)
+    c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed"})
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"last_exchange_snapshot_refresh_ms": c.utc_now_ms(), "last_exchange_snapshot_id": "snap-seed"})
     set_mid(100.1)   # 10 bps worse than the leader: inside tolerance
     led = c.ManualLedger(path=tmp / "s2.json")
     fresh = c.IntentBuilder(c.ConfigManager(), led).build(fill("BUY"))
@@ -291,7 +298,7 @@ def main() -> None:
 
     # ---- N: leaders net like the exchange ---------------------------------------------------------------------
     def snapshot(net):
-        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": net}}})
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"positions_by_coin": {"BTC": {"signed_size": net}}, "snapshot_id": "snap-seed"})
 
     def ledger(**sleeves):
         led = c.ManualLedger(path=tmp / f"n{seq[0]}.json")
@@ -301,7 +308,8 @@ def main() -> None:
         return led
 
     def exit_intent(led, wallet, side, size):
-        it = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, size=size, wallet=wallet))
+        # the leader closes its whole position here, so the start equals the size: a provable flat close
+        it = c.IntentBuilder(c.ConfigManager(), led).build(fill(side, size=size, wallet=wallet, start=size))
         return it
 
     led = ledger(a=447.0, b=-447.0)
@@ -313,11 +321,12 @@ def main() -> None:
     led = ledger(a=2.0)
     snapshot(2.0)
     g = gateway(FakeExchange(), led)
-    check("N2_SINGLE_LEADER_CLOSE_STAYS_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is True)
+    # Boss line 9 (checklist): closes are not reduce-only by label; the first send is never reduce-only (717de075).
+    check("N2_SINGLE_LEADER_CLOSE_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is False)
     led = ledger(a=447.0, b=-447.0)
     snapshot(447.0)   # records and exchange disagree: never open what the records don't explain
     g = gateway(FakeExchange(), led)
-    check("N3_RECORDS_DISAGREE_STAYS_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 447.0), 447.0) is True)
+    check("N3_RECORDS_DISAGREE_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 447.0), 447.0) is False)
     led = ledger(a=1.0, b=-3.0)
     snapshot(-2.0)
     g = gateway(FakeExchange(), led)
@@ -325,7 +334,7 @@ def main() -> None:
     led = ledger(a=2.0, b=-1.0)
     snapshot(1.0)
     g = gateway(FakeExchange(), led)
-    check("N5_PARTIAL_CLOSE_INSIDE_THE_NET_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 1.0), 1.0) is True)
+    check("N5_PARTIAL_CLOSE_INSIDE_THE_NET_NOT_REDUCE_ONLY_ON_FIRST_SEND", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 1.0), 1.0) is False)
     check("N5_PARTIAL_CLOSE_PAST_THE_NET_NOT_REDUCE_ONLY", g._reduce_only_on_wire(exit_intent(led, A, "SELL", 2.0), 2.0) is False)
     led = ledger(a=1.0, b=-1.0)
     snapshot(0.0)
@@ -352,6 +361,7 @@ def main() -> None:
     check("N8_OPPOSITE_ENTRY_NEVER_SKIPPED", c.classify_send_lifecycle(it) == "ENTRY" and it.copy_side == "SELL"
           and "BLOCK" not in str(it.decision), f"{c.classify_send_lifecycle(it)} {it.decision}")
 
+    config(send_enabled=True)   # Triage C: the retry tests send for real through the fake exchange
     # a close rejected because the account moved first: once the records catch up it is resent without reduce-only
     led = ledger(a=447.0)
     snapshot(447.0)   # stale: B's opposite fill not seen yet by either view
@@ -369,8 +379,9 @@ def main() -> None:
     os.environ["HL_LIVE_NETTING_RETRY_WAIT_SEC"] = "3"
     set_mid(100.0)
     ok, status, res = send_real(g, it)
-    check("N9_REDUCE_ONLY_REJECT_RESENT_AFTER_CATCH_UP", ok and [x["reduce_only"] for x in fake.calls] == [True, False]
-          and res.get("reduce_only_sent") is False and "net on one account" in res.get("notes", ""),
+    # Boss line 9 (ops/BOSS_RULES_CHECKLIST.md, 18 Nov 13:10Z): "Unreadable net: re-read once, then send the owned size, not reduce-only."
+    check("N9_UNREADABLE_NET_SENDS_OWNED_SIZE_NOT_REDUCE_ONLY_ONCE", [x["reduce_only"] for x in fake.calls] == [False]
+          and res.get("reduce_only_sent") is False,
           f"{status} {fake.calls} {res.get('notes', '')[:120]}")
     led = ledger(a=447.0)
     snapshot(0.0)     # records never catch up: stays reduce-only, gives up after the wait, diff as usual
@@ -491,7 +502,7 @@ def main() -> None:
     snapshot(0.5)
     check("G3_ENTRIES_FINE_WHEN_EXCHANGE_HOLDS_LESS", g._pre_send_ownership_gate(entry_it)[0])
     # lag: the exchange shows our fill before the ledger does; the close waits for the records instead of failing
-    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {}, "wallets": {
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"}, "wallets": {
         A: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
     os.environ.update({"HL_LIVE_UNEXPLAINED_WAIT_SEC": "4", "HL_LIVE_MOCK_SEND": "1"})
     led = ledger(a=1.0)

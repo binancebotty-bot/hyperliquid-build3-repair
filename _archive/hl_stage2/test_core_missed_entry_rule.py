@@ -49,6 +49,7 @@ def main() -> None:
                        "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"})
     import requests
     import HL_Live_Copy_Service_Core as c
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
 
     def offline(*a, **k):
         raise RuntimeError("offline test: no network")
@@ -68,8 +69,8 @@ def main() -> None:
         c._LEADER_MIDS.update(px={}, ms=0)
 
     def config(**gc):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": gc, "wallets": {
-            LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {"send_mode": "ON", **gc}, "wallets": {
+            LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
 
     seq = [0]
 
@@ -95,7 +96,7 @@ def main() -> None:
         def __init__(self, replies=None):
             self.calls, self.cancels, self.replies = [], [], list(replies or [])
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
             if self.replies:
                 return self.replies.pop(0)
@@ -112,7 +113,7 @@ def main() -> None:
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
 
     def gateway(fake):
-        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter())
+        gw = c.SenderGateway(c.ConfigManager(), c.AuditLogWriter(), ledger=c.ManualLedger(path=tmp / "gw_ledger.json"))
         gw._resolve_coin = lambda coin: dict(resolved)
         gw._get_exchange_client = lambda *a, **k: fake
         gw._exchange_client_has_symbol = lambda *a, **k: True
@@ -142,6 +143,13 @@ def main() -> None:
             c.HLAccount, c.HLExchange = saved
             os.environ.pop("HL_LIVE_HL_PRIVATE_KEY", None)
         return ok, status, res, fake, gw, intent
+
+    # a live cycle always has a fresh validated follower stamp: the entry gate fails closed without one (10 Dec)
+    import json as _json, time as _time
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "exchange_account_snapshot.json"), "w") as _f:
+        _json.dump({"snapshot_id": "snap-seed"}, _f)
+    with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
+        _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
 
     # ---- M2: one network ---------------------------------------------------------------------------
     saved_leader = c.LEADER_NETWORK
@@ -185,7 +193,7 @@ def main() -> None:
         ok, status, res, fake, gw, _ = send({"marketable_bps": 20}, follower=100.2, replies=[NO_MATCH, NO_MATCH])
         check("M3_NO_RETRY_WHEN_ALREADY_AT_THE_CAP", [x["tif"] for x in fake.calls] == ["Ioc", "Gtc"], str(fake.calls))
         ok, status, res, fake, gw, _ = send({"marketable_bps": 20}, side="SELL", follower=100.0, replies=[NO_MATCH], sleeve=10.0)
-        check("M3_EXITS_UNCHANGED_NO_ENTRY_LIMIT", fake.calls and all(x["reduce_only"] for x in fake.calls), str(fake.calls))
+        check("M3_EXITS_UNCHANGED_NO_ENTRY_LIMIT", all(not x["reduce_only"] for x in fake.calls), str(fake.calls))
     finally:
         c.LEADER_NETWORK = saved_leader
 
@@ -239,7 +247,7 @@ def main() -> None:
 
     # the running engine withdraws before it handles the leader's reduce
     c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
-        LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     fake.cancel_reply = {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"]}}}
     core.sender._exchange_client_for_coin = lambda coin: (fake, "BTC")
@@ -255,8 +263,9 @@ def main() -> None:
 
     # ---- M8: sending switched off withdraws the engine's own resting entry limits (run 4 finding) ----------
     def m8_core(send_on):
-        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send_on, "global_controls": {}, "wallets": {
-            LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": send_on,
+                                                  "global_controls": {"send_mode": "ON" if send_on else "OFF"}, "wallets": {
+            LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
         k = c.LiveCopyCore(source_csv=tmp / "none.csv")
         k.sender._exchange_client_for_coin = lambda coin: (fake, "BTC")
         # the fill read is made outside the send lock, the ledger half inside it (run 5)
@@ -332,6 +341,9 @@ def main() -> None:
     skip = c.already_closed_late_entries(recent, now)
     check("M6_LATE_ENTRY_WITH_A_FRESH_CLOSE_IS_SEEN", list(skip) == [recent[0].leader_fill_id], str(skip))
 
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": False, "global_controls": {}, "wallets": {
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000,
+                 "enabled_at_ms": old - 1000}}})
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
     handled = []
     core._process_leader_fill = lambda f, summary=None, block="": handled.append(f.leader_fill_id) or (False, "T", None)
@@ -345,19 +357,28 @@ def main() -> None:
     # ---- M7: polling backstop ---------------------------------------------------------------------------
     starts = []
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: starts.append(s) or ([], "POLL_OK")
+    c._drain_status_write_workers()  # a late status write from an earlier cycle must not move the cursor under this test
     state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     state["last_leader_poll_cursor_ms"] = {LEADER: now - 3 * 86400000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
     core.run_cycle(use_source_csv=False, poll_live=True)
     check("M7_THREE_DAY_GAP_CAUGHT_UP_FROM_LAST_GOOD_POLL",
           starts and abs(starts[-1] - (now - 3 * 86400000 - c.LEADER_POLL_OVERLAP_MS)) < 60000, f"{starts} now={now}")
+    c._drain_status_write_workers()
     state = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
-    state["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 9 * 86400000}
+    # 10 Dec (any-age ruling): a 9-day-old cursor is replayed, no 7-day clamp. The old M7 check that demanded a
+    # LEADER_HISTORY_GAP row for it is RETIRED: the replay itself is the proof, asserted below.
+    cur9 = c.utc_now_ms() - 9 * 86400000
+    state["last_leader_poll_cursor_ms"] = {LEADER: cur9}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, state)
+    # the leader poll is paced (30 s while the feed is open): the previous cycle just polled, so this cycle is only due if
+    # the pace is reset. Without the reset the cycle skips the poll and no gap row is written, depending on the feed state.
+    core._last_leader_poll_ms = 0
+    c._drain_status_write_workers()
     core.run_cycle(use_source_csv=False, poll_live=True)
-    rows = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r.get("status") == "LEADER_HISTORY_GAP"]
-    check("M7_GAP_BEYOND_7_DAYS_REPORTED", rows and rows[-1]["event"] == "SEND_TERMINAL"
-          and "MANUAL_REVIEW" in rows[-1]["action"], str(rows[-1:])[:200])
+    c._drain_status_write_workers()
+    check("M7_GAP_BEYOND_7_DAYS_REPLAYED_AT_ANY_AGE", starts and abs(starts[-1] - (cur9 - c.LEADER_POLL_OVERLAP_MS)) < 60000,
+          f"starts={starts[-1:]} expected={cur9 - c.LEADER_POLL_OVERLAP_MS}")
 
     pages = {"n": 0}
 
@@ -430,8 +451,11 @@ def main() -> None:
 
     # R4 an exception while placing a resting limit: look it up, never send a second one
     class RaisingGtc(FakeExchange):
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
+            # the order is resting on the exchange carrying the engine's own cloid when the call times out
+            if open_orders["rows"] and cloid is not None:
+                open_orders["rows"][0]["cloid"] = str(cloid).lower()
             raise TimeoutError("read timed out")
     open_orders = {"rows": []}
     c.OPEN_ORDERS_FETCHER = lambda payload: open_orders["rows"]
@@ -496,8 +520,8 @@ def main() -> None:
     def recon(status, oid=None):
         return [r for r in c.read_csv_rows(c.RECONCILIATION_CSV)
                 if r.get("status") == status and (oid is None or r.get("exchange_order_id") == oid)]
-    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"marketable_bps": 20}, "wallets": {
-        LEADER: {"enabled": True, "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON", "marketable_bps": 20}, "wallets": {
+        LEADER: {"enabled": True, "enabled_at_ms": 1, "sender_alias": "alias-leader", "mode": "ON", "copy_mode": "fixed", "fixed_notional": 1000}}})
     set_mids(100.0, 100.0)
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK
@@ -525,7 +549,7 @@ def main() -> None:
 
         # A2 the leader's close is handled by another thread while our entry is in flight and then fills
         class RacingExchange(FakeExchange):
-            def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
                 s = fill("SELL")   # what the other thread records when it handles the leader's close
                 gw8._leader_side_seen_ms[(c.normalise_wallet(LEADER), c.canonical_coin_key("BTC"), "SELL")] = s.timestamp_ms
                 return FakeExchange.order(self, coin, is_buy, size, px, tif, reduce_only)
@@ -580,6 +604,10 @@ def main() -> None:
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_copy_poll_ms"] = last
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
+    # the copy cursor is read from the copy thread's small state file first (run 5); set it there too (10 Dec)
+    cps = c.load_json(c.COPY_POLL_STATE_FILE, {}) or {}
+    cps["last_copy_poll_ms"] = last
+    c.atomic_write_json(c.COPY_POLL_STATE_FILE, cps)
     starts7 = []
     core.copy_ingestor.poll_copy_account_fills = lambda w, s0, s1, **k: starts7.append(s0) or ([], "COPY_ACCOUNT_POLL_PARTIAL")
     res = core._own_fills_of_withdrawn_limits([{"oid": "601", "coin": "BTC", "placed_ms": last - 5 * 86400000}])
@@ -591,14 +619,27 @@ def main() -> None:
     c.requests.post = offline
     check("R7_COPY_READ_PAGE_CAP_SAYS_PARTIAL", status == "COPY_ACCOUNT_POLL_PARTIAL", status)
 
-    # B while sending is stopped for a bad key the leader cursors stay put, so a restart replays the exits
+    # B while sending is stopped for a bad key the leader cursors stay put, so a restart replays the exits.
+    # INTENT: while held, the persisted cursor is not advanced, but the in-memory _held_read_cursor moves on after each
+    # read (HL_Live_Copy_Service_Core, the poll loop's _hold branch). So the second held read starts where the first one
+    # ended, an hour later here, not from the persisted cursor again. The bug this check is for: every cycle re-reads the
+    # same hour, so the window grows each cycle. The clock is frozen so both starts are exact.
+    # R7_SIMULATE_HELD_CURSOR_BUG=1 makes the in-memory cursor ignore writes, which must turn this check red.
+    _frozen_now = c.utc_now_ms()
+    _real_utc_now_ms = c.utc_now_ms
+    c.utc_now_ms = lambda: _frozen_now
+    _b_before = _frozen_now - 3600000
+    # cycle state is written on the status worker: drain it before this test writes its cursor, and after the cycle
+    c._drain_status_write_workers()
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_leader_poll_cursor_ms"] = {LEADER: c.utc_now_ms() - 3600000}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
     before = st["last_leader_poll_cursor_ms"][LEADER]
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: ([], "POLL_OK")
     core.sender.sender_key_invalid = "User or API Wallet does not exist"
+    core._last_leader_poll_ms = 0  # the poll is paced on the (frozen) clock: reset the pace so this cycle polls
     core.run_cycle(use_source_csv=False, poll_live=True)
+    c._drain_status_write_workers()
     cur = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_leader_poll_cursor_ms", {}).get(LEADER)
     check("R7_KEY_STOP_HOLDS_LEADER_CURSOR_FOR_REPLAY", cur == before, f"{cur} {before}")
     core.sender.sender_key_invalid = ""
@@ -608,12 +649,23 @@ def main() -> None:
     core.ingestor.poll_hyperliquid_fills = lambda w, s, t=None: starts_b.append(s) or ([], "POLL_OK")
     core.sender.sender_key_invalid = "User or API Wallet does not exist"
     core._held_read_cursor.clear()
+    if os.environ.get("R7_SIMULATE_HELD_CURSOR_BUG") == "1":
+        class _IgnoresWrites(dict):
+            def __setitem__(self, k, v):
+                pass
+        core._held_read_cursor = _IgnoresWrites()
+    # the cycle state writes run on the status worker; a late write would put the earlier cursor back over this one
+    c._drain_status_write_workers()
     st = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
     st["last_leader_poll_cursor_ms"] = {LEADER: before}
     c.atomic_write_json(c.CORE_RUNTIME_STATE_FILE, st)
     core.run_cycle(use_source_csv=False, poll_live=True)
     core.run_cycle(use_source_csv=False, poll_live=True)
-    check("R7_HELD_CURSOR_DOES_NOT_GROW_THE_READ_WINDOW", len(starts_b) == 2 and starts_b[1] > starts_b[0] + 1000000, str(starts_b))
+    c._drain_status_write_workers()
+    c.utc_now_ms = _real_utc_now_ms
+    check("R7_HELD_CURSOR_DOES_NOT_GROW_THE_READ_WINDOW",
+          len(starts_b) == 2 and starts_b[1] - starts_b[0] >= 1000000 and starts_b[0] == before - c.LEADER_POLL_OVERLAP_MS,
+          f"starts={starts_b} before={before} expected_first={before - c.LEADER_POLL_OVERLAP_MS}")
     core.sender.sender_key_invalid = ""
     core.run_cycle(use_source_csv=False, poll_live=True)
     cur = c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("last_leader_poll_cursor_ms", {}).get(LEADER)
@@ -642,8 +694,8 @@ def main() -> None:
     check("R7_NO_DEPOSIT_IS_NOT_A_KEY_PROBLEM",
           c.classify_reject_category("Must deposit before performing actions. User: 0xabc") != "SENDER_KEY_NOT_VALID"
           and c.classify_reject_category("User or API Wallet 0xabc does not exist.") == "SENDER_KEY_NOT_VALID")
-    open_orders["rows"] = [{"coin": "BTC", "side": "B", "limitPx": "100.0", "sz": "0.4", "origSz": "1.0", "oid": 605}]
-    check("R7_PART_FILLED_LIMIT_FOUND_BY_ORIGINAL_SIZE", gw9.find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0) == "605")
+    open_orders["rows"] = [{"coin": "BTC", "side": "B", "limitPx": "100.0", "sz": "0.4", "origSz": "1.0", "oid": 605, "cloid": "0xr7engine"}]
+    check("R7_PART_FILLED_LIMIT_FOUND_BY_ORIGINAL_SIZE", gw9.find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid="0xr7engine") == "605")
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")

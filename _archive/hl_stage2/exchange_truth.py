@@ -3,7 +3,7 @@
 Follower ACTUAL = MASTER exchange truth over ALL perp DEX scopes, failing closed when a scope is
 unavailable; signer != MASTER; snapshots mint zero authority; an ack is NOT settlement (in-flight
 clears only on independent MASTER userFills + position, or a terminal rejection); divergence
-surfaces; unattributed inventory is excluded from sleeve convergence.
+surfaces; unattributed inventory is excluded from owned-sleeve accounting.
 """
 import json
 import os
@@ -501,11 +501,3 @@ def resolve_settlement(intent, fills, master_net, reject_evidence=None):
     if remaining <= 1e-9:
         return {"settled": True, "status": SETTLE_FULL, "filled": filled, "remaining": 0.0, "position_after": master_net}
     return {"settled": False, "status": SETTLE_PARTIAL, "filled": filled, "remaining": remaining, "position_after": master_net}
-
-def reconcile_sleeve(desired_net, master_net, unattributed_net):
-    """Divergence blocker + unrelated-inventory preservation: converge the COPY SLEEVE only."""
-    expected = float(desired_net) + float(unattributed_net)
-    divergence = abs(float(master_net) - expected)
-    return {"ok": True, "sleeve_net": float(master_net) - float(unattributed_net),
-            "unattributed_net": float(unattributed_net), "divergence": divergence,
-            "blocker": None if divergence <= max(1e-9, abs(expected) * 1e-6) else "RECONCILIATION_DIVERGENCE"}

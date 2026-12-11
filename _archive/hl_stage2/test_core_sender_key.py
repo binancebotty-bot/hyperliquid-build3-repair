@@ -28,6 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 RESULTS = []
+ENV_BLOCKED = []   # checks that could not run (e.g. machine-wide engine lock held): not PASS, not FAIL, counted and reported
 FOLLOWER = "0x" + "c" * 40
 LEADER = "0x" + "d" * 40
 SIGNER = "0x" + "f" * 40
@@ -61,6 +62,15 @@ def main() -> None:
         os.environ.pop(k, None)
     import requests
     import HL_Live_Copy_Service_Core as c
+    # Harness seed (12-10): the entry gate needs a FRESH validated follower snapshot stamp (COPY_POLL_STALE).
+    import json as _json, time as _time
+    _d = c.load_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})  # the stamp must name the on-disk snapshot (head d6fbd626)
+    _sid = str(_d.get("snapshot_id") or "harness-seed") if isinstance(_d, dict) else "harness-seed"
+    if not (isinstance(_d, dict) and _d.get("snapshot_id")):
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {**(_d if isinstance(_d, dict) else {}), "snapshot_id": _sid})
+    c.COPY_POLL_STATE_FILE.write_text(_json.dumps({"last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": _sid}))
+    c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix="gl_")) / "engine-global.lock"  # test-only: isolate from the live machine-wide engine lock
+    import _harness_dex_list  # noqa: F401  (test harness: no network to perpDexs)
     import HL_Copy_App_SSOT as ui
 
     def offline(*a, **k):
@@ -90,13 +100,14 @@ def main() -> None:
         def __init__(self):
             self.calls = []
 
-        def order(self, coin, is_buy, size, px, tif, reduce_only=False):
+        def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+            # Harness (12-10): the production send path refuses an exchange whose order() takes no cloid.
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "reduce_only": reduce_only})
             return REJECT
 
     resolved = {"ok": True, "sdk_coin": "BTC", "sz_decimals": 3, "price_max_decimals": 2, "perp_dexs": [""],
                 "sdk_order_compatible": True, "min_order_value_usd": 1.0, "min_size": 0.0, "status": "OK"}
-    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {}, "wallets": {
+    c.atomic_write_json(c.LIVE_CONFIG_FILE, {"auto_send_enabled": True, "global_controls": {"send_mode": "ON"}, "wallets": {
         LEADER: {"enabled": True, "mode": "LIVE", "copy_mode": "fixed", "fixed_notional": 1000}}})
     fake = FakeExchange()
     led = c.ManualLedger(path=tmp / "k3.json")
@@ -109,9 +120,10 @@ def main() -> None:
     gw._pre_send_ownership_gate = lambda intent: (True, {})
     seq = [0]
 
-    def fill(side="BUY"):
+    def fill(side="BUY", start=None):
         seq[0] += 1
-        return c.LeaderFill(f"k{seq[0]}", LEADER, "BTC", side, 100.0, 1.0, c.utc_now_ms(), "TEST")
+        raw = {"startPosition": start} if start is not None else {}
+        return c.LeaderFill(f"k{seq[0]}", LEADER, "BTC", side, 100.0, 1.0, c.utc_now_ms(), "TEST", 0, raw)
 
     os.environ["HL_LIVE_HL_PRIVATE_KEY"] = FAKE_KEY
     saved = c.HLAccount, c.HLExchange
@@ -122,14 +134,17 @@ def main() -> None:
         check("K3_REJECT_RECORDED_AS_REJECT", not ok and status == "ORDER_REJECTED" and len(fake.calls) == 1, f"{status} {fake.calls}")
         check("K3_NO_IOC_RETRY_OR_LIMIT_AFTER_KEY_REJECT", len(fake.calls) == 1, str(fake.calls))
         check("K3_SENDING_STOPPED", bool(gw.sender_key_invalid) and "does not exist" in gw.sender_key_invalid)
-        gw._append_real_attempt(entry, status, res)
+        # Harness (12-10): _send_real already wrote the terminal row (timing _terminal_row_written); the caller must
+        # append only when it did not, exactly as send_if_allowed does. Appending again duplicated the send row.
+        if not (res.get("timing") or {}).get("_terminal_row_written"):
+            gw._append_real_attempt(entry, status, res)
         sends = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
         check("K3_SEND_ROW_TERMINAL_NOT_REVIEW_REQUIRED", sends[-1]["terminal_state"] == "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK"
               and sends[-1]["status"] == "ORDER_REJECTED", str({k: sends[-1][k] for k in ("status", "terminal_state")}))
         red = [r for r in c.read_csv_rows(c.RECONCILIATION_CSV) if r["status"] == "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK"]
         check("K3_ONE_RED_STOP_ROW_PLUS_THE_SEND_ROW", len(red) == 2 and all("MANUAL_REVIEW" in r["action"] for r in red), str(len(red)))
         led.sleeve(LEADER, "BTC")["signed_size"] = 1.0
-        exit_intent = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL"))
+        exit_intent = c.IntentBuilder(c.ConfigManager(), led).build(fill("SELL", start="1.0"))
         sent, st = gw.send_if_allowed(exit_intent)
         check("K3_EXITS_ALSO_STOPPED_NO_EXCHANGE_CALL", not sent and st == "SEND_BLOCKED_SENDER_KEY_NOT_VALID" and len(fake.calls) == 1, st)
         entry2 = c.IntentBuilder(c.ConfigManager(), c.ManualLedger(path=tmp / "k3b.json")).build(fill())
@@ -215,16 +230,21 @@ def main() -> None:
             refused = str(exc)
         finally:
             sys.argv = argv
-        check("K5_ENGINE_REFUSES_TO_START", refused.startswith("SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK")
-              and FAKE_KEY[2:] not in refused, refused)
+        k5_ok = refused.startswith("SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK") and FAKE_KEY[2:] not in refused
+        if not k5_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in refused:
+            # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
+            ENV_BLOCKED.append("K5_ENGINE_REFUSES_TO_START")
+            print("RESULT::K5_ENGINE_REFUSES_TO_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
+        else:
+            check("K5_ENGINE_REFUSES_TO_START", k5_ok, refused)
     finally:
         c.HLAccount = saved_acct
         for k in ("HL_LIVE_HL_PRIVATE_KEY", "HL_LIVE_HL_ACCOUNT_ADDRESS"):
             os.environ.pop(k, None)
 
     failed = [n for n, ok in RESULTS if not ok]
-    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")
-    raise SystemExit(1 if failed else 0)
+    print(f"TOTAL={len(RESULTS)} FAILED={len(failed)} ENV_BLOCKED={len(ENV_BLOCKED)}")
+    raise SystemExit(1 if failed else (2 if ENV_BLOCKED else 0))
 
 
 if __name__ == "__main__":
