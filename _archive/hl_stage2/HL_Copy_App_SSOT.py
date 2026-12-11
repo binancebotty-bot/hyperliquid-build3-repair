@@ -1748,6 +1748,11 @@ def _live_audit_summary_full() -> Dict[str, Any]:
             len(exchange_snapshot.get("exchange_open_orders") or [])
             if exchange_snapshot.get("available") and not exchange_snapshot.get("exchange_open_orders_unread") else None
         ),
+        # INVARIANT: backlog item 1 (table rendering; UI-side only), coordinator 20261211 12:36Z
+        "exchange_open_orders_rows": (
+            list(exchange_snapshot.get("exchange_open_orders") or [])
+            if exchange_snapshot.get("available") and not exchange_snapshot.get("exchange_open_orders_unread") else None
+        ),
         "effective_real_orders_enabled": live_top_status.get("effective_real_orders_enabled"),
     }
     import sys
@@ -7537,6 +7542,8 @@ def render_live_copy_control_panel() -> str:
     <div class="lc-banner-cell"><div class="label" id="lcBannerPnlLabel">Account change since run start</div><div class="value" id="lcBannerPnl">—</div></div>
     <div class="lc-banner-cell"><div class="label">Open positions</div><div class="value" id="lcBannerOpen">—</div></div>
     <div class="lc-banner-cell" id="lcBannerRestingCell" hidden><div class="label">Resting orders</div><div class="value" id="lcBannerResting">—</div></div>
+    <!-- INVARIANT: backlog item 1 (table rendering; UI-side only), coordinator 20261211 12:36Z -->
+    <div id="lcExchangeOrders" hidden><table id="lcExchangeOrdersTable"><thead><tr><th>Coin</th><th>Side</th><th>Limit</th><th>Size</th><th>Owner</th></tr></thead><tbody></tbody></table></div>
   </section>
   <details class="lc-tech" id="lcHealthTech"><summary>Technical detail</summary><ul id="lcHealthTechBody"></ul></details>
   <div class="lc-safety-strip">
@@ -7883,6 +7890,9 @@ function renderBanner(){
  set('lcBannerPnl',(b.net_pnl_since_start!=null?signedMoney(b.net_pnl_since_start):dash(b.net_pnl_reason||'start value unknown'))+(b.net_pnl_partial?' <span class="lc-tag lc-amber" title="part of the exchange history could not be read">partial</span>':''),signCls(b.net_pnl_since_start),'actual change in account value; breakdown in "Does the P&L add up?"');
  set('lcBannerOpen',b.open_positions!=null?String(b.open_positions):dash('exchange not readable'),'');
  const rc=root.querySelector('#lcBannerRestingCell');if(rc){rc.hidden=(b.resting_orders==null);if(b.resting_orders!=null)set('lcBannerResting',String(b.resting_orders),'');}
+ /* INVARIANT: backlog item 1 (table rendering; UI-side only), coordinator 20261211 12:36Z */
+ const ox=root.querySelector('#lcExchangeOrders'), oxRows=Array.isArray(b.exchange_open_orders_rows)?b.exchange_open_orders_rows:null;
+ if(ox){ox.hidden=(oxRows===null);const tb=ox.querySelector('tbody');if(tb&&oxRows){tb.textContent='';oxRows.forEach(r=>{const tr=document.createElement('tr');[r.coin,r.side,r.limit_px,r.size,r.owner].forEach(v=>{const td=document.createElement('td');td.textContent=String(v??'');tr.appendChild(td);});tb.appendChild(tr);});}}
  const tech=root.querySelector('#lcHealthTechBody');if(tech)tech.innerHTML=(hl.technical||[]).map(t=>`<li>${h(t)}</li>`).join('')||'<li>nothing to report</li>';
  const rn=root.querySelector('#lcRestartNote');if(rn)rn.hidden=!st.ws_restart_needed;
 }
