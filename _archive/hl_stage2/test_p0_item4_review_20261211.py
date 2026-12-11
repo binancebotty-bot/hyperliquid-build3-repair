@@ -174,5 +174,42 @@ class _GtcRefusalBeforeWire(unittest.TestCase):
         self.assertFalse(ok)
 
 
+
+# ---- P0 item 3 (Astra 3aa3243c, finding 3): a foreign resting order must never be returned as the engine's own ----
+class _FakeXNet:
+    def __init__(self, orders):
+        self.orders = orders
+
+    def post_many(self, fetcher, reqs, url, timeout):
+        return [{"ok": True, "data": self.orders}]
+
+
+class FindOpenEntryOrderOwnership(unittest.TestCase):
+    ENGINE_CLOID = "0x" + "c" * 32
+
+    def _gw(self):
+        return object.__new__(core.SenderGateway)
+
+    def _order(self, oid, cloid):
+        return {"coin": "BTC", "side": "B", "limitPx": "100.0", "origSz": "1.0", "sz": "1.0", "oid": oid, "cloid": cloid}
+
+    def test_foreign_order_with_same_price_size_side_is_not_returned(self):
+        # Astra: an ambiguous GTC then matched foreign OID 777 (different cloid) and the caller booked it as ours.
+        foreign = self._order("777", "0x" + "d" * 32)
+        with unittest.mock.patch.object(core, "_XNET", _FakeXNet([foreign])), \
+                unittest.mock.patch.object(core, "USER_WALLET", "0x" + "a" * 40):
+            oid = self._gw().find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid=self.ENGINE_CLOID)
+        self.assertEqual(oid, "", f"a foreign order (oid 777, other cloid) was returned as the engine's own: {oid!r}")
+
+    def test_own_order_with_matching_cloid_is_returned(self):
+        # Positive control: the engine's own resting order is still found.
+        own = self._order("555", self.ENGINE_CLOID)
+        with unittest.mock.patch.object(core, "_XNET", _FakeXNet([own])), \
+                unittest.mock.patch.object(core, "USER_WALLET", "0x" + "a" * 40):
+            oid = self._gw().find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid=self.ENGINE_CLOID)
+        self.assertEqual(oid, "555")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -7242,9 +7242,16 @@ class SenderGateway:
             )
         return withdrawn
 
-    def find_open_entry_order(self, raw_coin: str, sdk_coin: str, side: str, px: float, size: float) -> str:
+    def find_open_entry_order(self, raw_coin: str, sdk_coin: str, side: str, px: float, size: float,
+                              cloid: str = "") -> str:
         """After an exception while placing a resting limit: is it live on the exchange? Matched on coin, side,
-        price and size in the follower's open orders. Returns its oid, or "" if not found/unreadable."""
+        price and size in the follower's open orders AND on the engine's own client order id. Price, size and side
+        alone are not proof: a foreign order can match them (Astra 3aa3243c finding 3, OID 777). Returns its oid, or
+        "" if not found, unreadable, or not carrying this engine's cloid."""
+        # INVARIANT: P0 item 3, coordinator 20261211 14:26Z. Positive linkage (cloid) before the caller may call it ours.
+        want_cloid = str(cloid or "").strip().lower()
+        if not want_cloid:
+            return ""
         text = str(raw_coin or "").strip()
         dex = text.split(":", 1)[0].strip().lower() if ":" in text else ""
         res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": dex} if dex else {})}],
@@ -7252,7 +7259,8 @@ class SenderGateway:
         for o in (res.get("data") if res.get("ok") and isinstance(res.get("data"), list) else []):
             if (isinstance(o, dict) and str(o.get("coin", "")).upper() == str(sdk_coin).upper()
                     and str(o.get("side", "")).upper() == ("B" if side == "BUY" else "A")
-                    and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)):
+                    and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)
+                    and str(o.get("cloid") or "").strip().lower() == want_cloid):
                 return str(o.get("oid", ""))
         return ""
 
@@ -9979,7 +9987,8 @@ class SenderGateway:
             if gtc_px > 0:
                 oid = ""
                 try:
-                    oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size)
+                    oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size,
+                                                         cloid=cloid)
                 except Exception as find_exc:
                     log_error("find_open_entry_order", find_exc)
                 if oid:

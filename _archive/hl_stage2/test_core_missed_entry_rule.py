@@ -453,6 +453,9 @@ def main() -> None:
     class RaisingGtc(FakeExchange):
         def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):  # SDK Exchange.order takes cloid (10 Dec)
             self.calls.append({"px": px, "tif": tif["limit"]["tif"], "buy": is_buy, "size": size, "reduce_only": reduce_only})
+            # the order is resting on the exchange carrying the engine's own cloid when the call times out
+            if open_orders["rows"] and cloid is not None:
+                open_orders["rows"][0]["cloid"] = str(cloid).lower()
             raise TimeoutError("read timed out")
     open_orders = {"rows": []}
     c.OPEN_ORDERS_FETCHER = lambda payload: open_orders["rows"]
@@ -691,8 +694,8 @@ def main() -> None:
     check("R7_NO_DEPOSIT_IS_NOT_A_KEY_PROBLEM",
           c.classify_reject_category("Must deposit before performing actions. User: 0xabc") != "SENDER_KEY_NOT_VALID"
           and c.classify_reject_category("User or API Wallet 0xabc does not exist.") == "SENDER_KEY_NOT_VALID")
-    open_orders["rows"] = [{"coin": "BTC", "side": "B", "limitPx": "100.0", "sz": "0.4", "origSz": "1.0", "oid": 605}]
-    check("R7_PART_FILLED_LIMIT_FOUND_BY_ORIGINAL_SIZE", gw9.find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0) == "605")
+    open_orders["rows"] = [{"coin": "BTC", "side": "B", "limitPx": "100.0", "sz": "0.4", "origSz": "1.0", "oid": 605, "cloid": "0xr7engine"}]
+    check("R7_PART_FILLED_LIMIT_FOUND_BY_ORIGINAL_SIZE", gw9.find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid="0xr7engine") == "605")
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"TOTAL={len(RESULTS)} FAILED={len(failed)}")
