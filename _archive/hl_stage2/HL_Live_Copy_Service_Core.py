@@ -11505,6 +11505,7 @@ class LeaderFillIngestor:
         status = "POLL_OK"
         start = max(0, start_ms)
         end = end_ms or utc_now_ms()
+        boundary_seen: set = set()
         for _ in range(POLL_MAX_PAGES_PER_WALLET):
             payload = {"type": "userFillsByTime", "user": wallet, "startTime": start, "endTime": end, "aggregateByTime": False}
             try:
@@ -11526,8 +11527,18 @@ class LeaderFillIngestor:
                     status = "POLL_NETWORK_ERROR"
                     break
                 last = max(f.timestamp_ms for f in page)
-                start = last if last > start else last + 1  # fills sharing the boundary millisecond are re-read (deduped)
-                status = "POLL_PARTIAL"  # pages ran out before the window did: resume from here next cycle
+                last_ids = {f.leader_fill_id for f in page if f.timestamp_ms == last}
+                if last <= start:
+                    # A full inclusive page can hide further executions at this millisecond.
+                    # Never skip it. Continue only while the endpoint exposes new identities.
+                    status = "POLL_BOUNDARY_INCOMPLETE"
+                    if last < start or not (last_ids - boundary_seen):
+                        break
+                    boundary_seen.update(last_ids)
+                else:
+                    start = last
+                    boundary_seen = last_ids
+                    status = "POLL_PARTIAL"  # the next read includes this boundary
             except Exception as exc:
                 log_error("poll_hyperliquid_fills", exc)
                 status = "POLL_NETWORK_ERROR"
@@ -15979,7 +15990,8 @@ class LiveCopyCore:
                     # not marked handled, so the next poll offers it again
                     if _cursor_updates is not None:
                         _wallet = str(fill.leader_wallet)
-                        _cursor_updates[_wallet] = min(_cursor_updates.get(_wallet, fill.timestamp_ms), fill.timestamp_ms)
+                        if _wallet in _cursor_updates:  # an incomplete/error poll must not create a cursor proposal
+                            _cursor_updates[_wallet] = min(_cursor_updates[_wallet], fill.timestamp_ms)
                     log_error("poll_dispatch_deferred", RuntimeError(f"send queue full, fill {fill.leader_fill_id} deferred"))
                     continue
                 sync_fills.append(fill)
