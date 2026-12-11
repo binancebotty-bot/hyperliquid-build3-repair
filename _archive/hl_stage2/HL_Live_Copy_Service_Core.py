@@ -13133,9 +13133,28 @@ def load_existing_intents() -> Dict[str, Intent]:
     return {}
 
 
+def _csv_complete(text: str) -> bool:
+    """A CSV audit file is complete when it ends on a line break and every row has the header's width. A torn last row is not evidence."""
+    if not text:
+        return True
+    if not text.endswith("\n"):
+        return False
+    widths = {len(r) for r in csv.reader(io.StringIO(text, newline="")) if r}
+    return len(widths) <= 1
+
+
+def _rotation_gap(path: Path) -> bool:
+    """True when a day's rotated copies are not a run of consecutive numbers: a missing middle copy may hide attempts."""
+    by_day: Dict[str, List[int]] = {}
+    for q in rotated_audit_paths(path):
+        day, _, n = q.name[len(path.stem) + 1:-4].partition(".")
+        by_day.setdefault(day, []).append(int(n))
+    return any(sorted(ns) != list(range(min(ns), max(ns) + 1)) for ns in by_day.values())
+
+
 def _attempt_evidence_readable(path: Path) -> bool:
-    """True when the attempt history (current and rotated files) exists and can be read. Missing or unreadable evidence is
-    not proof that nothing was sent."""
+    """True when the attempt history (current and rotated files) exists, decodes, is complete and has no rotation gap.
+    Missing, unreadable, torn or possibly incomplete evidence is not proof that nothing was sent."""
     try:
         paths = rotated_audit_paths(path) + ([path] if path.exists() else [])
         if not paths:
@@ -13143,19 +13162,25 @@ def _attempt_evidence_readable(path: Path) -> bool:
         for q in paths:
             with q.open("rb") as f:
                 _raw = f.read()
-            _raw.decode("utf-8")  # malformed history is not evidence of anything
-        return True
-    except (OSError, UnicodeDecodeError):
+            if not _csv_complete(_raw.decode("utf-8")):  # malformed or torn history is not evidence of anything
+                return False
+        return not _rotation_gap(path)
+    except (OSError, UnicodeDecodeError, csv.Error, ValueError):
         return False
 
 
 _LEADER_FILL_TS_NOTE = re.compile(r"leader_fill_ts_ms=(\d+)")
+# A terminal row whose status carries one of these records no disposition: the fill stays recoverable.
+_NOT_FINAL_STATUS_TOKENS = ("EXCEPTION", "TIMEOUT", "UNKNOWN", "UNPROVEN", "NO_TERMINAL", "UNCLASSIFIED")
 
 
 def _is_positive_terminal(row: Dict[str, Any]) -> bool:
-    """A SEND_TERMINAL row is final only as a positive disposition. A fault, timeout or unknown outcome leaves the fill recoverable."""
-    status = str(row.get("status") or "").upper()
-    return str(row.get("event") or "") == "SEND_TERMINAL" and not any(m in status for m in ("EXCEPTION", "TIMEOUT", "UNKNOWN", "UNPROVEN"))
+    """A SEND_TERMINAL row is final only as a positive disposition: a named status, a fill id, and no not-final token.
+    A blank status, a fault, a timeout or an unknown outcome leaves the fill recoverable."""
+    status = str(row.get("status") or "").strip().upper()
+    if str(row.get("event") or "") != "SEND_TERMINAL" or not status or not str(row.get("leader_fill_id") or "").strip():
+        return False
+    return not any(m in status for m in _NOT_FINAL_STATUS_TOKENS)
 
 
 class LiveCopyCore:
@@ -13165,6 +13190,7 @@ class LiveCopyCore:
         pruned attempt history is an ambiguity hold: SEND_OUTCOME_UNKNOWN, and the fill is not replayed. Exits and reduces are
         not recovered here: their ids are not durable by design."""
         self._intent_recovery_floor: Dict[str, int] = {}
+        self._ambiguous_fills: set = set()  # fills held for missing evidence: no entry point may send them
         attempts_ok = _attempt_evidence_readable(SEND_ATTEMPTS_CSV)
         attempt_rows = list(iter_audit_history(SEND_ATTEMPTS_CSV)) if attempts_ok else []
         attempted = {str(r.get("leader_fill_id") or "").strip() for r in attempt_rows}
@@ -13187,6 +13213,7 @@ class LiveCopyCore:
             if not w or ts <= 0:
                 continue
             if not attempts_ok or (pruned_possible and oldest_retained and ts < oldest_retained):
+                self._ambiguous_fills.add(fid)
                 append_csv(RECONCILIATION_CSV, RECONCILIATION_FIELDS, {
                     **{k: "" for k in RECONCILIATION_FIELDS}, "created_at": utc_now_iso(), "created_at_ms": utc_now_ms(),
                     "event": "SEND_OUTCOME_UNKNOWN", "status": "ATTEMPT_EVIDENCE_HOLD", "leader_wallet": w,
@@ -14182,6 +14209,10 @@ class LiveCopyCore:
         return any(v and str(v[0]) == fid for tid, v in list(getattr(self, "_inflight", {}).items()) if tid != me)
 
     def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
+        # Ambiguity gate: a fill whose attempt evidence is missing or unreadable is held for manual review on every entry point
+        # (leader poll, WebSocket, replay), never re-offered as unsent.
+        if fill.leader_fill_id in getattr(self, "_ambiguous_fills", set()):
+            return False, "ATTEMPT_EVIDENCE_HOLD", None
         stamp_fill(fill, "process_started_ms")
         # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
         if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
@@ -14649,6 +14680,7 @@ class LiveCopyCore:
                         self._append_send_terminal(fill, intent, status)
                     except Exception as exc:
                         log_error("append_send_terminal", exc)
+                        continue  # no terminal row on record: the entry stays held in memory and on disk
             with self._deferred_lock:
                 self.__dict__.get("_held_entries", {}).pop(intent_id, None)
             changed = True
