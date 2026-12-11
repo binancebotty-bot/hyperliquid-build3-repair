@@ -54,7 +54,7 @@ class LaterEntryAfter429(unittest.TestCase):
         gateway.audit = mock.Mock()
         gateway._pre_exchange_asset_safety = mock.Mock(return_value=(True, {}))
         gateway._format_limit_px = mock.Mock(return_value=10.0)
-        gateway._fetch_all_mids = mock.Mock(return_value={})
+        gateway._fetch_all_mids = mock.Mock(return_value={"BTC": 10.0})  # a real mid is needed: no accurate mid = no send (tolerance ruling, line 7292)
         gateway._already_resting_block = mock.Mock(return_value=None)
         gateway._place_order = mock.Mock(return_value={})
         gateway._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))

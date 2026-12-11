@@ -8221,6 +8221,22 @@ class SenderGateway:
             return None
         mids = self._fetch_all_mids()
         mid = fnum(mids.get(str(sdk_coin).upper()) or mids.get(str(intent.fill.coin).upper()), 0.0)
+        if mid <= 0:
+            # INVARIANT: Boss tolerance ruling 12-08 (line 7292): no accurate price = loud failure, never a guessed resting price.
+            # Coordinator 20261211 13:17Z: no order is placed at a guessed price; a Reconciliation alert is written instead.
+            self.audit.append_reconciliation(
+                "ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND",
+                leader_wallet=intent.fill.leader_wallet,
+                leader_fill_id=intent.fill.leader_fill_id,
+                intent_id=intent.intent_id,
+                coin=intent.fill.coin,
+                action="NO_SEND_NO_ACCURATE_MID",
+                reject_category="NO_ACCURATE_MID",
+                terminal_state="NO_ACCURATE_MID_NO_SEND",
+                engine_can_send=False,
+                notes=f"lifecycle={lifecycle}; no accurate mid for {sdk_coin}; not placed at a guessed price; initial_error={initial_error}",
+            )
+            return None
         better_or_equal = False
         if mid > 0:
             better_or_equal = mid <= leader_px if intent.copy_side == "BUY" else mid >= leader_px
