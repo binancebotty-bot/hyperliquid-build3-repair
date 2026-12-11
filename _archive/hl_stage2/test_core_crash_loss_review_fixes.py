@@ -49,9 +49,21 @@ class ExceptionAfterIntentWrite(unittest.TestCase):
         self.assertNotIn(("REPLAY_DEFERRED", "REPLAY_DEFERRED_PROCESS_EXCEPTION"), rows, "must not be deferred for re-offer")
         self.assertIn(fill.leader_fill_id, core.dedupe.processed)
         core.dedupe.flush_jsonl()
-        restarted = make_core(self.d, sent)
-        self.assertFalse(restarted.dedupe.accept_leader(fill.leader_fill_id), "after restart the intent owns the fill")
-        self.assertEqual(sent, [], "nothing sent")
+        # a pre-attempt exception is not made durable in the dedupe store (reviewer B); the decision is on disk as a
+        # SEND_TERMINAL row, which the real startup guard reads back: the fill is never resent
+        orig_recon = c.RECONCILIATION_CSV
+        c.RECONCILIATION_CSV = self.d / "reconciliation.csv"
+        try:
+            c.append_csv(c.RECONCILIATION_CSV, c.RECONCILIATION_FIELDS,
+                         {**{k: "" for k in c.RECONCILIATION_FIELDS}, "event": "SEND_TERMINAL",
+                          "status": "BLOCKED_SEND_EXCEPTION", "leader_fill_id": fill.leader_fill_id})
+            restarted = make_core(self.d, sent)
+            restarted._idem_accepted = set()
+            restarted._seed_idem_from_disk()
+            restarted._process_leader_fill_inner(fill, None, "")
+        finally:
+            c.RECONCILIATION_CSV = orig_recon
+        self.assertEqual(sent, [], "nothing sent: the terminal row blocks replay after restart")
 
 
 class ReleaseRules(unittest.TestCase):

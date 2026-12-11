@@ -126,9 +126,109 @@ class IntentOnlyRestartRecovery(unittest.TestCase):
         sent, _polled = self._run(with_attempt=True)
         self.assertEqual(sent, [], "a durable pending_send row keeps the send count at zero")
 
+class ReviewBRecovery(unittest.TestCase):
+    """Reviewer B: no durable record on a pre-attempt exception; a failed JSONL write keeps the cursor pinned; a SEND_TERMINAL row
+    excludes the restart recovery; a rotated attempt file still blocks replay. Real CSVs on disk throughout."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def _paths(self, c):
+        names = ("ORDER_INTENTS_CSV", "SEND_ATTEMPTS_CSV", "RECONCILIATION_CSV")
+        orig = {n: getattr(c, n) for n in names}
+        for n in names:
+            setattr(c, n, self.d / (n.lower() + ".csv"))
+        return orig
+
+    def _restore(self, c, orig):
+        for n, v in orig.items():
+            setattr(c, n, v)
+
+    def _intent(self, c, fid, ts):
+        row = {k: "" for k in c.ORDER_INTENT_FIELDS}
+        row.update({"intent_id": "i-" + fid, "leader_fill_id": fid, "leader_wallet": W, "coin": "BTC",
+                    "created_at_ms": str(ts + 2_000), "notes": "lifecycle=ADD"})
+        c.append_csv(c.ORDER_INTENTS_CSV, c.ORDER_INTENT_FIELDS, row)
+
+    def test_pre_attempt_exception_is_not_made_durable(self):
+        import HL_Live_Copy_Service_Core as c
+        orig = self._paths(c)
+        try:
+            fill = R.fill_for("pre-attempt-exc", "BUY", "Open Long", "4")
+            sent = []
+            core = self._cursor_ready(R.make_core(self.d, sent))
+            class Raising:
+                def resting_entries_against(self, _f): return []
+                def cancel_resting_entries_against(self, _f): return []
+                def send_if_allowed(self, intent, _r): raise ValueError("pre-wire failure before any attempt row")
+            core.sender = Raising()
+            core._process_leader_fill_inner(fill, None, "")
+            core.dedupe.flush_jsonl()
+            jsonl = self.d / c.DEDUPE_IDS_JSONL_NAME
+            text = jsonl.read_text(encoding="utf-8") if jsonl.exists() else ""
+            self.assertNotIn("pre-attempt-exc", text, "a pre-attempt exception must not make the fill id durable")
+        finally:
+            self._restore(c, orig)
+
+    def test_failed_jsonl_write_keeps_cursor_pinned(self):
+        import HL_Live_Copy_Service_Core as c
+        orig = self._paths(c)
+        try:
+            fill = R.fill_for("failed-write", "BUY", "Open Long", "4")
+            sent = []
+            core = self._cursor_ready(R.make_core(self.d, sent))
+            (self.d / c.DEDUPE_IDS_JSONL_NAME).mkdir()  # injected disk failure: the JSONL append cannot open
+            core._process_leader_fill_inner(fill, None, "")  # BLOCKED send, decision taken in memory
+            core.dedupe.flush_jsonl()
+            self.assertLessEqual(core.leader_cursor_next(W, fill.timestamp_ms + 60_000), fill.timestamp_ms,
+                                 "no durable acknowledgement: the cursor stays pinned at the fill")
+        finally:
+            self._restore(c, orig)
+
+    def test_terminal_row_excludes_restart_recovery(self):
+        import HL_Live_Copy_Service_Core as c
+        orig = self._paths(c)
+        try:
+            now = c.utc_now_ms(); T = now - 60_000
+            fid = "blocked-then-restart"
+            self._intent(c, fid, T)
+            row = {k: "" for k in c.RECONCILIATION_FIELDS}
+            row.update({"event": "SEND_TERMINAL", "status": "BLOCKED_TEST", "leader_fill_id": fid, "leader_wallet": W,
+                        "created_at_ms": str(T + 3_000)})
+            c.append_csv(c.RECONCILIATION_CSV, c.RECONCILIATION_FIELDS, row)  # the decision is on record: no replay
+            sent = []
+            restarted = self._cursor_ready(R.make_core(self.d, sent))
+            restarted._seed_idem_from_disk()
+            restarted._seed_intent_recovery_from_disk()
+            fill = c.LeaderFill(fid, W, "BTC", "BUY", 100.0, 6.0, T, "TEST", 0, {"startPosition": "4", "dir": "Open Long"})
+            restarted._process_leader_fill_inner(fill, None, "")
+            self.assertEqual(sent, [], "a fill with a terminal row is never replayed")
+        finally:
+            self._restore(c, orig)
+
+    def test_rotated_attempt_file_blocks_replay(self):
+        import HL_Live_Copy_Service_Core as c
+        orig = self._paths(c)
+        try:
+            fill = R.fill_for("rotated-attempt", "BUY", "Open Long", "4")
+            row = {k: "" for k in c.SEND_ATTEMPT_FIELDS}
+            row.update({"attempt_id": "att-r", "leader_fill_id": fill.leader_fill_id, "terminal_state": "PENDING_SEND"})
+            c.append_csv(c.SEND_ATTEMPTS_CSV, c.SEND_ATTEMPT_FIELDS, row)
+            c._rotate_audit_file(c.SEND_ATTEMPTS_CSV)  # the attempt now lives in a rotated copy
+            sent = []
+            restarted = self._cursor_ready(R.make_core(self.d, sent))
+            restarted._idem_accepted = set()
+            restarted._seed_idem_from_disk()
+            restarted._process_leader_fill_inner(fill, None, "")
+            self.assertEqual(sent, [], "an attempt in a rotated file still blocks replay")
+        finally:
+            self._restore(c, orig)
+
+    _cursor_ready = PollCursorReoffer._cursor_ready
+
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(k) for k in (PollCursorReoffer, PendingSendOnDisk, IntentOnlyRestartRecovery)])
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(k) for k in (PollCursorReoffer, PendingSendOnDisk, IntentOnlyRestartRecovery, ReviewBRecovery)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print(f"TOTAL={result.testsRun} FAILED={len(result.failures)+len(result.errors)}")
     raise SystemExit(not result.wasSuccessful())

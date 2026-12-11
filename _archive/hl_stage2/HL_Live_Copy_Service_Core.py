@@ -4250,8 +4250,7 @@ class DedupeStore:
             if fill_id not in self._unpersisted_leader:
                 return
             self._unpersisted_leader.discard(fill_id)
-            self._undecided.pop(fill_id, None)
-            self._recent_leader.append(fill_id)
+            self._recent_leader.append(fill_id)  # the pin is released by flush_jsonl once the write is durable
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
 
@@ -4368,6 +4367,9 @@ class DedupeStore:
                     f.write(json.dumps({"type": "copy", "id": fid}) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            with self._lock:  # durable now: these decisions no longer pin the saved poll cursor
+                for fid in new_leader:
+                    self._undecided.pop(fid, None)
         except Exception as exc:
             # a failed append must NEVER lose the batch: re-queue it (in order, ahead of anything
             # appended meanwhile) so the next flush retries, and surface a health counter.
@@ -13128,11 +13130,14 @@ class LiveCopyCore:
         the restart range for its wallet starts before it, whatever the persisted cursor says. Exits/reduces are not
         recovered here: their ids are not durable by design (they are re-offered per session)."""
         self._intent_recovery_floor: Dict[str, int] = {}
-        attempted = {str(r.get("leader_fill_id") or "").strip() for r in iter_csv_rows(SEND_ATTEMPTS_CSV)}
+        attempted = {str(r.get("leader_fill_id") or "").strip() for r in iter_audit_history(SEND_ATTEMPTS_CSV)}
+        # a recorded send decision (SEND_TERMINAL row) means nothing is owed: a blocked or refused fill is never replayed
+        decided = {str(r.get("leader_fill_id") or "").strip() for r in iter_audit_history(RECONCILIATION_CSV)
+                   if str(r.get("event") or "") == "SEND_TERMINAL"}
         for r in iter_audit_history(ORDER_INTENTS_CSV):
             fid = str(r.get("leader_fill_id") or "").strip()
             note = str(r.get("notes") or "")
-            if not fid or fid in self.dedupe.processed or fid in attempted:
+            if not fid or fid in self.dedupe.processed or fid in attempted or fid in decided:
                 continue
             if "lifecycle=EXIT" in note or "lifecycle=REDUCE" in note:
                 continue
@@ -13153,7 +13158,7 @@ class LiveCopyCore:
 
     def _seed_idem_from_disk(self) -> None:
         """Startup seed of the pre-send guard from the durable record: every send attempt row (any outcome) blocks a replay."""
-        for _irow in iter_csv_rows(SEND_ATTEMPTS_CSV):
+        for _irow in iter_audit_history(SEND_ATTEMPTS_CSV):  # current and rotated attempt files alike
             _fid = str(_irow.get("leader_fill_id") or "").strip()
             if _fid:
                 self._idem_accepted.add(_fid)
@@ -13162,6 +13167,16 @@ class LiveCopyCore:
             if "merged_leader_fills=" in _note:
                 _ids = _note.split("merged_leader_fills=", 1)[1].split(";", 1)[0].split(":", 1)[-1]
                 self._idem_accepted.update(i for i in _ids.split(",") if i)
+        # a fill with a recorded send decision is not replayed at restart; exits/reduces are excluded (re-offered by design)
+        _exit_ids = set()
+        for _irow in iter_audit_history(ORDER_INTENTS_CSV):
+            _note = str(_irow.get("notes") or "")
+            if "lifecycle=EXIT" in _note or "lifecycle=REDUCE" in _note:
+                _exit_ids.add(str(_irow.get("leader_fill_id") or "").strip())
+        for _rrow in iter_audit_history(RECONCILIATION_CSV):
+            _fid = str(_rrow.get("leader_fill_id") or "").strip()
+            if str(_rrow.get("event") or "") == "SEND_TERMINAL" and _fid and _fid not in _exit_ids:
+                self._idem_accepted.add(_fid)
 
     def __init__(self, source_csv: Optional[Path] = None):
         ensure_dirs()
@@ -14272,6 +14287,7 @@ class LiveCopyCore:
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
         result = (False, "NO_INTENTS", None)
+        _send_raised = False
         for intent in intents:  # send in build order: a flip's close is sent before its replacement entry, never behind it
             if _wallet_admission_holds_intent(admission, intent):
                 self._hold_wallet_admission(fill, admission)
@@ -14299,6 +14315,7 @@ class LiveCopyCore:
                 sent, send_status = self.sender.send_if_allowed(intent, entry_block_reason)
             except Exception as exc:  # run 6f: allowed intents with no send row. Every allowed intent ends in a terminal row.
                 log_error("send_if_allowed", exc)
+                _send_raised = True
                 _tstate, _tcat = _send_exception_state(exc)
                 try:
                     self.audit.append_reconciliation(
@@ -14328,8 +14345,9 @@ class LiveCopyCore:
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
-        self.dedupe.persist_leader(fill.leader_fill_id)  # every intent has its send decision (or attempt) on record: durable now
-        self.dedupe.flush_jsonl()  # fsync before the function returns, not at cycle end
+        if not _send_raised:  # the decision is on record: persist, and let the flush release the cursor pin once durable
+            self.dedupe.persist_leader(fill.leader_fill_id)
+            self.dedupe.flush_jsonl()
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")
