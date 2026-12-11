@@ -295,7 +295,14 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
     intents from ORDER_INTENTS_CSV on start (intents_by_id is filled only in-process), so the intent is supplied to the
     restarted Core here; that gap is the reason this test is red."""
     def setUp(self):
-        _fresh_state()
+        # The crash witness requires a genuinely empty ledger and fresh audit/claim history.
+        # Keep the same scratch scope for the initial Core and both simulated restarts.
+        audit_root = c.AUDIT_DIR
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        audit_paths = {name: scratch / value.relative_to(audit_root)
+                       for name, value in vars(c).items()
+                       if isinstance(value, Path) and value.is_relative_to(audit_root)}
+        self.enterContext(mock.patch.multiple(c, **audit_paths))
 
     def test_crash_before_checkpoint_does_not_swallow_first_own_fill(self):
         real_write = c.atomic_write_json
