@@ -1742,7 +1742,12 @@ def _live_audit_summary_full() -> Dict[str, Any]:
         "net_pnl_reason": pnl_tally.get("reason", ""),
         "net_pnl_partial": bool(pnl_tally.get("partial")),
         "open_positions": len(open_positions_now) if isinstance(open_positions_now, list) else None,
+        # INVARIANT: backlog item 1 (exchange open orders shown; UI-side read only), coordinator 20261211 12:26Z
         "resting_orders": live_top_status.get("resting_entry_limits"),
+        "exchange_open_orders": (
+            len(exchange_snapshot.get("exchange_open_orders") or [])
+            if exchange_snapshot.get("available") and not exchange_snapshot.get("exchange_open_orders_unread") else None
+        ),
         "effective_real_orders_enabled": live_top_status.get("effective_real_orders_enabled"),
     }
     import sys
@@ -2776,6 +2781,65 @@ def merge_asset_positions(raw: Any, dex_raws: List[Any]) -> Dict[str, Any]:
     return merged
 
 
+# INVARIANT: backlog item 1 (UI shows exchange open orders; UI-side read only, no send-path or core write), coordinator 20261211 12:26Z
+DEX_OPEN_ORDERS_FETCHER = None  # test seam: fn(account, dex) -> openOrders rows for that DEX
+OPEN_ORDERS_DEFAULT_FETCHER = None  # test seam: fn(account) -> openOrders rows for the default perps
+
+
+def _fetch_open_orders_raw(account: str, dex: str) -> List[Dict[str, Any]]:
+    if DEX_OPEN_ORDERS_FETCHER is not None:
+        return list(DEX_OPEN_ORDERS_FETCHER(account, dex))
+    body: Dict[str, Any] = {"type": "openOrders", "user": account}
+    if dex:
+        body["dex"] = dex
+    req = urllib.request.Request(
+        FOLLOWER_INFO_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        rows = json.loads(resp.read().decode("utf-8"))
+    return rows if isinstance(rows, list) else []
+
+
+def _fetch_all_open_orders(account: str) -> List[Dict[str, Any]]:
+    """Every open order on the exchange: default perps plus each perp DEX. Read-only; raises on a failed read."""
+    if OPEN_ORDERS_DEFAULT_FETCHER is not None:
+        rows = list(OPEN_ORDERS_DEFAULT_FETCHER(account))
+    else:
+        rows = _fetch_open_orders_raw(account, "")
+    for dex in _follower_perp_dex_names():
+        rows.extend(_fetch_open_orders_raw(account, dex))
+    return rows
+
+
+def _engine_order_ids() -> set:
+    """Exchange order ids the engine already recorded in its send-attempt rows (existing data; nothing is written)."""
+    ids: set = set()
+    try:
+        with SEND_ATTEMPTS_CSV.open("r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                oid = _row_exchange_order_id(row)
+                if oid:
+                    ids.add(str(oid))
+    except OSError:
+        pass
+    return ids
+
+
+def classify_open_orders(rows: List[Dict[str, Any]], engine_ids: set) -> List[Dict[str, Any]]:
+    """Every exchange open order, labelled 'engine' only when an engine-recorded id matches; otherwise
+    'exchange (not engine-tracked)'. Nothing is cancelled or changed."""
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        oid = str(r.get("oid") or "")
+        owner = "engine" if oid and oid in engine_ids else "exchange (not engine-tracked)"
+        out.append({"oid": oid, "coin": str(r.get("coin") or ""), "side": str(r.get("side") or ""),
+                    "limit_px": str(r.get("limitPx") or ""), "size": str(r.get("sz") or ""), "owner": owner})
+    return out
+
+
 def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any]:
     cached = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
     now_ms = int(time.time() * 1000)
@@ -2819,6 +2883,13 @@ def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any
             dex_raws = []
             dex_unread = type(exc).__name__ or "DEX_READ_FAILED"
         raw = merge_asset_positions(raw, dex_raws)
+        # INVARIANT: backlog item 1 (exchange open orders shown; UI-side read only), coordinator 20261211 12:26Z
+        orders_unread = ""
+        all_open_orders: List[Dict[str, Any]] = []
+        try:
+            all_open_orders = _fetch_all_open_orders(account)
+        except Exception as exc:  # the order count is flagged unread, never silently short
+            orders_unread = type(exc).__name__ or "OPEN_ORDERS_READ_FAILED"
         spot_raw: Dict[str, Any] = {}
         spot_parse_status = "NOT_FETCHED"
         try:
@@ -2977,8 +3048,11 @@ def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any
             "realized_fill_points": realized_snapshot.get("realized_fill_points", []),
             "realized_fills_paging": realized_snapshot.get("realized_fills_paging", {}),
             "pnl_tally_inputs": realized_snapshot.get("pnl_tally_inputs", {"available": False, "reason": realized_snapshot.get("reason", "")}),
+            # INVARIANT: backlog item 1 (exchange open orders shown; UI-side read only), coordinator 20261211 12:26Z
             "open_positions": positions,
             "dex_positions_unread": dex_unread,
+            "exchange_open_orders": classify_open_orders(all_open_orders, _engine_order_ids()) if not orders_unread else [],
+            "exchange_open_orders_unread": orders_unread,
             "open_positions_count": len(positions),
             "open_position_count": len(positions),
             "positions_by_coin": position_map,
