@@ -553,7 +553,8 @@ def _chain_sorted(group: List["LeaderFill"]) -> List["LeaderFill"]:
     return out
 
 
-def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optional[Any] = None) -> Tuple[List["LeaderFill"], List[Tuple["LeaderFill", str]]]:
+def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optional[Any] = None,
+                        pre_enable: Optional[Any] = None) -> Tuple[List["LeaderFill"], List[Tuple["LeaderFill", str]]]:
     """Catch-up after a long gap (engine off for hours or days): a leader's stale fills in one coin are copied as the
     NET change they made, not one by one. A run is consecutive stale POLL fills whose startPosition chain is unbroken
     (each starts where the last ended) and that never crosses zero; the run ends at a fill that ends flat. The run becomes
@@ -565,13 +566,15 @@ def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optiona
         return list(fills), []
     age_ms = max(0, int(fnum(os.getenv("HL_LIVE_CATCHUP_COLLAPSE_AGE_MS"), 600000)))
     keep: List["LeaderFill"] = []
-    groups: Dict[Tuple[str, str], List["LeaderFill"]] = {}
+    groups: Dict[Tuple[str, str, bool], List["LeaderFill"]] = {}
     for f in fills:
         if (f.source != "POLL" or now_ms - int(fnum(f.timestamp_ms, 0)) <= age_ms
                 or (f.raw or {}).get("startPosition") in (None, "") or (handled is not None and handled(f))):
             keep.append(f)
         else:
-            groups.setdefault((normalise_wallet(f.leader_wallet), canonical_coin_key(f.coin)), []).append(f)
+            # Pre-enable history must not contribute quantity to a post-enable copy.
+            side_of_enable = bool(pre_enable(f.leader_wallet, f.timestamp_ms)) if pre_enable is not None else False
+            groups.setdefault((normalise_wallet(f.leader_wallet), canonical_coin_key(f.coin), side_of_enable), []).append(f)
     zero_rows: List[Tuple["LeaderFill", str]] = []
     out: List["LeaderFill"] = list(keep)
 
@@ -600,7 +603,7 @@ def collapse_stale_runs(fills: List["LeaderFill"], now_ms: int, handled: Optiona
         raw["catchup_net_start"], raw["catchup_net_end"] = first[1], last[2]
         out.append(LeaderFill(leader_fill_id=first[0].leader_fill_id, leader_wallet=first[0].leader_wallet, coin=first[0].coin,
                               side=side, price=px, size=abs(delta), timestamp_ms=last[0].timestamp_ms, source=first[0].source,
-                              ws_received_ms=0, raw=raw))
+                              ws_received_ms=0, raw=raw, enable_members=tuple(asdict(f) for f, _s, _e in run)))
 
     for group in groups.values():
         run: List[Tuple["LeaderFill", float, float]] = []
@@ -3517,6 +3520,7 @@ class LeaderFill:
     source: str  # WS_CAPTURED / REBUILD / POLL / TEST
     ws_received_ms: int = 0
     raw: Dict[str, Any] = field(default_factory=dict)
+    enable_members: Tuple[Dict[str, Any], ...] = ()  # exact constituents if the enable cut splits this aggregate
 
     def __post_init__(self) -> None:
         learn_follower_dex(self.coin)  # every market a leader trades joins the follower DEX scope
@@ -3559,7 +3563,8 @@ def merge_leader_fills(fills: List["LeaderFill"]) -> "LeaderFill":
     received = [f.ws_received_ms for f in fills if f.ws_received_ms]
     return LeaderFill(leader_fill_id=first.leader_fill_id, leader_wallet=first.leader_wallet, coin=first.coin,
                       side=first.side, price=px, size=size, timestamp_ms=last.timestamp_ms, source=first.source,
-                      ws_received_ms=min(received) if received else 0, raw=raw)
+                      ws_received_ms=min(received) if received else 0, raw=raw,
+                      enable_members=tuple(asdict(f) for f in fills))
 
 
 @dataclass
@@ -4242,6 +4247,15 @@ class DedupeStore:
         with self._lock:
             ms = self.wallet_enabled_ms.get(normalise_wallet(wallet), 0) or self.live_start_ms  # enabled_at takes precedence; engine start is the fallback
         return ms > 0 and int(fnum(ts_ms, 0)) < ms
+
+    def snapshot_pre_enable(self):
+        with self._lock:
+            cutoffs = dict(self.wallet_enabled_ms)
+            fallback = self.live_start_ms
+        def pre_enable_at_snapshot(wallet: Any, ts_ms: Any) -> bool:
+            ms = cutoffs.get(normalise_wallet(wallet), 0) or fallback
+            return ms > 0 and int(fnum(ts_ms, 0)) < ms
+        return pre_enable_at_snapshot
 
     def set_enable_times(self, times: Dict[str, int]) -> None:
         """Explicit per-wallet enable times from the wallet config (enabled_at_ms). The config is the durable record, so
@@ -13502,11 +13516,14 @@ class LiveCopyCore:
         max_order = self.cfg.max_order_notional()
         # room for the follower price and slippage, which the order cap is checked at
         room = max_order / (1.0 + self.cfg.marketable_bps() / 10000.0) * 0.95 if max_order > 0 else 0.0
+        pre_enable = self.dedupe.snapshot_pre_enable()
         for f in fresh:
             runs = groups.setdefault((f.leader_wallet, canonical_coin_key(f.coin)), [])
             proportional = self.cfg.copy_mode(f.leader_wallet) != "fixed"
             add = self.intent_builder._copy_notional(f.leader_wallet, f) if room > 0 else 0.0
-            if (runs and mergeable_fills(runs[-1][-1], f, proportional)
+            same_enable_side = bool(runs) and (pre_enable(runs[-1][-1].leader_wallet, runs[-1][-1].timestamp_ms)
+                                               == pre_enable(f.leader_wallet, f.timestamp_ms))
+            if (runs and same_enable_side and mergeable_fills(runs[-1][-1], f, proportional)
                     and (room <= 0 or run_notional.get(id(runs[-1]), 0.0) + add <= room)):
                 runs[-1].append(f)
                 run_notional[id(runs[-1])] = run_notional.get(id(runs[-1]), 0.0) + add
@@ -14202,22 +14219,55 @@ class LiveCopyCore:
         me = threading.get_ident()  # this thread's own entry is the fill being processed, not a duplicate of it
         return any(v and str(v[0]) == fid for tid, v in list(getattr(self, "_inflight", {}).items()) if tid != me)
 
-    def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
-        stamp_fill(fill, "process_started_ms")
+    def _enable_boundary_disposition(self, fill: LeaderFill, summary: Optional[CycleSummary],
+                                     entry_block_reason: str) -> Optional[Tuple[bool, str, Optional[Intent]]]:
+        # An enable refresh can split an already planned aggregate. Re-evaluate actual constituents under one cutoff
+        # before the aggregate can take either the silent-history or live side-effect path.
+        pre_enable = self.dedupe.pre_enable
+        if fill.enable_members:
+            pre_enable = self.dedupe.snapshot_pre_enable()
+            stack = list(reversed(fill.enable_members))
+            members = []
+            while stack:
+                rec = stack.pop()
+                nested = rec.get("enable_members") or ()
+                if nested:
+                    stack.extend(reversed(nested))
+                else:
+                    members.append(rec)
+            sides = {pre_enable(rec["leader_wallet"], rec["timestamp_ms"]) for rec in members}
+            if len(sides) > 1:
+                for rec in members:
+                    self._process_leader_fill(LeaderFill(**rec), summary, entry_block_reason)
+                return False, "ENABLE_BOUNDARY_REPLANNED", None
         # Pre-enable history is silent before any admission hold or stale check: cursor only, no rows.
-        if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+        if pre_enable(fill.leader_wallet, fill.timestamp_ms):
             self.dedupe.processed.add(fill.leader_fill_id)  # pre-enable history: cursor only, no rows
             return False, "PRE_START_HISTORY_SILENT", None
+        return None
+
+    def _process_leader_fill_inner(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
+        stamp_fill(fill, "process_started_ms")
+        disposition = self._enable_boundary_disposition(fill, summary, entry_block_reason)
+        if disposition is not None:
+            return disposition
         if self._hold_legacy_identity(fill):
             return False, "LEGACY_LEADER_ID_REVIEW_REQUIRED", None
         admission = self.cfg.wallet_admission(fill.leader_wallet)
-        self._admission_hold_logged.discard(self._guard_key(fill))
+        admission_lifecycle = ""
         if admission:
             try:
                 admission_lifecycle, _ = self.ledger.classify_leader_side_for_wallet(
                     fill.leader_wallet, fill.coin, fill.side)
             except Exception:
-                admission_lifecycle = ""
+                pass
+        # Linearize enable classification after the read-only admission lookups, before a cancel, custody hold or
+        # idempotency latch can consume the aggregate. Do not hold the cutoff lock over any of those actions.
+        disposition = self._enable_boundary_disposition(fill, summary, entry_block_reason)
+        if disposition is not None:
+            return disposition
+        self._admission_hold_logged.discard(self._guard_key(fill))
+        if admission:
             if admission_lifecycle not in {"EXIT", "REDUCE"}:
                 # 10 Dec: a leader close or reduce withdraws this leader's resting entries, and owns any fill they took,
                 # BEFORE it is classified (the rule the admission gate used to skip). Only then is a still-entry held.
@@ -15604,7 +15654,7 @@ class LiveCopyCore:
             summary.leader_fills_seen = len(fills)
             # A quarantined fill is durably recoverable by exact identity; it cannot pin subsequent pages.
             fills = self._distinct_execution_fills(f for f in fills if not self._hold_legacy_identity(f))
-            fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled)
+            fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled, self.dedupe.snapshot_pre_enable())
             for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
                 if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
                     self.dedupe.processed.add(_zf.leader_fill_id)  # pre-enable history: cursor only, no rows
