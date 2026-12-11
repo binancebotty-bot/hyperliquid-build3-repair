@@ -4183,6 +4183,8 @@ class DedupeStore:
         # confirmed in memory but NOT yet durable: the durable record waits for the send decision (persist_leader), so a crash
         # in the intent-only window leaves no id on disk and restart offers the fill again: provably unsent, exactly one order
         self._unpersisted_leader: set = set()
+        # accepted but not yet durably decided: fill id -> (leader wallet, fill time). The saved poll cursor never moves past it.
+        self._undecided: Dict[str, Tuple[str, int]] = {}
         self._pending_copy: set = set()
         # insertion-order recency windows: the JSON tail must keep the MOST RECENT ids, and an
         # exchange fill id does not sort by time, so sorted()[-N:] was an arbitrary subset
@@ -4208,13 +4210,21 @@ class DedupeStore:
         with self._lock:
             self.wallet_enabled_ms = {normalise_wallet(w): int(v) for w, v in times.items() if int(fnum(v, 0)) > 0}
 
-    def accept_leader(self, fill_id: str) -> bool:
+    def accept_leader(self, fill_id: str, wallet: str = "", ts_ms: int = 0) -> bool:
         with self._lock:
             if fill_id in self.processed:
                 return False
             self.processed.add(fill_id)
             self._pending_leader.add(fill_id)
+            if wallet and int(ts_ms or 0) > 0:
+                self._undecided[fill_id] = (str(wallet).lower(), int(ts_ms))
             return True
+
+    def undecided_floor(self, wallet: str) -> int:
+        """Oldest fill time of this leader that is accepted but not yet durably decided; 0 when none."""
+        w = str(wallet).lower()
+        with self._lock:
+            return min((ts for (pw, ts) in self._undecided.values() if pw == w), default=0)
 
     def confirm_leader(self, fill_id: str, durable: bool = True) -> None:
         """The fill's order intent is durably on record: now (and only now) the id is persisted. durable=False confirms in
@@ -4227,6 +4237,7 @@ class DedupeStore:
             if not durable:
                 self._unpersisted_leader.add(fill_id)
                 return
+            self._undecided.pop(fill_id, None)
             self._recent_leader.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
@@ -4237,6 +4248,7 @@ class DedupeStore:
             if fill_id not in self._unpersisted_leader:
                 return
             self._unpersisted_leader.discard(fill_id)
+            self._undecided.pop(fill_id, None)
             self._recent_leader.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
@@ -4248,6 +4260,7 @@ class DedupeStore:
                 return
             self.processed.discard(fill_id)
             self._pending_leader.discard(fill_id)
+            self._undecided.pop(fill_id, None)
             try:
                 self._jsonl_new_leader.remove(fill_id)
             except ValueError:
@@ -13107,6 +13120,18 @@ def load_existing_intents() -> Dict[str, Intent]:
 
 
 class LiveCopyCore:
+    def _seed_idem_from_disk(self) -> None:
+        """Startup seed of the pre-send guard from the durable record: every send attempt row (any outcome) blocks a replay."""
+        for _irow in iter_csv_rows(SEND_ATTEMPTS_CSV):
+            _fid = str(_irow.get("leader_fill_id") or "").strip()
+            if _fid:
+                self._idem_accepted.add(_fid)
+        for _irow in iter_audit_history(ORDER_INTENTS_CSV):  # fills merged into one copy are handled by it (run 4)
+            _note = str(_irow.get("notes") or "")
+            if "merged_leader_fills=" in _note:
+                _ids = _note.split("merged_leader_fills=", 1)[1].split(";", 1)[0].split(":", 1)[-1]
+                self._idem_accepted.update(i for i in _ids.split(",") if i)
+
     def __init__(self, source_csv: Optional[Path] = None):
         ensure_dirs()
         self.cfg = ConfigManager()
@@ -13144,15 +13169,7 @@ class LiveCopyCore:
         self._idem_lock = threading.Lock()
         self._idem_accepted: set[str] = set()
         self._idem_duplicate_audited: set[str] = set()
-        for _irow in iter_csv_rows(SEND_ATTEMPTS_CSV):
-            _fid = str(_irow.get("leader_fill_id") or "").strip()
-            if _fid:
-                self._idem_accepted.add(_fid)
-        for _irow in iter_audit_history(ORDER_INTENTS_CSV):  # fills merged into one copy are handled by it (run 4)
-            _note = str(_irow.get("notes") or "")
-            if "merged_leader_fills=" in _note:
-                _ids = _note.split("merged_leader_fills=", 1)[1].split(";", 1)[0].split(":", 1)[-1]
-                self._idem_accepted.update(i for i in _ids.split(",") if i)
+        self._seed_idem_from_disk()
         self._hot_stop_event = threading.Event()
         self._coin_locks: Dict[str, "threading.Lock"] = {}
         self._coin_locks_guard = threading.Lock()
@@ -13458,6 +13475,9 @@ class LiveCopyCore:
         w = str(wallet).lower()
         with self._queued_lock:
             floor = min((ts for (pw, ts) in self._pending_ts.values() if pw == w and ts > 0), default=0)
+        _undecided = self.dedupe.undecided_floor(w)  # accepted, send decision not yet durable: survives a crash only via a re-read
+        if _undecided:
+            floor = min(floor, _undecided) if floor else _undecided
         with self._deferred_lock:  # a fill held for unreadable truth lives only in memory too
             held = [int(fnum(f.timestamp_ms, 0)) for (f, _at) in self._deferred.values() if str(f.leader_wallet).lower() == w]
         held = [t for t in held if t > 0]
@@ -13954,7 +13974,7 @@ class LiveCopyCore:
             for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
                 self.dedupe.accept_leader(sid)
                 self.dedupe.confirm_leader(sid)
-        newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id) or newly_accepted
+        newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id, fill.leader_wallet, fill.timestamp_ms) or newly_accepted
         if newly_accepted:
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_wallet=fill.leader_wallet,
@@ -14014,8 +14034,6 @@ class LiveCopyCore:
         _max = _defer_max_sec()
         within = _max == 0 or (_max > 0 and now - first <= int(_max * 1000))
         past_send = key in self._past_send_keys
-        if past_send:
-            self.dedupe.persist_leader(fill.leader_fill_id)  # an attempt may be on the wire: its id is durable, never re-offered
         if not past_send and within:  # nothing reached the exchange yet: hold it and offer it again
             with self._idem_lock:
                 self._idem_accepted.discard(key)  # the head only; merged siblings stay marked and ride with it
@@ -14175,7 +14193,7 @@ class LiveCopyCore:
                 # Always re-attempt exits across session restarts. Track in processed so the
                 # fill isn't endlessly retried — one attempt per session is enough.
                 self.dedupe.processed.add(fill.leader_fill_id)
-            elif not self.dedupe.accept_leader(fill.leader_fill_id):
+            elif not self.dedupe.accept_leader(fill.leader_fill_id, fill.leader_wallet, fill.timestamp_ms):
                 if summary is not None:
                     summary.leader_fills_deduped += 1
                 if guard_key not in self._idem_duplicate_audited:  # a fill that stops here leaves a row (once)
@@ -14279,6 +14297,7 @@ class LiveCopyCore:
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
         self.dedupe.persist_leader(fill.leader_fill_id)  # every intent has its send decision (or attempt) on record: durable now
+        self.dedupe.flush_jsonl()  # fsync before the function returns, not at cycle end
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")

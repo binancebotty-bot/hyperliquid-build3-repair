@@ -188,9 +188,11 @@ class ProportionalReductionRegression(unittest.TestCase):
         class Dedupe:
             live_start_ms = 0
             processed = set()
-            def accept_leader(self, _fid): return True
+            def accept_leader(self, _fid, _w="", _ts=0): return True
             def confirm_leader(self, _fid, durable=True): pass
             def persist_leader(self, _fid): pass
+            def undecided_floor(self, _w): return 0
+            def flush_jsonl(self): pass
             def pre_enable(self, _w, _ts): return False
         class Sender:
             def resting_entries_against(self, _fill): return []
