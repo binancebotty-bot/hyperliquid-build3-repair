@@ -243,6 +243,24 @@ class HeldEntryRestartTest(unittest.TestCase):
             self.assertEqual(restored_intent, intent)
             self.assertEqual(started, [1], "the restored entry needs the scheduler thread running")
 
+    def test_nested_enable_members_round_trip_through_held_entry_json(self):
+        from dataclasses import asdict, replace
+
+        core, fill, intent = self._objects()
+        child = replace(fill, leader_fill_id="child-1", raw={"flag": True, "broker": [1, 2]})
+        other = replace(fill, leader_fill_id="child-2", timestamp_ms=11,
+                        raw={"_ordinary_evidence_conflict": False})
+        nested = replace(fill, leader_fill_id="nested", enable_members=(asdict(child),))
+        aggregate = replace(fill, enable_members=(asdict(nested), asdict(other)))
+        aggregate_intent = replace(intent, fill=aggregate)
+        record = json.loads(json.dumps(core._held_entry_record(aggregate, aggregate_intent, "held")))
+        restored, restored_intent, reason = core._held_entry_from_record(record)
+        self.assertEqual(restored, aggregate)
+        self.assertEqual(restored_intent, aggregate_intent)
+        self.assertEqual(reason, "held")
+        self.assertEqual(restored.enable_members[0]["enable_members"][0]["raw"],
+                         {"flag": True, "broker": [1, 2]})
+
     def test_restored_entry_is_sent_once_and_the_file_clears(self):
         core, fill, intent = self._objects()
         with tempfile.TemporaryDirectory() as d:
