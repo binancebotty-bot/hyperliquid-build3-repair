@@ -4188,6 +4188,7 @@ class DedupeStore:
         self.live_start_ms: int = int(fnum(state.get("live_start_ms"), 0))
         self.wallet_enabled_ms: Dict[str, int] = {}  # explicit operator enable times from config (set_enable_times), not persisted here
         self._lock = threading.RLock()  # the copy thread, send workers and the cycle's state write share these sets
+        self._jsonl_flush_gate = threading.Lock()
         self._state_dir = Path(state_dir) if state_dir else None
         self._legacy_quarantine_dir = self._state_dir / "legacy_leader_execution_quarantine" if self._state_dir else None
         self._legacy_quarantined: set[str] = set()
@@ -4374,17 +4375,25 @@ class DedupeStore:
 
         }
 
-    def flush_jsonl(self) -> None:
-        """Flush pending new ids to the append-only JSONL file."""
+    def flush_jsonl(self) -> bool:
+        """Return false if persistence fails or a concurrent flush is still in flight."""
+        if not self._jsonl_flush_gate.acquire(blocking=False):
+            return False
+        try:
+            return self._flush_jsonl_once()
+        finally:
+            self._jsonl_flush_gate.release()
+
+    def _flush_jsonl_once(self) -> bool:
         if not self._state_dir:
-            return
+            return True
         with self._lock:
             new_leader = self._jsonl_new_leader
             new_copy = self._jsonl_new_copy
             self._jsonl_new_leader = []
             self._jsonl_new_copy = []
         if not new_leader and not new_copy:
-            return
+            return True
         jsonl_path = self._state_dir / DEDUPE_IDS_JSONL_NAME
         try:
             with jsonl_path.open("a", encoding="utf-8") as f:
@@ -4403,9 +4412,10 @@ class DedupeStore:
             with self._lock:
                 self._jsonl_new_leader[:0] = new_leader
                 self._jsonl_new_copy[:0] = new_copy
-            return
+            return False
         self._jsonl_lines += len(new_leader) + len(new_copy)
         self._maybe_compact_jsonl(jsonl_path, new_leader, new_copy)
+        return True
 
     def _jsonl_line_count(self, jsonl_path: Path) -> int:
         try:
@@ -13176,7 +13186,8 @@ class ServiceStateWriter:
             _last_leader_poll_status = str(_existing_rt.get("last_leader_poll_status") or "")
             _last_leader_poll_status_ms = int(fnum(_existing_rt.get("last_leader_poll_status_ms"), 0))
             _last_leader_poll_cursor_ms = _existing_rt.get("last_leader_poll_cursor_ms") if isinstance(_existing_rt.get("last_leader_poll_cursor_ms"), dict) else {}
-        dedupe.flush_jsonl()  # persist full sets to append-only JSONL before writing bounded JSON
+        if not dedupe.flush_jsonl():
+            raise OSError("dedupe JSONL flush unconfirmed; runtime checkpoint skipped")
         core_state = {
             "created_at": payload.get("created_at"),
             "created_at_ms": payload.get("created_at_ms"),
