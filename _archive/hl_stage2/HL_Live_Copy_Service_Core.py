@@ -6021,6 +6021,13 @@ class SenderGateway:
         if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
             raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
         self._reserve_exchange_order_slot(paced=not is_close)
+        # INVARIANT: P0 item 4 (switch OFF during the slot wait must still stop the order), coordinator 20261211 13:59Z.
+        # The switch is read again after the wait, so an OFF set while waiting sends nothing.
+        send_mode = self.cfg.send_mode_now()
+        if send_mode == "OFF":
+            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+        if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
+            raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
         if started_key:
             timing[started_key] = utc_now_ms()
         timing["_physical_order_called"] = True
