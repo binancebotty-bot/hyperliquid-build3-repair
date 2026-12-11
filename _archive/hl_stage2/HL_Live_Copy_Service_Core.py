@@ -8698,9 +8698,11 @@ class SenderGateway:
                         owned = SenderGateway._fill_proven_owned_strict(self, ownership_intent)
                         if owned is None or owned > POSITION_EPSILON:
                             continue  # unknown ownership is not confirmed zero; owned fills keep the owed close
+                        # INVARIANT: owed-close clear only when the coin is flat on the exchange; keep and alert while ANY exchange
+                        # position exists (coordinator decision 20261211 13:37Z; Boss: never coin-level-only ownership proof, closes sacred).
                         exchange_net = self._fresh_exchange_net(coin)
                         ledger_net = self.ledger.coin_net(coin)
-                        if exchange_net is None or abs(exchange_net - ledger_net) > POSITION_EPSILON:
+                        if exchange_net is None or abs(exchange_net) > POSITION_EPSILON or abs(exchange_net - ledger_net) > POSITION_EPSILON:
                             if key not in self._owed_held_mismatch_reported:
                                 mismatch = RuntimeError(
                                     "OWED_HELD_MISMATCH wallet=%s coin=%s owed=%s exchange_net=%s ledger_net=%s" % (

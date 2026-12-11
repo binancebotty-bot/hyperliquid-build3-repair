@@ -47,5 +47,22 @@ class OwedCloseSurvivesFlatSleeve(unittest.TestCase):
                              msg="owed close for L1 cleared while the exchange still holds 1 BTC (coin nets match via L2)")
 
 
+class OwedCloseClearsWhenCoinFlat(unittest.TestCase):
+    """Positive control: with the coin flat on the exchange and the sleeve proven flat, the owed close is cleared (moot)."""
+
+    def test_owed_close_cleared_when_coin_flat_on_exchange(self):
+        gw = object.__new__(core.SenderGateway)
+        gw.ledger = FakeLedger()
+        gw.ledger._sleeves = {(L1.lower(), "BTC"): 0.0, (L2.lower(), "BTC"): 0.0}
+        gw.owed = core.OwedCloseQueue(Path(tempfile.mkdtemp()) / "owed.json")
+        gw.owed.add(L1, "BTC", "SELL", 0.5, "intent-1", 1)
+        gw.owed._data[gw.owed._key(L1, "BTC")]["held"] = True
+        gw.audit = unittest.mock.Mock()
+        with unittest.mock.patch.object(core.SenderGateway, "_fill_proven_owned_strict", return_value=0.0), \
+                unittest.mock.patch.object(gw, "_fresh_exchange_net", return_value=0.0, create=True):
+            gw._owed_stuck_check()
+        self.assertIsNone(gw.owed.get(L1, "BTC"), msg="flat coin and flat sleeve should clear the moot owed close")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
