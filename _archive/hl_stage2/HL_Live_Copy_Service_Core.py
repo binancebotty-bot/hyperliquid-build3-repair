@@ -8588,13 +8588,9 @@ class SenderGateway:
             planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
             return False, planned, "" if planned > 0 else "no owned close capacity remains"
         if ledger_may_lag:
-            # Ownership is checked BEFORE any owed clear. Only a confirmed zero (fills read, nothing owned) may clear owed;
-            # unknown ownership keeps it and sizes on the sleeve fallback.
+            # Sizing does not settle held debt; the owed sweep owns its flat-account proof and audit.
             fill_owned = abs(SenderGateway._fill_proven_owned(self, intent))
             size = min(abs(size), fill_owned)
-            proven = SenderGateway._fill_proven_owned_strict(self, intent)
-            if proven is not None and proven <= POSITION_EPSILON and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
-                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)
         else:
             size = min(abs(size), abs(self._sleeve_now(intent)))  # current-ledger sleeve cap
         if sz_dec is None:
@@ -8616,10 +8612,6 @@ class SenderGateway:
             if ex_net is None:
                 planned = SenderGateway._cap_close_wire_size(self, intent, size, sz_dec)
                 return False, planned, "" if planned > 0 else "no owned close capacity remains"
-        if not ledger_may_lag and abs(self._sleeve_now(intent)) <= POSITION_EPSILON:
-            proven = SenderGateway._fill_proven_owned_strict(self, intent)
-            if proven is not None and proven <= POSITION_EPSILON:
-                self.owed.clear(intent.fill.leader_wallet, intent.fill.coin)  # confirmed: this leader owns nothing; owed is moot
         if ledger_may_lag:
             # The ledger may lag a part fill; cap the recovery remainder against durable fill-proven ownership.
             lag_owned = self._floor_wire_size(round(abs(delta), 10), sz_dec)
