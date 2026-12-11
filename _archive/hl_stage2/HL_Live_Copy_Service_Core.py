@@ -4180,6 +4180,9 @@ class DedupeStore:
         # crash between acceptance and the intent/ledger write replays the fill on restart instead of losing it
         self._pending_leader: set = set()
         self._confirmed_leader: set = set()  # ids whose intent is on record: never released for a re-offer
+        # confirmed in memory but NOT yet durable: the durable record waits for the send decision (persist_leader), so a crash
+        # in the intent-only window leaves no id on disk and restart offers the fill again: provably unsent, exactly one order
+        self._unpersisted_leader: set = set()
         self._pending_copy: set = set()
         # insertion-order recency windows: the JSON tail must keep the MOST RECENT ids, and an
         # exchange fill id does not sort by time, so sorted()[-N:] was an arbitrary subset
@@ -4213,13 +4216,27 @@ class DedupeStore:
             self._pending_leader.add(fill_id)
             return True
 
-    def confirm_leader(self, fill_id: str) -> None:
-        """The fill's order intent is durably on record: now (and only now) the id is persisted."""
+    def confirm_leader(self, fill_id: str, durable: bool = True) -> None:
+        """The fill's order intent is durably on record: now (and only now) the id is persisted. durable=False confirms in
+        memory only; persist_leader writes the id once the send decision is final."""
         with self._lock:
             if fill_id not in self._pending_leader:
                 return
             self._pending_leader.discard(fill_id)
             self._confirmed_leader.add(fill_id)
+            if not durable:
+                self._unpersisted_leader.add(fill_id)
+                return
+            self._recent_leader.append(fill_id)
+            if self._state_dir:
+                self._jsonl_new_leader.append(fill_id)
+
+    def persist_leader(self, fill_id: str) -> None:
+        """The send decision (or its attempt) is on record: the confirmed id is now persisted, once."""
+        with self._lock:
+            if fill_id not in self._unpersisted_leader:
+                return
+            self._unpersisted_leader.discard(fill_id)
             self._recent_leader.append(fill_id)
             if self._state_dir:
                 self._jsonl_new_leader.append(fill_id)
@@ -4289,7 +4306,7 @@ class DedupeStore:
 
     def export(self) -> Dict[str, Any]:
         with self._lock:
-            leader_total = len(self.processed) - len(self._pending_leader)  # pending ids are always members of processed
+            leader_total = len(self.processed) - len(self._pending_leader) - len(self._unpersisted_leader)  # pending ids are always members of processed
             copy_total = len(self.processed_copy) - len(self._pending_copy)
             recent_leader = sorted(self._recent_leader)
             recent_copy = sorted(self._recent_copy)
@@ -4360,7 +4377,7 @@ class DedupeStore:
         # dedupe + bound the file: one line per id in a stable order, written via tmp + os.replace
         # so a crash mid-rewrite can never leave a half-written JSONL (os.replace is atomic)
         with self._lock:
-            leader_ids = [i for i in sorted(self.processed - self._pending_leader) if i] + [i for i in pending_leader if i]
+            leader_ids = [i for i in sorted(self.processed - self._pending_leader - self._unpersisted_leader) if i] + [i for i in pending_leader if i]
             copy_ids = [i for i in sorted(self.processed_copy - self._pending_copy) if i] + [i for i in pending_copy if i]
         leader_ids = list(dict.fromkeys(leader_ids))
         copy_ids = list(dict.fromkeys(copy_ids))
@@ -13997,6 +14014,8 @@ class LiveCopyCore:
         _max = _defer_max_sec()
         within = _max == 0 or (_max > 0 and now - first <= int(_max * 1000))
         past_send = key in self._past_send_keys
+        if past_send:
+            self.dedupe.persist_leader(fill.leader_fill_id)  # an attempt may be on the wire: its id is durable, never re-offered
         if not past_send and within:  # nothing reached the exchange yet: hold it and offer it again
             with self._idem_lock:
                 self._idem_accepted.discard(key)  # the head only; merged siblings stay marked and ride with it
@@ -14198,7 +14217,7 @@ class LiveCopyCore:
             for _built in intents:
                 self.audit.append_order_intent(_built)
         # the intents are durably on record: only now is the leader fill id persisted (once, before any send).
-        self.dedupe.confirm_leader(fill.leader_fill_id)
+        self.dedupe.confirm_leader(fill.leader_fill_id, durable=False)  # persisted only once the send decision is on record
         # from here the fill is owned by its intent: an error after this point must not release it for a re-offer
         self._past_send_keys.add(self._guard_key(fill))
         stamp_fill(fill, "intent_written_ms")
@@ -14259,6 +14278,7 @@ class LiveCopyCore:
                         reject_category="UNRECORDED_SEND_BLOCK", terminal_state="BLOCKED_NO_TERMINAL_RECORDED", engine_can_send="False",
                         notes=f"send_status={send_status}; decision={intent.decision}; send_allowed={intent.send_allowed}; no other row was written for this fill")
             result = (sent, send_status, intent)
+        self.dedupe.persist_leader(fill.leader_fill_id)  # every intent has its send decision (or attempt) on record: durable now
         return result
 
     _TRUTH_UNREADABLE_MARKERS = ("unavailable", "unreadable", "not yet verified clean", "copy_poll_stale")

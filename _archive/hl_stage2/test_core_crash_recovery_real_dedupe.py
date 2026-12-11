@@ -14,7 +14,7 @@ class CrashNow(BaseException):
     """Simulates the process dying: not an Exception, so no handler inside the engine catches it."""
 
 
-def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
+def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False, attempts: list = None):
     """A LiveCopyCore-shaped object with the REAL DedupeStore on state_dir d; only I/O boundaries are stubbed."""
     builder = ProportionalReductionRegression().setup_builder(10.0)
     class Builder:
@@ -31,7 +31,10 @@ def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
         def resting_entries_against(self, _f): return []
         def cancel_resting_entries_against(self, _f): return []
         def send_if_allowed(self, intent, _r):
-            if crash_at == "send":
+            if crash_at == "send":  # dies before the send-attempt row: provably unsent
+                raise CrashNow()
+            if crash_at == "pending_send":  # the pending_send row is durable, the wire call never returns: possibly transmitted
+                attempts.append(str(intent.fill.leader_fill_id))
                 raise CrashNow()
             sent.append(intent.reduce_only_intended)
             return False, "BLOCKED_TEST"
@@ -43,15 +46,17 @@ def make_core(d: Path, sent: list, crash_at: str = "", flushed: bool = False):
     core.sender = Sender()
     core._intent_inserts = 0
     core._past_send_keys = set()
-    core._guard_key = lambda _f: "guard"
+    core._guard_key = lambda f: str(f.leader_fill_id)  # the real guard key is the exchange fill id
     core._defer_unreadable_truth = lambda *_a: False
     core._append_send_terminal = lambda *_a: None
     core.cfg = type("Cfg", (), {"send_mode_now": lambda _s: "ON", "wallet_admission": lambda _s, _w: ""})()
     core.ledger = type("Ledger", (), {"classify_leader_side_for_wallet": lambda *_a: ("OPEN", "")})()
     core._leader_fill_seen_locked = lambda *_a: False
     core._send_lock = __import__("threading").Lock()
+    # real startup seeds the guard from SEND_ATTEMPTS: every durable attempt blocks a replay
+    core._idem_seed = set(attempts or [])
     core._idem_lock = __import__("threading").Lock()
-    core._idem_accepted = set()
+    core._idem_accepted = set(core._idem_seed)
     core._admission_hold_logged = set()
     core._idem_duplicate_audited = set()
     core._prewarm_with_parity = lambda *_a: None
@@ -85,16 +90,30 @@ class CrashRecoveryRealDedupe(unittest.TestCase):
         restarted._process_leader_fill_inner(fill, None, "")  # not in the persisted store: accepted and sent
         self.assertEqual(len(sent), 1, "sent once after recovery")
 
-    def test_crash_after_intent_write_is_not_sent_twice(self):
+    def test_crash_after_intent_write_recovers_unsent_once(self):
+        # intent on record, no send-attempt row, zero wire calls: provably unsent, so exactly one execution after restart
         fill = fill_for("crash-after-intent", "BUY", "Open Long", "4")
         sent = []
         core = make_core(self.d, sent, crash_at="send")
         with self.assertRaises(CrashNow):
             self.run_fill(core, fill)
-        core.dedupe.flush_jsonl()  # the confirmed id is on disk: the intent row owns the fill
+        core.dedupe.flush_jsonl()
+        self.assertEqual(sent, [])
         restarted = make_core(self.d, sent)
-        self.assertFalse(restarted.dedupe.accept_leader(fill.leader_fill_id), "intent-owned fill must not be offered again")
-        self.assertEqual(sent, [], "never sent twice")
+        restarted._process_leader_fill_inner(fill, None, "")
+        self.assertEqual(len(sent), 1, "intent-only fill recovers as unsent: exactly one execution")
+
+    def test_crash_after_pending_send_stays_unknown_zero_sends(self):
+        # a durable pending_send row exists (possibly transmitted): replay is blocked, zero sends
+        fill = fill_for("crash-pending", "BUY", "Open Long", "4")
+        sent, attempts = [], []
+        core = make_core(self.d, sent, crash_at="pending_send", attempts=attempts)
+        with self.assertRaises(CrashNow):
+            self.run_fill(core, fill)
+        core.dedupe.flush_jsonl()
+        restarted = make_core(self.d, sent, attempts=attempts)
+        restarted._process_leader_fill_inner(fill, None, "")
+        self.assertEqual(sent, [], "SEND_OUTCOME_UNKNOWN: replay blocked, never sent twice")
 
     def test_close_crash_before_intent_recovers_close_once(self):
         fill = fill_for("crash-close", "SELL", "Close Long", "10")
