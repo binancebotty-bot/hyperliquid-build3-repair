@@ -2219,6 +2219,45 @@ def atomic_write_json(path: Path, payload: Any) -> None:
         raise
 
 
+def _publish_held_snapshot(holder: Any, target: Path, records: Any, seq: int) -> bool:
+    """Publish one held-entries snapshot as the restart image, serialised by seq (ENG-007).
+
+    The snapshot is staged with atomic_write_json outside the publish lock, so a
+    writer paused mid-write cannot block a newer writer. It replaces the target
+    under _held_publish_lock only if it is still the newest snapshot: a stale
+    snapshot staged after a newer one was acknowledged is discarded, never
+    replacing it, so the acknowledged restart image cannot lose a newer entry.
+    Returns True when the target holds this snapshot or a newer one."""
+    target = Path(target)
+    publish_lock = holder.__dict__.setdefault("_held_publish_lock", threading.Lock())
+    stage = target.with_name(
+        f"{target.name}.{os.getpid()}_{threading.get_ident()}_{seq}.stage"
+    )
+    try:
+        atomic_write_json(stage, records)
+        with publish_lock:
+            if seq <= holder.__dict__.get("_held_published_seq", 0):
+                return True  # superseded: a newer acknowledged image is already on disk
+            last_exc: Optional[BaseException] = None
+            for attempt in range(8):  # same transient-denial retry as atomic_write_json
+                try:
+                    os.replace(stage, target)
+                    last_exc = None
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    time.sleep(0.025 * (attempt + 1))
+            if last_exc is not None:
+                raise last_exc
+            holder.__dict__["_held_published_seq"] = seq
+            return True
+    finally:
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 # start/shutdown records are installed by main() when the engine itself runs (--once/--loop), never on import:
 # a test, the self-test or a repair command importing this module must not write into a live state folder (run 5)
 
@@ -20467,7 +20506,7 @@ class LiveCopyCore:
                 )
             delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
             with self._deferred_lock:
-                self._deferred[key] = (fill, time.monotonic() + delay)
+                self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
                 if (
                     self._deferred_thread is None
                     or not self._deferred_thread.is_alive()
@@ -20949,10 +20988,12 @@ class LiveCopyCore:
                 _held_entry_record(f, i, r)
                 for (f, i, r) in self.__dict__.get("_held_entries", {}).values()
             ]
+            seq = self.__dict__.get("_held_publish_seq", 0) + 1
+            self._held_publish_seq = seq
+            self.__dict__.setdefault("_held_publish_lock", threading.Lock())
         target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
         try:
-            atomic_write_json(target, records)
-            return True
+            return _publish_held_snapshot(self, target, records, seq)
         except Exception as exc:
             log_error("held_entries_persist_strict", exc)
             return False
@@ -21065,9 +21106,12 @@ class LiveCopyCore:
                 _held_entry_record(f, i, r)
                 for (f, i, r) in self.__dict__.get("_held_entries", {}).values()
             ]
+            seq = self.__dict__.get("_held_publish_seq", 0) + 1
+            self._held_publish_seq = seq
+            self.__dict__.setdefault("_held_publish_lock", threading.Lock())
         target = path or getattr(self, "_held_path", None) or HELD_ENTRIES_FILE
         try:
-            atomic_write_json(target, records)
+            _publish_held_snapshot(self, target, records, seq)
         except Exception as exc:
             log_error("held_entries_persist", exc)
 
@@ -21198,7 +21242,7 @@ class LiveCopyCore:
             )
         delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
         with self._deferred_lock:
-            self._deferred[key] = (fill, time.monotonic() + delay)
+            self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
                 self._deferred_thread = threading.Thread(
                     target=self._deferred_loop,
@@ -21266,7 +21310,7 @@ class LiveCopyCore:
             self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_TRUTH_UNREADABLE")
         delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
         with self._deferred_lock:
-            self._deferred[key] = (fill, time.monotonic() + delay)
+            self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
                 self._deferred_thread = threading.Thread(
                     target=self._deferred_loop, daemon=True, name="HLCore-deferred"
@@ -21312,13 +21356,29 @@ class LiveCopyCore:
         if len(alerted) > 5000:
             alerted.intersection_update({k for k, _f in held})
 
+    def _set_deferred_hold_locked(self, key: str, fill: LeaderFill, due: float) -> int:
+        """Record a (re-)hold of a deferred fill and return its new hold generation.
+        The caller must hold _deferred_lock. Every hold bumps the generation, so
+        the scheduler can later release only the generation it actually dispatched
+        (ENG-011): a worker that re-holds its fill before the dispatch call returns
+        creates a newer generation the scheduler must not remove."""
+        self._deferred[key] = (fill, due)
+        gens = self.__dict__.setdefault("_deferred_gen", {})
+        gens[key] = gens.get(key, 0) + 1
+        return gens[key]
+
     def _replay_due_held(self, now: Optional[float] = None) -> None:
         """Offer every due held fill again. A hold is released only after its dispatch is accepted: a refused offer (full
         queue) or an error leaves the fill held for the next round, never dropped."""
         now = time.monotonic() if now is None else now
         with self._deferred_lock:
-            due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
-        for k, f in due:
+            gens = self.__dict__.setdefault("_deferred_gen", {})
+            due = [
+                (k, f, gens.get(k, 0))
+                for k, (f, at) in self._deferred.items()
+                if at <= now
+            ]
+        for k, f, gen in due:
             with self._queued_lock:
                 busy = k in self._queued_keys
             if busy:
@@ -21330,10 +21390,15 @@ class LiveCopyCore:
                 continue
             if not offered:
                 continue  # refused: stays held
-            with (
-                self._deferred_lock
-            ):  # only after it is queued again (its _pending_ts entry covers the cursor from then)
-                self._deferred.pop(k, None)
+            with self._deferred_lock:
+                # Remove only the hold generation actually dispatched, and only after
+                # it is queued again (its _pending_ts entry covers the cursor from
+                # then). A worker that re-held the fill before this dispatch returned
+                # bumped the generation: that newer hold stays held for the next round.
+                gens = self.__dict__.setdefault("_deferred_gen", {})
+                if gens.get(k, 0) == gen:
+                    self._deferred.pop(k, None)
+                    gens.pop(k, None)
 
     def _deferred_loop(self) -> None:
         """One scheduler for every held fill (not a thread per fill): when due, and the fill's queue slot is free, offer it to
