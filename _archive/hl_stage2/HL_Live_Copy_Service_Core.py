@@ -5750,7 +5750,14 @@ def _held_entry_record(fill: "LeaderFill", intent: "Intent", reason: str) -> Dic
 
 
 def _held_entry_from_record(rec: Dict[str, Any]) -> Tuple["LeaderFill", "Intent", str]:
-    fill = LeaderFill(**rec["fill"])
+    def restore_members(fields: Dict[str, Any]) -> Dict[str, Any]:
+        # JSON encodes the tuple of constituent records as an array at every nesting level.
+        members = fields.get("enable_members")
+        if isinstance(members, list):
+            return dict(fields, enable_members=tuple(restore_members(member) for member in members))
+        return fields
+
+    fill = LeaderFill(**restore_members(rec["fill"]))
     intent_fields = dict(rec["intent"])
     intent_fields["fill"] = fill
     return fill, Intent(**intent_fields), str(rec.get("reason", ""))
