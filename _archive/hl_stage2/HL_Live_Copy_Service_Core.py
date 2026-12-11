@@ -14171,7 +14171,7 @@ class LiveCopyCore:
                     notes=f"processing failed before any order: {type(exc).__name__}: {str(exc)[:200]}; held, not lost")
             delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
             with self._deferred_lock:
-                self._deferred[key] = (fill, time.monotonic() + delay)
+                self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
                 if self._deferred_thread is None or not self._deferred_thread.is_alive():
                     self._deferred_thread = threading.Thread(target=self._deferred_loop, daemon=True, name="HLCore-deferred")
                     self._deferred_thread.start()
@@ -14837,7 +14837,7 @@ class LiveCopyCore:
             )
         delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
         with self._deferred_lock:
-            self._deferred[key] = (fill, time.monotonic() + delay)
+            self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
                 self._deferred_thread = threading.Thread(
                     target=self._deferred_loop, daemon=True, name="HLCore-wallet-admission")
@@ -14878,7 +14878,7 @@ class LiveCopyCore:
             self._rows_for_held_siblings(fill, "REPLAY_DEFERRED_TRUTH_UNREADABLE")
         delay = max(0.5, fnum(os.getenv("HL_LIVE_DEFER_RETRY_SEC"), 5.0))
         with self._deferred_lock:
-            self._deferred[key] = (fill, time.monotonic() + delay)
+            self._set_deferred_hold_locked(key, fill, time.monotonic() + delay)
             if self._deferred_thread is None or not self._deferred_thread.is_alive():
                 self._deferred_thread = threading.Thread(target=self._deferred_loop, daemon=True, name="HLCore-deferred")
                 self._deferred_thread.start()
@@ -14911,13 +14911,29 @@ class LiveCopyCore:
         if len(alerted) > 5000:
             alerted.intersection_update({k for k, _f in held})
 
+    def _set_deferred_hold_locked(self, key: str, fill: LeaderFill, due: float) -> int:
+        """Record a (re-)hold of a deferred fill and return its new hold generation.
+        The caller must hold _deferred_lock. Every hold bumps the generation, so
+        the scheduler can later release only the generation it actually dispatched
+        (ENG-011): a worker that re-holds its fill before the dispatch call returns
+        creates a newer generation the scheduler must not remove."""
+        self._deferred[key] = (fill, due)
+        gens = self.__dict__.setdefault("_deferred_gen", {})
+        gens[key] = gens.get(key, 0) + 1
+        return gens[key]
+
     def _replay_due_held(self, now: Optional[float] = None) -> None:
         """Offer every due held fill again. A hold is released only after its dispatch is accepted: a refused offer (full
         queue) or an error leaves the fill held for the next round, never dropped."""
         now = time.monotonic() if now is None else now
         with self._deferred_lock:
-            due = [(k, f) for k, (f, at) in self._deferred.items() if at <= now]
-        for k, f in due:
+            gens = self.__dict__.setdefault("_deferred_gen", {})
+            due = [
+                (k, f, gens.get(k, 0))
+                for k, (f, at) in self._deferred.items()
+                if at <= now
+            ]
+        for k, f, gen in due:
             with self._queued_lock:
                 busy = k in self._queued_keys
             if busy:
@@ -14929,8 +14945,15 @@ class LiveCopyCore:
                 continue
             if not offered:
                 continue  # refused: stays held
-            with self._deferred_lock:  # only after it is queued again (its _pending_ts entry covers the cursor from then)
-                self._deferred.pop(k, None)
+            with self._deferred_lock:
+                # Remove only the hold generation actually dispatched, and only after
+                # it is queued again (its _pending_ts entry covers the cursor from
+                # then). A worker that re-held the fill before this dispatch returned
+                # bumped the generation: that newer hold stays held for the next round.
+                gens = self.__dict__.setdefault("_deferred_gen", {})
+                if gens.get(k, 0) == gen:
+                    self._deferred.pop(k, None)
+                    gens.pop(k, None)
 
     def _deferred_loop(self) -> None:
         """One scheduler for every held fill (not a thread per fill): when due, and the fill's queue slot is free, offer it to
