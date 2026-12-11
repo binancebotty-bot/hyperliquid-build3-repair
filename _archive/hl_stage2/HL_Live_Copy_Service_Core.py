@@ -14101,6 +14101,7 @@ class LiveCopyCore:
             for sid in [str(i) for i in ((fill.raw or {}).get("merged_fill_ids") or []) if i]:
                 self.dedupe.accept_leader(sid)
                 self.dedupe.confirm_leader(sid)
+            return  # silent history is handled; do not write late-close rows for its siblings
         newly_accepted = self.dedupe.accept_leader(fill.leader_fill_id) or newly_accepted
         if newly_accepted:
             self.audit.append_reconciliation(
