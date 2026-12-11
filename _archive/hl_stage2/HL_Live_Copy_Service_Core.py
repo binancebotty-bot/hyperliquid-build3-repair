@@ -1256,9 +1256,19 @@ def _validated_truth_stale_reason() -> str:
     stamped_id = str(copy_state.get("last_exchange_snapshot_id") or "") if isinstance(copy_state, dict) else ""
     disk = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
     disk_id = str(disk.get("snapshot_id") or "") if isinstance(disk, dict) else ""
-    if not stamped_id or stamped_id != disk_id:  # the stamp belongs to a snapshot that has since been replaced
+    if not stamped_id:  # missing stamp id fails closed
         return "COPY_POLL_STALE"
+    if stamped_id != disk_id:
+        # The engine writes the snapshot file and the stamp separately, so a replacement snapshot is briefly
+        # unstamped. Only a replacement that stays unstamped beyond the grace window is stale.
+        disk_ms = int(fnum(disk.get("created_at_ms") if isinstance(disk, dict) else None, 0))
+        grace_ms = int(os.getenv("HL_LIVE_SNAPSHOT_ID_GRACE_MS", "20000"))
+        age_ms = utc_now_ms() - disk_ms
+        if not disk_id or not disk_ms or age_ms > grace_ms or age_ms < -grace_ms:  # future-dated snapshot fails closed
+            return "COPY_POLL_STALE"
     return ""
+
+
 def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms: int, first_overlap_ms: int = 0,
                          enabled_at_ms: int = 0) -> int:
     """Where a leader fill poll starts. Boss ruling 12-10: missed fills are replayed from the durable cursor at ANY
