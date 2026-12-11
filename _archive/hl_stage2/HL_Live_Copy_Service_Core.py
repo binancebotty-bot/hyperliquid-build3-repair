@@ -4368,6 +4368,10 @@ class DedupeStore:
             return
         jsonl_path = self._state_dir / DEDUPE_IDS_JSONL_NAME
         try:
+            size_before = jsonl_path.stat().st_size if jsonl_path.exists() else 0
+        except OSError:
+            size_before = None
+        try:
             with jsonl_path.open("a", encoding="utf-8") as f:
                 for fid in new_leader:
                     f.write(json.dumps({"type": "leader", "id": fid}) + "\n")
@@ -4385,6 +4389,13 @@ class DedupeStore:
             # fail-safe: never raise into the poll loop.
             self._jsonl_flush_failures += 1
             log_error("dedupe_flush_jsonl", exc)
+            # INVARIANT: bytes of a failed, unfsynced append are rolled back so they cannot mask the decision after a restart
+            if size_before is not None:
+                try:
+                    if jsonl_path.exists() and jsonl_path.stat().st_size > size_before:
+                        os.truncate(jsonl_path, size_before)
+                except OSError as rb:
+                    log_error("dedupe_flush_rollback", rb)
             with self._lock:
                 self._jsonl_new_leader[:0] = new_leader
                 self._jsonl_new_copy[:0] = new_copy
@@ -13133,28 +13144,37 @@ def load_existing_intents() -> Dict[str, Intent]:
     return {}
 
 
-def _csv_complete(text: str) -> bool:
-    """A CSV audit file is complete when it ends on a line break and every row has the header's width. A torn last row is not evidence."""
+# INVARIANT: a CSV audit history is evidence only when complete: exact header, full rows, no missing copy or day
+def _csv_complete(text: str, header: List[str]) -> bool:
+    """A CSV audit file is complete when it ends on a line break, its first row is exactly the expected header, and every
+    later row has that width and a fill id. An empty file holds no rows. A torn, foreign or short row is not evidence."""
     if not text:
         return True
     if not text.endswith("\n"):
         return False
-    widths = {len(r) for r in csv.reader(io.StringIO(text, newline="")) if r}
-    return len(widths) <= 1
+    rows = [r for r in csv.reader(io.StringIO(text, newline="")) if r]
+    if not rows or rows[0] != list(header):
+        return False
+    fid_at = list(header).index("leader_fill_id")
+    return all(len(r) == len(header) and r[fid_at].strip() for r in rows[1:])
 
 
 def _rotation_gap(path: Path) -> bool:
-    """True when a day's rotated copies are not a run of consecutive numbers: a missing middle copy may hide attempts."""
+    """True when the rotated copies are incomplete: each day's numbers must run 1..n (no missing prefix or middle copy) and
+    consecutive days must have no missing calendar day. Either gap may hide attempts, so it is a hold."""
     by_day: Dict[str, List[int]] = {}
     for q in rotated_audit_paths(path):
         day, _, n = q.name[len(path.stem) + 1:-4].partition(".")
         by_day.setdefault(day, []).append(int(n))
-    return any(sorted(ns) != list(range(min(ns), max(ns) + 1)) for ns in by_day.values())
+    if any(sorted(ns) != list(range(1, max(ns) + 1)) for ns in by_day.values()):
+        return True
+    days = sorted(datetime.strptime(d, "%Y%m%d").date() for d in by_day)
+    return any((b - a).days != 1 for a, b in zip(days, days[1:]))
 
 
-def _attempt_evidence_readable(path: Path) -> bool:
-    """True when the attempt history (current and rotated files) exists, decodes, is complete and has no rotation gap.
-    Missing, unreadable, torn or possibly incomplete evidence is not proof that nothing was sent."""
+def _attempt_evidence_readable(path: Path, header: List[str]) -> bool:
+    """True when the attempt history (current and rotated files) exists, decodes, is complete with the exact header and has no
+    rotation gap. Missing, unreadable, torn or possibly incomplete evidence is not proof that nothing was sent."""
     try:
         paths = rotated_audit_paths(path) + ([path] if path.exists() else [])
         if not paths:
@@ -13162,7 +13182,7 @@ def _attempt_evidence_readable(path: Path) -> bool:
         for q in paths:
             with q.open("rb") as f:
                 _raw = f.read()
-            if not _csv_complete(_raw.decode("utf-8")):  # malformed or torn history is not evidence of anything
+            if not _csv_complete(_raw.decode("utf-8"), header):  # malformed or torn history is not evidence of anything
                 return False
         return not _rotation_gap(path)
     except (OSError, UnicodeDecodeError, csv.Error, ValueError):
@@ -13170,17 +13190,21 @@ def _attempt_evidence_readable(path: Path) -> bool:
 
 
 _LEADER_FILL_TS_NOTE = re.compile(r"leader_fill_ts_ms=(\d+)")
-# A terminal row whose status carries one of these records no disposition: the fill stays recoverable.
-_NOT_FINAL_STATUS_TOKENS = ("EXCEPTION", "TIMEOUT", "UNKNOWN", "UNPROVEN", "NO_TERMINAL", "UNCLASSIFIED")
+# INVARIANT: terminal finality is an allowlist of positive dispositions; any other status stays recoverable
+_POSITIVE_TERMINAL_STATUSES = frozenset({
+    "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", "MISSED_ENTRY_LEADER_ALREADY_REDUCED",
+    "SEND_REJECTED", "PRE_CUTOVER_NOT_SENT", "HELD_ENTRY_ALREADY_SENT", "CATCHUP_NET_ZERO",
+    "ENTRY_FILLED_AFTER_LEADER_REDUCED", "RESTING_ENTRY_FILLED_AFTER_LEADER_REDUCED", "NO_MANUAL_POSITION_TO_CLOSE",
+    "CLOSE_ALREADY_AT_TARGET",
+})
 
 
 def _is_positive_terminal(row: Dict[str, Any]) -> bool:
-    """A SEND_TERMINAL row is final only as a positive disposition: a named status, a fill id, and no not-final token.
-    A blank status, a fault, a timeout or an unknown outcome leaves the fill recoverable."""
+    """A SEND_TERMINAL row is final only with a fill id and an allowlisted positive status. Anything else is recoverable."""
     status = str(row.get("status") or "").strip().upper()
-    if str(row.get("event") or "") != "SEND_TERMINAL" or not status or not str(row.get("leader_fill_id") or "").strip():
+    if str(row.get("event") or "") != "SEND_TERMINAL" or not str(row.get("leader_fill_id") or "").strip():
         return False
-    return not any(m in status for m in _NOT_FINAL_STATUS_TOKENS)
+    return status in _POSITIVE_TERMINAL_STATUSES
 
 
 class LiveCopyCore:
@@ -13191,8 +13215,12 @@ class LiveCopyCore:
         not recovered here: their ids are not durable by design."""
         self._intent_recovery_floor: Dict[str, int] = {}
         self._ambiguous_fills: set = set()  # fills held for missing evidence: no entry point may send them
-        attempts_ok = _attempt_evidence_readable(SEND_ATTEMPTS_CSV)
+        attempts_ok = _attempt_evidence_readable(SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS)
+        listed = audit_history_paths(SEND_ATTEMPTS_CSV)
         attempt_rows = list(iter_audit_history(SEND_ATTEMPTS_CSV)) if attempts_ok else []
+        # INVARIANT: a listed copy that vanishes under the read leaves its rows unknown, so the whole history is a hold
+        if any(not q.exists() for q in listed):
+            attempts_ok, attempt_rows = False, []
         attempted = {str(r.get("leader_fill_id") or "").strip() for r in attempt_rows}
         attempt_ms = [int(fnum(r.get("created_at_ms"), 0)) for r in attempt_rows]
         oldest_retained = min((t for t in attempt_ms if t > 0), default=0)
@@ -14635,6 +14663,9 @@ class LiveCopyCore:
         changed = False
         for intent_id, (fill, intent, _reason) in items:
             if self.cfg.wallet_admission(fill.leader_wallet):
+                continue
+            # INVARIANT: the ambiguity gate applies to held entries too: an ambiguous fill is held, never re-offered as unsent
+            if fill.leader_fill_id in getattr(self, "_ambiguous_fills", set()):
                 continue
             history = _intent_send_history(intent_id, path)
             if history is None:

@@ -176,8 +176,10 @@ class Round2(unittest.TestCase):
             sent0 = []
             core = _ready(R.make_core(self.d, sent0))
             write_row = _recon_writer(c, c.RECONCILIATION_CSV)
+            # INVARIANT: a positive disposition row carries an allowlisted status, the only kind that is final
             core._append_send_terminal = lambda f, i, status: write_row(
-                "SEND_TERMINAL", status, leader_fill_id=f.leader_fill_id, leader_wallet=f.leader_wallet, intent_id=i.intent_id)
+                "SEND_TERMINAL", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", leader_fill_id=f.leader_fill_id,
+                leader_wallet=f.leader_wallet, intent_id=i.intent_id)
             def failing_fsync(_fd):
                 raise OSError(5, "I/O error on fsync")
             os.fsync = failing_fsync  # the JSONL decision write is not durable

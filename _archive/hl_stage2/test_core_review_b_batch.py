@@ -86,7 +86,8 @@ class BatchReviewB(unittest.TestCase):
             self._restart_poll(c, "fault-row", T, now - 20_000, now, sent)
             self.assertEqual(len(sent), 1, "a pre-wire fault terminal row is not final: the fill stays recoverable")
             self._intent(c, "positive-row", T, T + 2000)
-            self._terminal(c, "positive-row", "BLOCKED_TEST")
+            # INVARIANT: only an allowlisted status is a positive disposition (round-4 review item 4)
+            self._terminal(c, "positive-row", "MISSED_ENTRY_LEADER_ALREADY_CLOSED")
             sent2 = []
             self._restart_poll(c, "positive-row", T, now - 20_000, now, sent2)
             self.assertEqual(sent2, [], "a positive terminal disposition is final: never replayed")
