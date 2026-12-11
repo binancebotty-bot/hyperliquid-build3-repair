@@ -11,7 +11,7 @@ from unittest import mock
 W = "0x" + "a" * 40
 W2 = "0x" + "b" * 40
 T = 1_800_000_000_000
-OIDS = {"A": "555301", "B": "555302", "C": "555303", "C-missing": "555303", "D": "555304"}
+OIDS = {"A": "555301", "B": "555302", "C": "555303", "C-missing": "555303", "D": "555304", "X-first": "555305", "X-last": "555305"}
 
 
 def phase(directory, case, stage):
@@ -64,6 +64,8 @@ def phase(directory, case, stage):
         if stage == "first":
             assert not c.CORE_RUNTIME_STATE_FILE.exists()
             add_intent(iid, lid, W)
+            if case.startswith("X"):
+                add_send(iid, lid, W, 1)
             if case == "B":
                 add_send(iid, lid, W, 1)
                 add_send(iid, lid, W, 2, oid + ".0")
@@ -100,16 +102,21 @@ def phase(directory, case, stage):
         raw = dict(copy_fill_id=fid, coin="ETH", side="BUY", price="1000", size=".01", time=T + 50,
                    timestamp_ms=T + 50, hash=fid, oid=oid)
         offered = stage in {"first", "replay"}
+        if case.startswith("X"):
+            other = dict(raw, oid="888888")
+            inputs = [raw, other] if case == "X-first" else [other, raw]
+        else:
+            inputs = [raw]
 
         class Poll:
             returned = None
 
             def poll_copy_account_fills(self, _wallet, start_ms, end_ms, **_kwargs):
-                self.returned = [dict(raw)] if offered and start_ms <= raw["timestamp_ms"] <= end_ms else []
+                self.returned = [dict(row) for row in inputs] if offered and start_ms <= raw["timestamp_ms"] <= end_ms else []
                 return self.returned, "COPY_ACCOUNT_POLLED"
 
         core.copy_ingestor = Poll()
-        if stage in {"empty", "late"}:
+        if stage in {"empty", "late"} and not case.startswith("X"):
             assert [f for f in c.load_json(c.COPY_POLL_STATE_FILE, {}).get("pending_copy_fills", [])
                     if f.get("copy_fill_id") == fid] == [raw]
             assert fid not in core.dedupe.processed_copy and fid not in core.matcher.matched_copy_fill_ids
@@ -147,7 +154,7 @@ def phase(directory, case, stage):
             offered = True
         else:
             core.copy_poll_once(c.CycleSummary(), hot=(stage in {"first", "late"}))
-        assert core.copy_ingestor.returned == ([raw] if offered else []), "fixture response did not exercise range"
+        assert core.copy_ingestor.returned == (inputs if offered else []), "fixture response did not exercise range"
         live = [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if r["copy_fill_id"] == fid]
         disk = c.load_json(c.MANUAL_LIVE_POSITIONS_FILE, {}).get("by_wallet", {})
         pending = [f for f in c.load_json(c.COPY_POLL_STATE_FILE, {}).get("pending_copy_fills", [])
@@ -166,7 +173,10 @@ def phase(directory, case, stage):
                 fid, iid, lid, W, "ETH", "BUY", sleeve, oid), row
             assert float(row["fill_size"]) == .01 and not pending, (row, pending)
         else:
-            assert not live and pending == [raw], (live, pending)
+            if case.startswith("X"):
+                assert not live and pending == [dict(inputs[0], _cutover_evidence_conflict=True)], (live, pending)
+            else:
+                assert not live and pending == [raw], (live, pending)
             assert fid not in core.dedupe.processed_copy and fid not in core.matcher.matched_copy_fill_ids
             assert not (c.AUDIT_DIR / "copy_fill_claims" / (c._safe_marker_name(fid) + ".done")).exists()
         assert not any(m.called for m in [*network, send]), "offline guard encountered a network/send attempt"
@@ -195,6 +205,11 @@ class CutoverSendOwnership(unittest.TestCase):
         for kind in ("custody", "flush", "runtime"):
             with self.subTest(kind=kind):
                 self.run_case("D", ("first-" + kind, "empty", "late", "replay"))
+
+    def test_f_first_full_poll_conflicting_positive_oids_never_book_in_either_order(self):
+        for case in ("X-first", "X-last"):
+            with self.subTest(case=case):
+                self.run_case(case, ("first", "empty", "replay"))
 
     def test_d_missing_evidence_is_durable_until_late_send_then_books_once(self):
         self.run_case("D", ("first", "empty", "late", "empty-after", "replay"))

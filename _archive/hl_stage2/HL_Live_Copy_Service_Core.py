@@ -15122,7 +15122,8 @@ class LiveCopyCore:
                 rows = send_rows.get(oid, [])
                 # Preserve the historical floor, but never discard a retained fill or an exact audit-row OID.
                 ts = int(fnum(raw.get("timestamp_ms", raw.get("time")), 0))
-                if baseline and fid not in pending_ids and not rows and 0 < ts < floor:
+                if (baseline and fid not in pending_ids and not rows and 0 < ts < floor
+                        and not raw.get("_cutover_evidence_conflict")):
                     historical.append(raw)
                     continue
                 owner = None if raw.get("_cutover_evidence_conflict") else self._cutover_send_owner(raw, rows)
@@ -15179,7 +15180,8 @@ class LiveCopyCore:
                     continue
                 fid = CopyAccountIngestor.copy_fill_id(raw_copy)
                 old = by_id.setdefault(fid, raw_copy)
-                if old is raw_copy or fid not in cutover_ids:
+                # First-cutover batches require the same conflict checks as previously retained IDs.
+                if old is raw_copy or (not needs_baseline and fid not in cutover_ids):
                     continue
                 old_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(old))
                 new_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw_copy))
