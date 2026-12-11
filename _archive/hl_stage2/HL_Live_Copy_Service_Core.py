@@ -15122,6 +15122,7 @@ class LiveCopyCore:
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             if baseline_just_set:  # INVARIANT: hermes-gpt-control docs/invariants line 21 (baseline durable before the cursor moves, hot or not)
+                self.dedupe.flush_jsonl()  # the full baseline ID set goes to the JSONL before the bounded JSON tail is written
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}
@@ -15130,6 +15131,7 @@ class LiveCopyCore:
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small)
             if not hot:  # the in-cycle poll (no copy thread) also checkpoints the de-dup sets, as before
+                self.dedupe.flush_jsonl()  # INVARIANT: hermes-gpt-control docs/invariants line 21 (full ID set durable before the bounded tail)
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}

@@ -93,6 +93,26 @@ class AstraP1bEnableBoundary(unittest.TestCase):
         self.assertEqual(sum(abs(f.size) for f in at_boundary), 1.0, f"ts == enable must be eligible alone: {[(f.size, f.timestamp_ms) for f in planned]}")
         self.assertEqual(sum(abs(f.size) for f in planned), 2.0)
 
+    # --- sibling conservation: every input fill is in exactly one output group, by identity -------------------------
+    def test_plan_batch_conserves_every_input_fill_by_identity(self):
+        batch = [leader_fill(i, 1000 + 100 * i, i) for i in range(9)] + [leader_fill(9, 2500, 9)] \
+            + [leader_fill(10, 2600, 10), leader_fill(11, 2700, 11)]
+        planned = self._plan(batch)
+        seen = []
+        for f in planned:
+            seen.append(f.leader_fill_id)
+            seen.extend(str(x) for x in (f.raw or {}).get("merged_fill_ids", []))
+        self.assertEqual(sorted(seen), sorted(f.leader_fill_id for f in batch), "each input fill must appear exactly once in the output")
+
+    def test_stale_collapse_conserves_every_input_fill_by_identity(self):
+        fills = [leader_fill(i, 1000 + 100 * i, i) for i in range(9)] + [leader_fill(9, 2500, 9)]
+        out = collapse(fills, self.dedupe.pre_enable)
+        seen = []
+        for f in out:
+            seen.append(f.leader_fill_id)
+            seen.extend(str(x) for x in (f.raw or {}).get("merged_fill_ids", []))
+        self.assertEqual(sorted(seen), sorted(f.leader_fill_id for f in fills), "each input fill must appear exactly once in the output")
+
     # --- control ----------------------------------------------------------------------------------------------------
     def test_control_post_enable_only_quantity_still_merges(self):
         # three consecutive post-enable units with no pre-enable history still merge into one copy, in both paths

@@ -72,5 +72,89 @@ class AstraP1aEmptyPollBaseline(unittest.TestCase):
         self.assertEqual(summary.copy_fills_baselined, 0)
 
 
+class _OwnFillAfterRestart:
+    """Exchange copy fill for the order this engine placed: same coin, side, size, and a time just after the intent."""
+    def __init__(self, fill_id, ts):
+        self.fill_id, self.ts = fill_id, ts
+
+    def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
+        return ([{"copy_fill_id": self.fill_id, "coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01",
+                  "time": self.ts, "timestamp_ms": self.ts, "hash": self.fill_id}], "COPY_ACCOUNT_POLLED")
+
+
+def _live_fill_rows_for(copy_fill_id):
+    return [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if copy_fill_id in str(r.values())]
+
+
+class AstraP1aRestartMatcher(unittest.TestCase):
+    """(1) The first own fill after a restart goes through the REAL matcher and is booked exactly once."""
+    def setUp(self):
+        _fresh_state()
+
+    def test_first_own_fill_after_restart_is_matched_and_booked_exactly_once(self):
+        now = c.utc_now_ms()
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = EmptyPoll()
+        core.copy_poll_once(c.CycleSummary(), hot=False)  # baseline on the empty poll, persisted
+        self.assertTrue(core.dedupe.copy_account_baseline_set)
+
+        leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-1", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
+                              size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
+        intent = c.Intent(intent_id="astra-p1a-intent-1", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s", position_id="p",
+                          position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
+                          reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
+
+        restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart: state from disk
+        restarted.intents_by_id = {intent.intent_id: intent}
+        restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50)
+        restarted.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertIn("astra-p1a-own-restart-1", restarted.matcher.matched_copy_fill_ids, "first own fill after restart must match")
+        self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-restart-1")), 1, "booked exactly once after the first restart")
+
+        again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # second restart replays the same exchange fill
+        again.intents_by_id = {intent.intent_id: intent}
+        again.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50)
+        again.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-restart-1")), 1, "replay after a second restart must not book it again")
+
+
+class AstraP1aBoundedBaselineIds(unittest.TestCase):
+    """(2) Baseline IDs persist across restart beyond the in-state tail bound, and a fill past the bound is not baselined away."""
+    def setUp(self):
+        _fresh_state()
+
+    def test_baseline_ids_past_the_tail_bound_survive_restart_and_are_not_rebooked(self):
+        n = c.DEDUPE_TAIL_LIMIT + 1
+        base_ts = c.utc_now_ms() - 10_000_000
+        baseline_fills = [{"copy_fill_id": f"astra-p1a-hist-{i}", "coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01",
+                           "timestamp_ms": base_ts + i, "hash": f"astra-p1a-hist-{i}"} for i in range(n)]
+
+        class Baseline:
+            def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
+                return list(baseline_fills), "COPY_ACCOUNT_POLLED"
+
+        class Replay:  # the oldest baselined fill is re-read after restart
+            def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
+                return [baseline_fills[0]], "COPY_ACCOUNT_POLLED"
+
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = Baseline()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertTrue(core.dedupe.copy_account_baseline_set)
+        self.assertEqual(core.dedupe.copy_account_baseline_fill_count, n)
+        tail = core.dedupe.export()["processed_copy_fill_ids"]
+        self.assertLessEqual(len(tail), c.DEDUPE_TAIL_LIMIT, "the in-state tail is bounded")
+        self.assertNotIn("astra-p1a-hist-0", tail, "the oldest baseline id is past the in-state tail bound")
+
+        restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart: must still know the id past the bound
+        restarted.copy_ingestor = Replay()
+        summary = c.CycleSummary()
+        restarted.copy_poll_once(summary, hot=False)
+        self.assertEqual(summary.copy_fills_deduped, 1, "a baseline id past the bound must be recognised after restart")
+        self.assertEqual(summary.copy_fills_unmatched, 0, "and must not be booked as a new fill")
+        self.assertEqual(summary.copy_fills_baselined, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
