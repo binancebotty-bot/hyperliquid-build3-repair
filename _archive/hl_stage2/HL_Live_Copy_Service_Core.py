@@ -3704,8 +3704,10 @@ class ConfigManager:
         if mtime and mtime != self._switch_mtime:
             fresh = load_json_strict(self.config_path, None)
             if isinstance(fresh, dict):
-                self._switch_mtime = mtime
+                # INVARIANT: review of 886f4402 (1), coordinator 20261211 14:12Z. Publish the mode BEFORE the mtime
+                # that marks it current, so a reader that sees the new mtime can never take the previous mode.
                 self._switch_mode = self._send_mode_of(fresh)
+                self._switch_mtime = mtime
         return getattr(self, "_switch_mode", None) or self.send_mode
 
     def _load(self) -> Dict[str, Any]:
@@ -9962,6 +9964,18 @@ class SenderGateway:
             error_text = repr(exc)
             reject_category = classify_reject_category(error_text, {})
             self._note_exchange_rate_limit(error_text)
+            if gtc_px > 0 and not timing.get("_physical_order_called"):
+                # INVARIANT: review of 886f4402 (2), coordinator 20261211 14:12Z. A refusal raised before the one wire call
+                # (switch OFF or CLOSE-only, a bad cloid, a failed check) sent nothing, so it gets no open-order lookup
+                # and is not reported as a resting or unknown send.
+                return False, "SEND_REFUSED_BEFORE_WIRE", {
+                    "exchange_response": {}, "oid": "", "limit_px": gtc_px, "wire_size": wire_size,
+                    "exchange_called": False, "cloid": timing.get("send_cloid", ""), "error": error_text,
+                    "timing": timing, "reject_category": reject_category,
+                    "terminal_state": "NO_SEND_REFUSED_BEFORE_WIRE", "operator_action": "NO_SEND",
+                    "reduce_only_sent": False,
+                    "notes": f"refused before the exchange call ({error_text}); no order was sent",
+                }
             if gtc_px > 0:
                 oid = ""
                 try:

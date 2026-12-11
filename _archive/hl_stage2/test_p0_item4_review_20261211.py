@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Review fixes for 886f4402 (coordinator relay 20261211 14:12Z, independent review):
+(1) ConfigManager.send_mode_now published the file mtime BEFORE the resolved mode, so a reader in between could take
+    a stale ON after OFF on disk. Red: a reader that runs inside the update must see OFF.
+(2) A GTC refusal raised before the wire call fell through to find_open_entry_order and could report a resting or
+    unknown send although exchange.order was never called. Red: no open-order lookup, exchange_called False.
+(3) Real ConfigManager OFF and CLOSE-only checks for IOC and GTC, plus an authorised reduce as a positive control.
+INVARIANT: P0 item 4, coordinator 20261211 13:59Z; send switch OFF means nothing is sent; closes sacred.
+Run: HL_LIVE_ENV_FILE=/nonexistent python -u test_p0_item4_review_20261211.py"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("HL_LIVE_ENV_FILE", "/nonexistent")
+os.environ.setdefault("HL_LEADER_NETWORK", "testnet")
+os.environ.setdefault("HL_FOLLOWER_NETWORK", "testnet")
+import HL_Live_Copy_Service_Core as core  # noqa: E402
+
+
+def _write_switch(path: Path, mode: str, mtime_ns: int) -> None:
+    path.write_text(json.dumps({"wallets": {}, "global_controls": {"send_mode": mode}}), encoding="utf-8")
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+class ConfigManagerPublishOrder(unittest.TestCase):
+    def test_reader_inside_update_never_sees_new_mtime_with_old_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "settings.json"
+            _write_switch(p, "ON", 1_000_000_000)
+            cm = core.ConfigManager(config_path=p)
+            _write_switch(p, "OFF", 2_000_000_000)
+            seen = []
+            real = core.ConfigManager._send_mode_of
+            state = {"nested": False}
+
+            def send_mode_of_with_reader(cfg):
+                # A concurrent reader lands in the middle of the update, before the new mode is published.
+                if not state["nested"] and cfg is not cm.config:  # only inside the update, not the live-config check
+                    state["nested"] = True
+                    seen.append(cm.send_mode_now())
+                return real(cfg)
+
+            with unittest.mock.patch.object(core.ConfigManager, "_send_mode_of", staticmethod(send_mode_of_with_reader)):
+                cm.send_mode_now()
+            self.assertEqual(seen, ["OFF"],
+                             "a reader during the switch update took the stale ON after OFF was written to disk")
+
+
+class _GatewayWithRealSwitch:
+    """A SenderGateway whose switch is a real ConfigManager on a temp settings file."""
+
+    def __init__(self, mode: str):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = Path(self._dir.name) / "settings.json"
+        _write_switch(self.path, mode, 1_000_000_000)
+        self.cfg = core.ConfigManager(config_path=self.path)
+        gw = object.__new__(core.SenderGateway)
+        gw.cfg = self.cfg
+        gw.ledger = None
+        gw._reserve_exchange_order_slot = lambda paced=True: 0
+        self.gw = gw
+        self.exchange = unittest.mock.Mock()
+        self.exchange.order = unittest.mock.Mock(
+            return_value={"status": "ok", "response": {"type": "order", "data": {"statuses": []}}})
+
+    def place(self, tif: str, lifecycle: str):
+        with unittest.mock.patch.object(core, "FOLLOWER_NETWORK", "testnet"):
+            try:
+                return self.gw._place_order(self.exchange, "BTC", True, 1.0, 10.0, tif, lifecycle == "EXIT",
+                                            {}, lifecycle=lifecycle)
+            except Exception as exc:  # a refusal by exception is acceptable; sending is not
+                return exc
+
+    def close(self):
+        self._dir.cleanup()
+
+
+class RealSwitchOffAndCloseOnly(unittest.TestCase):
+    def test_off_sends_nothing_for_ioc_and_gtc(self):
+        for tif in ("Ioc", "Gtc"):
+            with self.subTest(tif=tif):
+                h = _GatewayWithRealSwitch("OFF")
+                try:
+                    h.place(tif, "ENTRY")
+                    self.assertFalse(h.exchange.order.called, f"OFF on disk still sent a {tif} entry")
+                finally:
+                    h.close()
+
+    def test_close_only_blocks_entries_for_ioc_and_gtc(self):
+        for tif in ("Ioc", "Gtc"):
+            with self.subTest(tif=tif):
+                h = _GatewayWithRealSwitch("CLOSE")
+                try:
+                    h.place(tif, "ENTRY")
+                    self.assertFalse(h.exchange.order.called, f"CLOSE-only sent a {tif} entry")
+                finally:
+                    h.close()
+
+    def test_close_only_still_allows_authorised_reduce(self):
+        # Positive control: closes are sacred, so CLOSE-only must not stop an authorised reduce.
+        h = _GatewayWithRealSwitch("CLOSE")
+        try:
+            h.place("Ioc", "EXIT")
+            self.assertTrue(h.exchange.order.called, "CLOSE-only blocked an authorised reduce")
+        finally:
+            h.close()
+
+
+
+
+# ---- (2) GTC refusal before the wire call: real _send_real entry path -------------------------------------------
+import tempfile as _tf
+_GTC_TMP = Path(_tf.mkdtemp(prefix="gtcrefuse_"))
+os.environ.update({"HL_LIVE_AUDIT_DIR": str(_GTC_TMP), "HL_LIVE_WS_ENABLED": "0", "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
+                   "HL_LIVE_PREWARM_SYMBOL_META": "0", "HL_LIVE_PREWARM_SDK_CLIENT": "0",
+                   "HL_LIVE_MIN_EXCHANGE_ORDER_GAP_MS": "0"})
+_LEADER = "0x" + "b" * 40
+_RESOLVED = {"ok": True, "sdk_coin": "BTC", "raw_coin": "BTC", "sz_decimals": 3, "price_max_decimals": 2,
+             "perp_dexs": [""], "sdk_order_compatible": True, "min_order_value_usd": 10.0, "min_size": 0.001,
+             "status": "OK"}
+
+
+class _GtcRefusalBeforeWire(unittest.TestCase):
+    def test_refusal_before_wire_call_sends_nothing_and_skips_open_order_lookup(self):
+        led = core.ManualLedger(path=_GTC_TMP / "ledger.json")
+        gw = core.SenderGateway(core.ConfigManager(), core.AuditLogWriter(), led)
+        gw._resolve_coin = lambda coin: dict(_RESOLVED)
+        gw._get_exchange_client = lambda *a, **k: object()
+        gw._exchange_client_has_symbol = lambda *a, **k: True
+        gw._validate_final_wire_order = lambda *a, **k: (True, {})
+        gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+        gw._exchange_client_for_coin = lambda raw_coin: (object(), "BTC")
+        gw._pre_send_ownership_gate = lambda intent: (True, {})
+        gw._fresh_exchange_net = lambda coin: 0.0
+        gw.leader_reduced_since = lambda f: 0
+        gw._reserve_exchange_order_slot = lambda paced=True: 0
+        # The switch refuses the order before the wire call (the path _place_order takes for OFF or CLOSE-only).
+        def refused(*a, **k):
+            raise RuntimeError("MASTER_REAL_ORDERS_OFF")
+        gw._place_order = refused
+        lookups = []
+        gw.find_open_entry_order = lambda *a, **k: lookups.append(a) or "999"
+        # Force the missed-entry rule to rest a limit, so the GTC path is the one under test.
+        fill = core.LeaderFill("f-gtc1", _LEADER, "BTC", "BUY", 100.0, 1.0, core.utc_now_ms(), "TEST")
+        it = core.Intent("gtc1", fill, "BUY", 1.0, 100.0, "LIVE", "fixed", "ENTRY_ALLOWED", "ENTRY",
+                         "s1", "", "LONG", 1.0, 1.0, False, False, core.utc_now_ms(), "lifecycle=ENTRY;")
+        orig_decision = core.missed_entry_decision
+        core.missed_entry_decision = lambda *a, **k: {"ok": True, "take": False, "desired_px": 100.0, "reason": "forced", "mult": 1.0,
+                                                      "tolerance": 0.0, "stale": False}
+        dummy_key = "0x" + "1" * 64  # a dummy key for the stubbed client; never a real key
+        patches = [
+            unittest.mock.patch.dict(os.environ, {"HL_LIVE_HL_PRIVATE_KEY": dummy_key}),
+            unittest.mock.patch.object(core, "HLAccount", type("StubAccount", (), {"from_key": staticmethod(lambda k: object())})),
+            unittest.mock.patch.object(core, "HLExchange", lambda *a, **k: object()),
+            unittest.mock.patch.object(core, "HL_SDK_IMPORT_ERROR", None),
+            unittest.mock.patch.object(core, "FOLLOWER_NETWORK", "testnet"),
+            unittest.mock.patch.object(core, "follower_mid", lambda coin: 100.0),
+            unittest.mock.patch.object(core, "follower_position_mark", lambda coin: 100.0),
+        ]
+        try:
+            for pt in patches:
+                pt.start()
+            ok, status, res = gw._send_real(it)
+        finally:
+            for pt in reversed(patches):
+                pt.stop()
+            core.missed_entry_decision = orig_decision
+        self.assertEqual(lookups, [], "a refusal before the wire call still looked up open orders, so it can report a resting send")
+        self.assertFalse(res.get("exchange_called"), "a refusal before the wire call was reported as exchange_called")
+        self.assertFalse(ok)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
