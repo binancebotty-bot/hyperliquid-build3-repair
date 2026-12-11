@@ -56,17 +56,36 @@ class OutageClassifierUnresolvedTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("UNRESOLVED=1 of 1", result.stdout)
 
+    def test_chained_merge_cannot_pass_without_direct_head_evidence(self):
+        result = self.run_audit(["a"], recon=[
+            ("a", "MERGED_INTO_HEAD_COPY", "merged_into=b"),
+            ("b", "MERGED_INTO_HEAD_COPY", "merged_into=missing"),
+        ])
+        self.assertIn("MERGED_BLOCKED_MERGED_INTO_HEAD_COPY", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("UNRESOLVED=1 of 1", result.stdout)
+
+    def test_exchange_call_error_needing_review_cannot_pass(self):
+        result = self.run_audit(["uncertain"], recon=[
+            ("uncertain", "EXCHANGE_CALL_ERROR_REVIEW_REQUIRED", ""),
+        ])
+        self.assertIn("BLOCKED_EXCHANGE_CALL_ERROR_REVIEW_REQUIRED", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("UNRESOLVED=1 of 1", result.stdout)
+
     def test_proven_send_and_named_skips_keep_their_results(self):
         complete = self.run_audit(
-            ["head", "sibling", "flat", "net"],
+            ["head", "sibling", "flat", "sibling_skip", "net"],
             intents=[("head", "merged_leader_fills=1:sibling")],
             attempts=[("head", "ORDER_FILLED")],
             recon=[("flat", "MISSED_ENTRY_LEADER_ALREADY_CLOSED", ""),
+                   ("sibling_skip", "MERGED_INTO_HEAD_COPY", "merged_into=flat"),
                    ("net", "CATCHUP_NET_ZERO", "")],
         )
         self.assertEqual(complete.returncode, 0, complete.stdout + complete.stderr)
-        self.assertIn("UNRESOLVED=0 of 4", complete.stdout)
+        self.assertIn("UNRESOLVED=0 of 5", complete.stdout)
         self.assertIn("MERGED_SENT", complete.stdout)
+        self.assertIn("MERGED_SKIPPED_FLAT", complete.stdout)
 
 
 if __name__ == "__main__":
