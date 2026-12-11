@@ -115,7 +115,7 @@ SNAP_DIR = DATA_DIR / "snapshots"
 
 USER_WALLET = (os.getenv("HL_USER_WALLET") or "0x7ae3b08bb4e7b085c6db5d635b96bec9715e9205").lower()
 DEFAULT_NORM_BASE = 100.0
-DEFAULT_LEADER_EQUITY = 10_000.0
+# INVARIANT: backlog item 6 (silent numeric default removed, UI side only), coordinator 20261211 12:46Z
 DEFAULT_FIXED_NOTIONAL = 100.0
 DEFAULT_FEE_BPS = 5.0
 DEFAULT_COPY_FRICTION_BPS = 0.0
@@ -836,7 +836,8 @@ def load_ui_state() -> Dict[str, Any]:
         "copy_mode": mode,
         "normalisation_mode": norm_mode,
         "fixed_notional": max(0.01, fnum(raw.get("fixed_notional"), DEFAULT_FIXED_NOTIONAL)),
-        "leader_equity_base": max(1.0, fnum(raw.get("leader_equity_base"), DEFAULT_LEADER_EQUITY)),
+        # INVARIANT: backlog item 6 (silent numeric default removed, UI side only), coordinator 20261211 12:46Z
+        "leader_equity_base": (max(1.0, fnum(raw.get("leader_equity_base"), 1.0)) if raw.get("leader_equity_base") not in (None, "") else None),
         "fee_bps": max(0.0, fnum(raw.get("fee_bps"), DEFAULT_FEE_BPS)),
         "copy_friction_bps": max(0.0, fnum(raw.get("copy_friction_bps"), DEFAULT_COPY_FRICTION_BPS)),
         "wallet_config": _clean_wallet_config(raw.get("wallet_config", {})),
@@ -4884,6 +4885,9 @@ def model_copy_notional(fill: RawFill, ui: Dict[str, Any]) -> float:
     cfg = effective_wallet_ui(fill.wallet, ui)
     if cfg["copy_mode"] == "fixed":
         return cfg["fixed_notional"]
+    # INVARIANT: backlog item 6 (silent numeric default removed, UI side only), coordinator 20261211 12:46Z
+    if not cfg.get("leader_equity_base"):
+        return 0.0  # leader equity not set: the UI model does not size; nothing is invented
     leader_notional = abs(fill.price * fill.size)
     return leader_notional * (cfg["norm_base"] / cfg["leader_equity_base"])
 
@@ -4894,6 +4898,9 @@ def model_copy_notional_for_size(fill: RawFill, ui: Dict[str, Any], leader_size_
     frac = abs(leader_size_units) / full_size if full_size > 0 else 1.0
     if cfg["copy_mode"] == "fixed":
         return cfg["fixed_notional"] * frac
+    # INVARIANT: backlog item 6 (silent numeric default removed, UI side only), coordinator 20261211 12:46Z
+    if not cfg.get("leader_equity_base"):
+        return 0.0  # leader equity not set: the UI model does not size; nothing is invented
     leader_notional = abs(fill.price * leader_size_units)
     return leader_notional * (cfg["norm_base"] / cfg["leader_equity_base"])
 
