@@ -19,6 +19,7 @@ class MissingMidNoGuess(unittest.TestCase):
         gw._pre_exchange_asset_safety = mock.Mock(return_value=(True, {}))
         gw._format_limit_px = mock.Mock(return_value=10.0)
         gw._fetch_all_mids = mock.Mock(return_value=mids)
+        gw._fetch_all_mids_snapshot = mock.Mock(return_value=(0, mids))
         gw._already_resting_block = mock.Mock(return_value=None)
         gw._place_order = mock.Mock(return_value={})
         gw._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))
