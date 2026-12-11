@@ -151,6 +151,137 @@ def main() -> None:
     with open(os.path.join(os.environ["HL_LIVE_AUDIT_DIR"], "copy_poll_state.json"), "w") as _f:
         _json.dump({"last_copy_poll_ms": int(_time.time() * 1000), "last_exchange_snapshot_refresh_ms": int(_time.time() * 1000), "last_exchange_snapshot_id": "snap-seed"}, _f)
 
+    # P0-3a: an IOC refusal and a real fake-I/O GTC timeout have distinct durable identities.
+    from unittest.mock import patch
+
+    def resting_identity_case(case, public):
+        registry = tmp / f"identity-{case}-{public}.json"
+        c.atomic_write_json(registry, {})
+        config(marketable_bps=20)
+        settings = c.load_json(c.LIVE_CONFIG_FILE, {})
+        settings["auto_send_enabled"] = True
+        c.atomic_write_json(c.LIVE_CONFIG_FILE, settings)
+        c.atomic_write_json(c.EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {"snapshot_id": "snap-seed", "assetPositions": []})
+        set_mids(100.2, 100)
+        misses, calls, snapshots, lookups, transport = [], [], [], [], []
+        open_rows = []
+        f = fill("BUY")
+        led = c.ManualLedger(path=tmp / f"intent-identity-{seq[0]}.json")
+        with patch.object(c, "day_notional_usd", lambda _coin: 100000), patch.object(c, "EXPOSURE_FETCHER", lambda payload: [] if payload.get("type") == "perpDexs" else {"assetPositions": [], "marginSummary": {"accountValue": "100000"}}):
+            intent = c.IntentBuilder(c.ConfigManager(), led).build(f)
+
+        def journal():
+            return [r for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV) if r["intent_id"] == intent.intent_id]
+
+        class TimeoutAfterGtc(FakeExchange):
+            def order(self, coin, is_buy, size, px, tif, reduce_only=False, cloid=None):
+                kind, cid = tif["limit"]["tif"], str(cloid).lower()
+                calls.append((kind, cid))
+                try:
+                    pending = [r for r in journal() if r["cloid"].lower() == cid and r["status"] == "pending_send"]
+                    snapshots.append(pending[-1] if pending else {})
+                except Exception as exc:
+                    misses.append(repr(exc))
+                if len(calls) == 1 and kind == "Ioc":
+                    return NO_MATCH
+                if len(calls) != 2 or kind != "Gtc":
+                    misses.append(f"unexpected call {calls[-1]}")
+                    raise RuntimeError("unexpected offline wire call")
+                row = {"coin": coin, "side": "B", "limitPx": str(px), "origSz": str(size)}
+                actual = {**row, "oid": 9001, "cloid": cid}
+                prior = {**row, "oid": 9003, "cloid": calls[0][1]}
+                foreign = {**row, "oid": 9002, "cloid": "0x" + "f" * 32}
+                choices = {
+                    "own": [foreign, prior, actual],
+                    "foreign": [foreign, prior],
+                    "no-row-cloid": [{**row, "oid": 9001}],
+                    "no-attempt-cloid": [prior],
+                    "conflict": [actual, {**actual, "oid": 9004}],
+                    "conflict-reversed": [{**actual, "oid": 9004}, actual],
+                    "duplicate": [actual, {**actual, "oid": "9001"}],
+                    "invalid-plus-owned": [actual, {**actual, "oid": True}],
+                }
+                open_rows.extend(choices.get(case, [{**actual, "oid": invalid.get(case)}]))
+                raise TimeoutError("fake GTC reply lost")
+
+        invalid = {"null": None, "blank": "", "str-none": "None", "text": "abc",
+                   "bool": True, "zero": 0, "negative": -1, "fraction": 1.5, "integral-float": 1.0}
+        fake = TimeoutAfterGtc()
+        with patch.object(c, "LEADER_NETWORK", c.FOLLOWER_NETWORK), \
+             patch.object(c, "RESTING_ENTRY_ORDERS_FILE", registry), \
+             patch.object(c, "OPEN_ORDERS_FETCHER", lambda _p: open_rows), \
+             patch.dict(os.environ, {"HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64,
+                                     "HL_LIVE_MOCK_SEND": "0", "HL_LIVE_MISSED_ENTRY_RULE": "1",
+                                     "HL_LIVE_ENTRY_IOC_RETRY_BPS": "20", "HL_LIVE_MAX_ENTRY_IOC_RETRY_BPS": "20"}), \
+             patch.object(c, "HLAccount", object), patch.object(c, "HLExchange", object):
+            gw = gateway(fake)
+            real_lookup = gw.find_open_entry_order
+            real_place = gw._place_order
+
+            def lookup(*args, **kwargs):
+                lookups.append((kwargs.get("cloid"), journal()))
+                return real_lookup(*args, **kwargs)
+
+            def place(*args, **kwargs):
+                try:
+                    return real_place(*args, **kwargs)
+                except TimeoutError:
+                    if case == "no-attempt-cloid":
+                        if args[5] != "Gtc" or not journal() or journal()[-1]["status"] != "ORDER_UNKNOWN":
+                            misses.append("missing actual GTC exception journal")
+                        args[7].pop("send_cloid", None)
+                    raise
+
+            def unexpected_transport(*args, **kwargs):
+                transport.append("real HTTP")
+                raise RuntimeError("unexpected real HTTP in isolated fixture")
+
+            with patch.object(gw, "find_open_entry_order", lookup), patch.object(gw, "_place_order", place), \
+                 patch.object(requests.sessions.Session, "request", unexpected_transport):
+                if public:
+                    ok, status = gw.send_if_allowed(intent)
+                    result = {}
+                else:
+                    ok, status, result = gw._send_real(intent)
+
+        rows = journal()
+        registry_rows = c.load_json(registry, {})
+        short = f"P03_{'PUBLIC' if public else 'DIRECT'}_{case}"
+        wire_ok = (not misses and not transport and not fake.cancels and [x[0] for x in calls] == ["Ioc", "Gtc"]
+                   and calls[0][1] != calls[1][1] and len(snapshots) == 2 and all(snapshots)
+                   and snapshots[0]["attempt_id"] != snapshots[1]["attempt_id"])
+        check(short + "_TWO_DURABLE_ATTEMPTS", wire_ok, str((status, intent.decision, intent.reason, calls, misses, transport)))
+        if not wire_ok:
+            return
+        a1, c1 = snapshots[1]["attempt_id"], calls[1][1]
+        check(short + "_EXACT_LOOKUP",
+              ((not lookups) if case == "no-attempt-cloid" else
+               len(lookups) == 1 and lookups[0][0] == c1 and lookups[0][1][-1]["status"] == "ORDER_UNKNOWN"),
+              str([(needle, records[-1]["status"] if records else "") for needle, records in lookups]))
+        owned = case in {"own", "duplicate"}
+        check(short + "_DISPOSITION", (ok and status == "ORDER_RESTING" and set(registry_rows) == {"9001"}
+              and registry_rows["9001"]["cloid"] == c1 and (public or result["oid"] == "9001")) if owned else
+              (not ok and status == "EXCHANGE_ERROR" and not registry_rows
+               and (public or result.get("terminal_state") == "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN")),
+              str((status, result.get("oid"), list(registry_rows))))
+        if public:
+            same_attempt = [r for r in rows if r["attempt_id"] == a1]
+            last = same_attempt[-1]
+            check(short + "_LATEST_DURABLE", last["cloid"].lower() == c1 and (
+                  (last["status"] == "ORDER_RESTING" and last["exchange_order_id"] == "9001") if owned else
+                  (last["terminal_state"] == "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN" and not last["exchange_order_id"])),
+                  str((last["status"], last["terminal_state"], last["cloid"])))
+
+    for public in (False, True):
+        for case in ("own", "foreign", "no-row-cloid", "no-attempt-cloid", "conflict", "conflict-reversed",
+                     "duplicate", "invalid-plus-owned", "null", "blank", "str-none", "text", "bool",
+                     "zero", "negative", "fraction", "integral-float"):
+            resting_identity_case(case, public)
+    if "--resting-identity-only" in sys.argv:
+        failed = sum(not ok for _, ok in RESULTS)
+        print(f"TOTAL={len(RESULTS)} FAILED={failed}")
+        raise SystemExit(int(bool(failed)))
+
     # ---- M2: one network ---------------------------------------------------------------------------
     saved_leader = c.LEADER_NETWORK
     c.LEADER_NETWORK = c.FOLLOWER_NETWORK

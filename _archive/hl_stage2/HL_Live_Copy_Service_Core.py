@@ -6579,7 +6579,8 @@ class SenderGateway:
                 notes=(f"stop: cancelling resting entry limits raised {exc!r}; check open orders on the exchange"))
             return []
 
-    def _register_resting_entry(self, intent: Intent, sdk_coin: str, oid: str, px: float, size: float, why: str) -> None:
+    def _register_resting_entry(self, intent: Intent, sdk_coin: str, oid: str, px: float, size: float, why: str,
+                                cloid: Optional[str] = None) -> None:
         """Record a resting missed-entry limit. If the leader already reduced that position after the fill this
         limit copies (seen by another thread while the limit was being placed), withdraw it at once."""
         if not oid:
@@ -6590,7 +6591,7 @@ class SenderGateway:
             "sdk_coin": sdk_coin, "side": intent.copy_side, "limit_px": px, "size": size, "intent_id": intent.intent_id,
             "leader_fill_id": intent.fill.leader_fill_id, "leader_fill_ms": int(fnum(intent.fill.timestamp_ms, 0)),
             "leader_price": intent.fill.price, "placed_ms": utc_now_ms(), "why": why,
-            "cloid": generate_cloid(intent.intent_id),
+            "cloid": generate_cloid(intent.intent_id) if cloid is None else cloid,
         }
         with self._resting_lock:
             self._resting_entries[str(oid)] = row
@@ -7263,15 +7264,19 @@ class SenderGateway:
         dex = text.split(":", 1)[0].strip().lower() if ":" in text else ""
         res = _XNET.post_many(OPEN_ORDERS_FETCHER, [{"type": "openOrders", "user": USER_WALLET, **({"dex": dex} if dex else {})}],
                               HL_INFO_URL, HTTP_TIMEOUT_SEC)[0]
+        matches = set()
         for o in (res.get("data") if res.get("ok") and isinstance(res.get("data"), list) else []):
             if (isinstance(o, dict) and str(o.get("coin", "")).upper() == str(sdk_coin).upper()
                     and str(o.get("side", "")).upper() == ("B" if side == "BUY" else "A")
                     and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)
                     and str(o.get("cloid") or "").strip().lower() == want_cloid):
-                # INVARIANT: review of 28b76b28 (2): a null or non-numeric oid is no order id; it is never a resting order.
-                found = "" if o.get("oid") is None else str(o.get("oid")).strip()
-                return found if found and found.lower() != "none" else ""
-        return ""
+                raw_oid = o.get("oid")
+                digits = str(raw_oid).strip() if type(raw_oid) in (int, str) else ""
+                # Only a positive integer OID identifies a resting order; identical rows can repeat.
+                if not digits.isascii() or not digits.isdecimal() or not digits.lstrip("0"):
+                    return ""
+                matches.add(digits.lstrip("0"))
+        return next(iter(matches)) if len(matches) == 1 else ""
 
     @staticmethod
     def _px_passive(raw_px: float, price_max_dec: int, buy: bool) -> float:
@@ -7314,7 +7319,8 @@ class SenderGateway:
                 f"moved_against_bps={missed.get('adverse_bps', 0.0):.2f}; limit at leader price={px}; "
                 "rests until filled or the leader reduces/closes; reconcile on the exchange if needed")
         if ok and status == "ORDER_RESTING":
-            self._register_resting_entry(intent, sdk_coin, oid, px, size, why)
+            self._register_resting_entry(intent, sdk_coin, oid, px, size, why,
+                                         cloid=str(timing.get("send_cloid") or ""))
             if not missed.get("take"):  # Boss 12-08 tolerance ruling: open outside tolerance rests at leader price + alert
                 self.audit.append_reconciliation(
                     "MISSED_ENTRY_TOLERANCE", "OPEN_OUTSIDE_TOLERANCE_REST_AT_LEADER",
@@ -9736,6 +9742,7 @@ class SenderGateway:
         # T1a: write the pending_send row (with the cloid) before the one physical call, then replace it below
         cloid = str(timing.get("send_cloid") or generate_cloid(intent.intent_id))
         timing["send_cloid"] = cloid
+        gtc_cloid = cloid if rest_now else ""
         try:
             self._begin_pending_send(intent, "Gtc" if rest_now else "Ioc", "REAL_GTC" if rest_now else "REAL_IOC",
                                      limit_px, wire_size, cloid, timing)
@@ -9891,7 +9898,7 @@ class SenderGateway:
                                                                         intent.copy_side) is None:
                     gtc_px = rest_px
                     # ORD-001: the resting GTC is a new physical order at a new price, so it gets its own durable cloid.
-                    rest_cloid = generate_cloid(f"{intent.intent_id}:rest-gtc:{rest_px}")
+                    rest_cloid = gtc_cloid = generate_cloid(f"{intent.intent_id}:rest-gtc:{rest_px}")
                     rest_response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, rest_px,
                                                       "Gtc", False, timing, "missed_entry_limit_started_ms",
                                                       cloid=rest_cloid, lifecycle=lifecycle, intent=intent)
@@ -9994,14 +10001,16 @@ class SenderGateway:
                     "notes": f"refused before the exchange call ({error_text}); no order was sent",
                 }
             if gtc_px > 0:
+                # The rejected IOC's journal flag must not suppress final disposition of this GTC.
+                timing.pop("_terminal_row_written", None)
                 oid = ""
-                try:
-                    # INVARIANT: review of 28b76b28 (1), coordinator 20261211 14:58Z: the attempt that went out may carry a
-                    # distinct cloid (IOC-to-GTC fallback), so look up the identity _place_order recorded for it.
-                    oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size,
-                                                     cloid=str(timing.get("send_cloid") or cloid))
-                except Exception as find_exc:
-                    log_error("find_open_entry_order", find_exc)
+                attempt_cloid = str(timing.get("send_cloid") or "").strip()
+                if attempt_cloid and attempt_cloid == gtc_cloid and timing.get("send_attempt_id"):
+                    try:
+                        oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size,
+                                                         cloid=attempt_cloid)
+                    except Exception as find_exc:
+                        log_error("find_open_entry_order", find_exc)
                 if oid:
                     return self._resting_entry_result(
                         intent, sdk_coin, {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": oid}}]}}},
@@ -10010,8 +10019,8 @@ class SenderGateway:
                           "not found in open orders; check open orders on the exchange")
                 return False, "EXCHANGE_ERROR", {
                     "exchange_response": {}, "oid": "", "limit_px": gtc_px, "wire_size": wire_size,
-                    "exchange_called": True, "cloid": timing.get("send_cloid", ""),
-                    "error": error_text, "timing": timing, "reject_category": reject_category,
+                    "exchange_called": True, "cloid": gtc_cloid,
+                    "error": error_text, "timing": {**timing, "send_cloid": gtc_cloid}, "reject_category": reject_category,
                     "terminal_state": "MISSED_ENTRY_LIMIT_OUTCOME_UNKNOWN", "operator_action": "MANUAL_REVIEW_CHECK_OPEN_ORDERS",
                     "reduce_only_sent": False, "notes": detail,
                 }
