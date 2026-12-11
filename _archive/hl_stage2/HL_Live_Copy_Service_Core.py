@@ -3630,7 +3630,8 @@ class CycleSummary:
 class ConfigManager:
     def __init__(self, config_path: Optional[Path] = None):
         self.config_path = config_path or LIVE_CONFIG_FILE
-        self._switch_mtime = self._mtime()
+        self._switch_lock = threading.RLock()  # re-entrant: a nested read on the same thread must not self-deadlock
+        self._switch_state: Tuple[int, Optional[str]] = (self._mtime(), None)  # (mtime, mode) published as one value
         # Boss ruling (8 Dec): an unreadable settings file must NOT stop the engine starting. It starts in
         # CLOSES-ONLY degraded mode: entries blocked, closes still sent, the fault named loudly, and entries
         # resume on their own once the file reads clean again.
@@ -3700,15 +3701,21 @@ class ConfigManager:
         start of the cycle. OFF on disk stops the next order at once; arming (from OFF) still waits for the next cycle."""
         if self.send_mode == "OFF":
             return "OFF"
+        # INVARIANT: review of dbc5f3ee (1), coordinator 20261211 14:32Z. The cached (mtime, mode) pair is published as ONE
+        # tuple under one lock, and a refresh only replaces it with a generation at least as new as the one held. A
+        # reader that finds the cached mtime equal to the file's mtime takes the cache; anything else refreshes under the lock.
         mtime = self._mtime()
-        if mtime and mtime != self._switch_mtime:
-            fresh = load_json_strict(self.config_path, None)
-            if isinstance(fresh, dict):
-                # INVARIANT: review of 886f4402 (1), coordinator 20261211 14:12Z. Publish the mode BEFORE the mtime
-                # that marks it current, so a reader that sees the new mtime can never take the previous mode.
-                self._switch_mode = self._send_mode_of(fresh)
-                self._switch_mtime = mtime
-        return getattr(self, "_switch_mode", None) or self.send_mode
+        state = self._switch_state
+        if mtime and mtime != state[0]:
+            with self._switch_lock:
+                state = self._switch_state
+                mtime = self._mtime()  # re-stat under the lock: a refresh that won the race has already published it
+                if mtime and mtime != state[0]:
+                    fresh = load_json_strict(self.config_path, None)
+                    if isinstance(fresh, dict) and mtime >= state[0]:  # a stale generation never replaces a newer one
+                        self._switch_state = (mtime, self._send_mode_of(fresh))
+                    state = self._switch_state
+        return state[1] or self.send_mode
 
     def _load(self) -> Dict[str, Any]:
         cfg = load_json_strict(self.config_path, {})
@@ -9981,7 +9988,7 @@ class SenderGateway:
                     "exchange_called": False, "cloid": timing.get("send_cloid", ""), "error": error_text,
                     "timing": timing, "reject_category": reject_category,
                     "terminal_state": "NO_SEND_REFUSED_BEFORE_WIRE", "operator_action": "NO_SEND",
-                    "reduce_only_sent": False,
+                    "reduce_only_sent": False, "write_send_attempt": True,
                     "notes": f"refused before the exchange call ({error_text}); no order was sent",
                 }
             if gtc_px > 0:
@@ -10026,6 +10033,8 @@ class SenderGateway:
                 "cloid": timing.get("send_cloid", ""), "error": error_text, "timing": timing,
                 "reject_category": reject_category,
                 "reduce_only_sent": use_reduce_only,
+                # INVARIANT: review of dbc5f3ee (2): a refusal before the wire call is a durable no-send row, not a dropped detail
+                "write_send_attempt": not bool(timing.get("_physical_order_called")),
             }
 
     def _get_account(self, Account: Any, private_key: str) -> Any:

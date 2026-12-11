@@ -211,5 +211,83 @@ class FindOpenEntryOrderOwnership(unittest.TestCase):
 
 
 
+
+class NoWireRefusalIsDurable(unittest.TestCase):
+    """Coordinator review of dbc5f3ee (2): a refusal before the wire call must carry write_send_attempt so the
+    result is recorded as a durable no-send completion (the detail is not discarded). Separate GTC and IOC cases."""
+
+    def _run(self, take: bool):
+        t = _GtcRefusalBeforeWire("test_refusal_before_wire_call_sends_nothing_and_skips_open_order_lookup")
+        led = core.ManualLedger(path=_GTC_TMP / ("ledger_%s.json" % take))
+        gw = core.SenderGateway(core.ConfigManager(), core.AuditLogWriter(), led)
+        gw._resolve_coin = lambda coin: dict(_RESOLVED)
+        gw._get_exchange_client = lambda *a, **k: object()
+        gw._exchange_client_has_symbol = lambda *a, **k: True
+        gw._validate_final_wire_order = lambda *a, **k: (True, {})
+        gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+        gw._exchange_client_for_coin = lambda raw_coin: (object(), "BTC")
+        gw._pre_send_ownership_gate = lambda intent: (True, {})
+        gw._fresh_exchange_net = lambda coin: 0.0
+        gw.leader_reduced_since = lambda f: 0
+        gw._reserve_exchange_order_slot = lambda paced=True: 0
+        gw._place_order = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("MASTER_REAL_ORDERS_OFF"))
+        fill = core.LeaderFill("f-nw-%s" % take, _LEADER, "BTC", "BUY", 100.0, 1.0, core.utc_now_ms(), "TEST")
+        it = core.Intent("nw-%s" % take, fill, "BUY", 1.0, 100.0, "LIVE", "fixed", "ENTRY_ALLOWED", "ENTRY",
+                         "s1", "", "LONG", 1.0, 1.0, False, False, core.utc_now_ms(), "lifecycle=ENTRY;")
+        orig = core.missed_entry_decision
+        core.missed_entry_decision = lambda *a, **k: {"ok": True, "take": take, "desired_px": 100.0, "cap_px": 100.0,
+                                                      "reason": "forced", "mult": 1.0, "tolerance": 0.0, "stale": False}
+        dummy_key = "0x" + "1" * 64
+        patches = [
+            unittest.mock.patch.dict(os.environ, {"HL_LIVE_HL_PRIVATE_KEY": dummy_key}),
+            unittest.mock.patch.object(core, "HLAccount", type("StubAccount", (), {"from_key": staticmethod(lambda k: object())})),
+            unittest.mock.patch.object(core, "HLExchange", lambda *a, **k: object()),
+            unittest.mock.patch.object(core, "HL_SDK_IMPORT_ERROR", None),
+            unittest.mock.patch.object(core, "FOLLOWER_NETWORK", "testnet"),
+            unittest.mock.patch.object(core, "follower_mid", lambda coin: 100.0),
+            unittest.mock.patch.object(core, "follower_position_mark", lambda coin: 100.0),
+        ]
+        try:
+            for pt in patches:
+                pt.start()
+            return gw._send_real(it)
+        finally:
+            for pt in reversed(patches):
+                pt.stop()
+            core.missed_entry_decision = orig
+
+    def test_gtc_refusal_is_a_durable_no_send(self):
+        ok, status, res = self._run(take=False)
+        self.assertFalse(res.get("exchange_called"))
+        self.assertTrue(res.get("write_send_attempt"),
+                        f"GTC refusal before the wire call has no write_send_attempt, so its detail is discarded: {status}")
+
+    def test_ioc_refusal_is_a_durable_no_send(self):
+        ok, status, res = self._run(take=True)
+        self.assertFalse(res.get("exchange_called"))
+        self.assertTrue(res.get("write_send_attempt"),
+                        f"IOC refusal before the wire call has no write_send_attempt, so its detail is discarded: {status}")
+
+
+
+class RealTransitionWhileSlotWaits(unittest.TestCase):
+    """Coordinator review of dbc5f3ee (1): a transition on the real settings file while an order waits for its slot
+    must stop that order; the reader publishes the new (mode, mtime) pair before any later reader can see it."""
+
+    def test_real_file_off_during_slot_wait_sends_nothing(self):
+        h = _GatewayWithRealSwitch("ON")
+        try:
+            def wait_then_file_turns_off(paced=True):
+                _write_switch(h.path, "OFF", 2_000_000_000)  # a real write, newer mtime, during the wait
+                return 0
+            h.gw._reserve_exchange_order_slot = wait_then_file_turns_off
+            h.place("Ioc", "ENTRY")
+            self.assertFalse(h.exchange.order.called, "switch went OFF on disk during the slot wait, but the order was sent")
+            self.assertEqual(h.cfg.send_mode_now(), "OFF")
+            self.assertEqual(h.cfg.send_mode_now(), "OFF")
+        finally:
+            h.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
