@@ -85,7 +85,8 @@ class _OwnFillAfterRestart:
 
 
 def _live_fill_rows_for(copy_fill_id):
-    return [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if copy_fill_id in str(r.values())]
+    """Exact match on the copy fill id column (not a substring of the whole row)."""
+    return [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if r.get("copy_fill_id") == copy_fill_id]
 
 
 class AstraP1aRestartMatcher(unittest.TestCase):
@@ -214,6 +215,66 @@ class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
             restarted.copy_poll_once(c.CycleSummary(), hot=False)
 
         self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-retry-1")), 1, "the first own fill is booked exactly once across failed write, retry and restart")
+
+
+class AstraP1aCrashWindowRed(unittest.TestCase):
+    """RED (expected to fail on 3f1f3129). Crash window: the baseline checkpoint write fails, the process dies with no retry
+    and no flush, and the restarted Core must still book the first own fill exactly once. The engine does not reload
+    intents from ORDER_INTENTS_CSV on start (intents_by_id is filled only in-process), so the intent is supplied to the
+    restarted Core here; that gap is the reason this test is red."""
+    def setUp(self):
+        _fresh_state()
+
+    def test_crash_before_checkpoint_does_not_swallow_first_own_fill(self):
+        real_write = c.atomic_write_json
+        armed = {"on": False, "fired": 0}
+
+        def failing_write(path, payload, *a, **k):
+            if armed["on"] and Path(path) == Path(c.CORE_RUNTIME_STATE_FILE):
+                armed["fired"] += 1
+                raise OSError("injected crash-window failure on the core runtime checkpoint")
+            return real_write(path, payload, *a, **k)
+
+        now = c.utc_now_ms()
+        leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-crash", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
+                              size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
+        intent = c.Intent(intent_id="astra-p1a-intent-crash", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s-crash", position_id="p",
+                          position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
+                          reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
+        cursor_before = c.copy_cursor_ms()
+
+        with mock.patch.object(c, "atomic_write_json", side_effect=failing_write):
+            core1 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            core1.copy_ingestor = EmptyPoll()
+            armed["on"] = True
+            try:
+                core1.copy_poll_once(c.CycleSummary(), hot=False)
+            except OSError:
+                pass
+            finally:
+                armed["on"] = False
+            del core1  # the process dies here: no retry, no flush
+
+            self.assertEqual(armed["fired"], 1, "the checkpoint failure must have happened")
+            self.assertFalse(bool(c.load_json(c.CORE_RUNTIME_STATE_FILE, {}).get("copy_account_baseline_set")),
+                             "the disk baseline must be absent after the failed checkpoint")
+            self.assertEqual(c.copy_cursor_ms(), cursor_before, "the copy cursor must be unchanged after the failed checkpoint")
+
+            core2 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart from disk
+            core2.intents_by_id = {intent.intent_id: intent}  # the persisted intent (see the class note)
+            core2.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
+            summary = c.CycleSummary()
+            core2.copy_poll_once(summary, hot=False)
+
+        rows = _live_fill_rows_for("astra-p1a-own-crash-1")
+        self.assertEqual(len(rows), 1, f"the first own fill must be booked once, not swallowed as history: status={summary.copy_account_status}")
+        row = rows[0]
+        self.assertEqual(row["intent_id"], "astra-p1a-intent-crash")
+        self.assertEqual(row["leader_wallet"], W)
+        self.assertEqual(row["side"], "BUY")
+        self.assertAlmostEqual(float(row["fill_size"]), 0.01, places=9)
+        self.assertEqual(row["sleeve_id"], "s-crash")
 
 
 if __name__ == "__main__":
