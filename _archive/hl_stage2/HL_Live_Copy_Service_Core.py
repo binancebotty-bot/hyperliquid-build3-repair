@@ -7268,7 +7268,9 @@ class SenderGateway:
                     and str(o.get("side", "")).upper() == ("B" if side == "BUY" else "A")
                     and abs(fnum(o.get("limitPx")) - px) <= 1e-9 * max(1.0, px) and abs(fnum(o.get("origSz") or o.get("sz")) - size) <= 1e-9 * max(1.0, size)
                     and str(o.get("cloid") or "").strip().lower() == want_cloid):
-                return str(o.get("oid", ""))
+                # INVARIANT: review of 28b76b28 (2): a null or non-numeric oid is no order id; it is never a resting order.
+                found = "" if o.get("oid") is None else str(o.get("oid")).strip()
+                return found if found and found.lower() != "none" else ""
         return ""
 
     @staticmethod
@@ -9994,8 +9996,10 @@ class SenderGateway:
             if gtc_px > 0:
                 oid = ""
                 try:
+                    # INVARIANT: review of 28b76b28 (1), coordinator 20261211 14:58Z: the attempt that went out may carry a
+                    # distinct cloid (IOC-to-GTC fallback), so look up the identity _place_order recorded for it.
                     oid = self.find_open_entry_order(intent.fill.coin, sdk_coin, intent.copy_side, gtc_px, wire_size,
-                                                         cloid=cloid)
+                                                     cloid=str(timing.get("send_cloid") or cloid))
                 except Exception as find_exc:
                     log_error("find_open_entry_order", find_exc)
                 if oid:

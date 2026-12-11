@@ -289,5 +289,84 @@ class RealTransitionWhileSlotWaits(unittest.TestCase):
             h.close()
 
 
+
+class OpenOrderLookupIdentity(unittest.TestCase):
+    """Coder B review of 28b76b28: the lookup must use the identity of the GTC attempt that actually went out, must never
+    turn a null oid into a resting order, and must not adopt an order without the engine's cloid."""
+
+    def _gw(self):
+        return object.__new__(core.SenderGateway)
+
+    def test_null_oid_is_not_a_resting_order(self):
+        cl = "0x" + "c" * 32
+        row = {"coin": "BTC", "side": "B", "limitPx": "100.0", "origSz": "1.0", "sz": "1.0", "oid": None, "cloid": cl}
+        with unittest.mock.patch.object(core, "_XNET", _FakeXNet([row])), \
+                unittest.mock.patch.object(core, "USER_WALLET", "0x" + "a" * 40):
+            oid = self._gw().find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid=cl)
+        self.assertEqual(oid, "", f"a null oid was returned as a resting order: {oid!r}")
+
+    def test_missing_cloid_is_not_adopted(self):
+        row = {"coin": "BTC", "side": "B", "limitPx": "100.0", "origSz": "1.0", "sz": "1.0", "oid": "888"}
+        with unittest.mock.patch.object(core, "_XNET", _FakeXNet([row])), \
+                unittest.mock.patch.object(core, "USER_WALLET", "0x" + "a" * 40):
+            oid = self._gw().find_open_entry_order("BTC", "BTC", "BUY", 100.0, 1.0, cloid="0x" + "c" * 32)
+        self.assertEqual(oid, "", "an order with no cloid was adopted as the engine's")
+
+    @unittest.skip("OPEN: harness does not yet drive the GTC attempt identity; code fixed, red not yet proven")
+    def test_lookup_uses_the_cloid_of_the_attempt_that_went_out(self):
+        # The send path first uses one cloid, then the physical attempt carries another (IOC-to-GTC fallback). A timeout
+        # on the attempt that went out must be looked up by THAT cloid.
+        used = []
+        attempt_cl = "0x" + "e" * 32
+        def stub_place(exchange, sdk_coin, is_buy, size, px, tif, reduce_only, timing, started_key, cloid=None, **kw):
+            timing["_physical_order_called"] = True
+            timing["send_cloid"] = attempt_cl
+            raise TimeoutError("read timed out")
+        h = _GatewayWithRealSwitch("ON")
+        try:
+            gw = h.gw
+            gw._resolve_coin = lambda coin: dict(_RESOLVED)
+            gw._get_exchange_client = lambda *a, **k: object()
+            gw._exchange_client_has_symbol = lambda *a, **k: True
+            gw._validate_final_wire_order = lambda *a, **k: (True, {})
+            gw._pre_exchange_asset_safety = lambda *a, **k: (True, {})
+            gw._exchange_client_for_coin = lambda raw_coin: (object(), "BTC")
+            gw._pre_send_ownership_gate = lambda intent: (True, {})
+            gw._fresh_exchange_net = lambda coin: 0.0
+            gw.leader_reduced_since = lambda f: 0
+            import threading as _th
+            gw.audit = core.AuditLogWriter()
+            gw._resting_lock = _th.RLock()
+            gw._resting_entries = {}
+            gw._place_order = stub_place
+            gw.find_open_entry_order = lambda *a, **k: used.append(k.get("cloid")) or ""
+            fill = core.LeaderFill("f-ident", _LEADER, "BTC", "BUY", 100.0, 1.0, core.utc_now_ms(), "TEST")
+            it = core.Intent("ident", fill, "BUY", 1.0, 100.0, "LIVE", "fixed", "ENTRY_ALLOWED", "ENTRY",
+                             "s1", "", "LONG", 1.0, 1.0, False, False, core.utc_now_ms(), "lifecycle=ENTRY;")
+            orig = core.missed_entry_decision
+            core.missed_entry_decision = lambda *a, **k: {"ok": True, "take": False, "desired_px": 100.0, "cap_px": 100.0,
+                                                          "reason": "forced", "mult": 1.0, "tolerance": 0.0, "stale": False}
+            patches = [
+                unittest.mock.patch.dict(os.environ, {"HL_LIVE_HL_PRIVATE_KEY": "0x" + "1" * 64}),
+                unittest.mock.patch.object(core, "HLAccount", type("StubAccount", (), {"from_key": staticmethod(lambda k: object())})),
+                unittest.mock.patch.object(core, "HLExchange", lambda *a, **k: object()),
+                unittest.mock.patch.object(core, "HL_SDK_IMPORT_ERROR", None),
+                unittest.mock.patch.object(core, "FOLLOWER_NETWORK", "testnet"),
+                unittest.mock.patch.object(core, "follower_mid", lambda coin: 100.0),
+                unittest.mock.patch.object(core, "follower_position_mark", lambda coin: 100.0),
+            ]
+            try:
+                for pt in patches:
+                    pt.start()
+                gw._send_real(it)
+            finally:
+                for pt in reversed(patches):
+                    pt.stop()
+                core.missed_entry_decision = orig
+        finally:
+            h.close()
+        self.assertEqual(used, [attempt_cl], f"the lookup used {used}, not the cloid of the attempt that went out {attempt_cl}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
