@@ -89,8 +89,15 @@ def _live_fill_rows_for(copy_fill_id):
     return [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if r.get("copy_fill_id") == copy_fill_id]
 
 
+def _sleeve(wallet, coin):
+    """The persisted sleeve for (wallet, coin), read from manual_live_positions.json on disk (not from memory)."""
+    raw = c.load_json(c.MANUAL_LIVE_POSITIONS_FILE, {})
+    return ((raw.get("by_wallet") or {}).get(wallet) or {}).get(coin) or {}
+
+
 class AstraP1aRestartMatcher(unittest.TestCase):
-    """(1) The first own fill after a restart goes through the REAL matcher and is booked exactly once."""
+    """SYNTHETIC matcher case, not startup recovery: intents_by_id is injected by hand here. The real-startup case, where
+    intents are loaded from disk, is AstraP1aCrashWindowRed. Matcher mechanics only: booked exactly once across a replay."""
     def setUp(self):
         _fresh_state()
 
@@ -239,7 +246,7 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
         leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-crash", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
                               size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
         intent = c.Intent(intent_id="astra-p1a-intent-crash", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
-                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s-crash", position_id="p",
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id=W + "::ETH", position_id="p",
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
         cursor_before = c.copy_cursor_ms()
@@ -265,17 +272,35 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
             core2 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart from disk
             self.assertIn(intent.intent_id, core2.intents_by_id, "the restarted Core must reload the persisted intent from disk")
             core2.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
+            sleeve_before = _sleeve(W, "ETH")
+            self.assertEqual(float(sleeve_before.get("signed_size", 0.0)), 0.0, "the persisted sleeve is empty before the first own fill")
             summary = c.CycleSummary()
             core2.copy_poll_once(summary, hot=False)
 
         rows = _live_fill_rows_for("astra-p1a-own-crash-1")
         self.assertEqual(len(rows), 1, f"the first own fill must be booked once, not swallowed as history: status={summary.copy_account_status}")
         row = rows[0]
+        self.assertEqual(row["copy_fill_id"], "astra-p1a-own-crash-1")
         self.assertEqual(row["intent_id"], "astra-p1a-intent-crash")
+        self.assertEqual(row["leader_fill_id"], "astra-p1a-leader-crash")
         self.assertEqual(row["leader_wallet"], W)
         self.assertEqual(row["side"], "BUY")
         self.assertAlmostEqual(float(row["fill_size"]), 0.01, places=9)
-        self.assertEqual(row["sleeve_id"], "s-crash")
+        self.assertEqual(row["sleeve_id"], W + "::ETH")
+        sleeve_after_first = _sleeve(W, "ETH")
+        self.assertAlmostEqual(float(sleeve_after_first.get("signed_size", 0.0)), 0.01, places=9,
+                               msg="the persisted sleeve after the first booking must hold the copied quantity")
+        self.assertEqual(sleeve_after_first.get("applied_copy_fill_ids"), ["astra-p1a-own-crash-1"])
+
+        # second restart replays the same exchange fill: the persisted sleeve and the row must not change
+        core3 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core3.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
+        core3.copy_poll_once(c.CycleSummary(), hot=False)
+        sleeve_after_replay = _sleeve(W, "ETH")
+        self.assertAlmostEqual(float(sleeve_after_replay.get("signed_size", 0.0)), 0.01, places=9,
+                               msg="replay after a second restart must not change the persisted sleeve")
+        self.assertEqual(sleeve_after_replay.get("applied_copy_fill_ids"), ["astra-p1a-own-crash-1"])
+        self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-crash-1")), 1, "replay after a second restart must not add a row")
 
 
 if __name__ == "__main__":
