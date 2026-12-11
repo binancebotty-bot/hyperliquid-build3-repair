@@ -12458,12 +12458,23 @@ class CopyFillMatcher:
             return False
 
     def match_and_apply(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> bool:
+        return self._run_copy_match(copy_fill, lambda: self._match_and_apply(copy_fill, intents_by_id))
+
+    def match_cutover_and_apply(self, copy_fill: Dict[str, Any], sent_row: Dict[str, str], oid: str) -> bool:
+        """Book the exact row proven at cutover, never try an index or heuristic fallback."""
+        copy_id = self.copy_fill_id(copy_fill)
+        exch_hash = str(copy_fill.get("hash") or "")
+        if copy_id in self.matched_copy_fill_ids or (exch_hash and exch_hash in self.matched_exchange_hashes):
+            return False
+        return self._run_copy_match(copy_fill, lambda: self._apply_oid_matched_copy_fill(copy_fill, sent_row, oid, copy_id))
+
+    def _run_copy_match(self, copy_fill: Dict[str, Any], apply_match: Callable[[], bool]) -> bool:
         copy_id = self.copy_fill_id(copy_fill)
         retry_claim = False
         result = False
         try:
             with prof("send_lock:copy_fill_apply"):
-                result = self._match_and_apply(copy_fill, intents_by_id)
+                result = apply_match()
         except CopyFillClaimRetry:
             retry_claim = True
         finally:  # only the claim this thread holds is finished or released here; a live sibling's claim is untouched
@@ -13197,9 +13208,6 @@ class LiveCopyCore:
         # INVARIANT: hermes-gpt-control docs/invariants line 21. Attribution only: intents this engine placed are reloaded from disk
         # so a fill after a restart can be attributed to them. Nothing is sent or re-sent by this load.
         self.intents_by_id: Dict[str, Intent] = self._load_persisted_intents()
-        # INVARIANT: hermes-gpt-control docs/invariants line 21. Positive ownership: the exchange order ids this engine recorded
-        # per intent, from the persisted send-attempt rows. Attribution needs one of these OIDs on the copy fill.
-        self._send_evidence_oids: Dict[str, set] = self._load_send_evidence_oids()
         self._entry_sends_blocked_reason: str = ""
         self._held_read_cursor: Dict[str, int] = {}  # leader read position while the saved cursor is held (key stop)
         self._copy_ingest_lock = threading.RLock()  # copy-fill ownership from the cycle and from limit withdrawals
@@ -14986,41 +14994,132 @@ class LiveCopyCore:
                 continue
         return out
 
-    def _load_send_evidence_oids(self) -> Dict[str, set]:
-        """INVARIANT: hermes-gpt-control docs/invariants line 21. intent_id -> exchange order ids recorded for it, from the
-        persisted send-attempt rows. Read only; no send is made."""
-        out: Dict[str, set] = {}
-        for r in iter_audit_history(SEND_ATTEMPTS_CSV):
-            iid = str(r.get("intent_id") or "").strip()
-            oid = CopyFillMatcher._normalize_oid(str(r.get("exchange_order_id") or "").strip()) if str(r.get("exchange_order_id") or "").strip() else ""
-            if iid and oid:
-                out.setdefault(iid, set()).add(oid)
+    @staticmethod
+    def _positive_cutover_oid(value: str) -> str:
+        # Normalize decimal integer strings without float rounding or malformed ID aliases.
+        value = str(value).strip()
+        if not re.fullmatch(r"[0-9]+(?:\.0+)?", value):
+            return ""
+        return value.split(".", 1)[0].lstrip("0")
+
+    @staticmethod
+    def _cutover_send_stamp() -> Optional[tuple]:
+        """Identify the complete set of audit files used by this proof; rotation invalidates it."""
+        try:
+            stamp = []
+            for path in audit_history_paths(SEND_ATTEMPTS_CSV):
+                st = path.stat()
+                stamp.append((path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+            return tuple(stamp)
+        except OSError:
+            return None
+
+    def _cutover_send_rows(self, oids: set, stamp: tuple) -> Dict[str, List[Dict[str, str]]]:
+        """Retain all physical send rows per OID, including owners absent from the intent table."""
+        out: Dict[str, List[Dict[str, str]]] = {}
+        if not oids:
+            return out
+        key = stamp, frozenset(oids)
+        previous = getattr(self, "_cutover_send_scan", None)
+        if previous is not None and previous[0] == key:
+            return previous[1]
+        for path, *_ in stamp:
+            for row in iter_csv_rows(path):
+                oid = self._positive_cutover_oid(row.get("exchange_order_id") or "")
+                if oid in oids:
+                    out.setdefault(oid, []).append(_slim_send_row(row))
+        self._cutover_send_scan = key, out
         return out
 
-    def _attribute_to_persisted_intents(self, copy_fills: List[Dict[str, Any]]) -> set:
-        """INVARIANT: hermes-gpt-control docs/invariants line 21. A copy fill is attributed to an intent only with POSITIVE
-        evidence: its OID equals an exchange order id recorded for that intent in the persisted send rows. Coin, side and
-        time alone never attribute (a foreign or ambiguous fill must not be booked). Only fills at or after the earliest
-        persisted intent are considered, so historical fills never reach the matcher."""
-        done: set = set()
-        if not self.intents_by_id or not self._send_evidence_oids:
-            return done
-        floor = min(int(i.created_at_ms or 0) for i in self.intents_by_id.values()) - 60_000
+    def _cutover_send_owner(self, raw: Dict[str, Any], rows: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+        """Require one positive physical-send owner and bind its exact ledger identity."""
+        def identity(row: Dict[str, str]) -> Tuple[str, str, str, str, str, str]:
+            return (
+                str(row.get("intent_id") or "").strip(),
+                str(row.get("leader_fill_id") or "").strip(),
+                str(row.get("leader_wallet") or "").strip().lower(),
+                str(row.get("coin") or "").strip().upper(),
+                normalise_copy_fill_side(row.get("side") or ""),
+                str(row.get("sleeve_id") or "").strip(),
+            )
+
+        if not rows:
+            return None
+        identities = {identity(row) for row in rows}
+        if len(identities) != 1:
+            return None
+        iid, leader_fill_id, wallet, coin, side, sleeve = next(iter(identities))
+        intent = self.intents_by_id.get(iid)
+        if not intent or not (iid and leader_fill_id and wallet and coin and sleeve and side in {"BUY", "SELL"}):
+            return None
+        if (leader_fill_id, wallet, coin, side, sleeve) != (
+            intent.fill.leader_fill_id, intent.fill.leader_wallet.lower(), intent.fill.coin.upper(),
+            normalise_copy_fill_side(intent.copy_side), intent.sleeve_id,
+        ) or coin != str(raw.get("coin") or "").strip().upper() or side != normalise_copy_fill_side(
+            raw.get("side") or raw.get("dir") or ""
+        ):
+            return None
+        # Some legacy writers used SENT_ACCEPTED. Pending/mock/local/rejected records prove no send.
+        accepted = [row for row in rows if str(row.get("attempt_id") or "").strip()
+                    and str(row.get("status") or "").strip().upper() in {"ORDER_FILLED", "ORDER_RESTING", "SENT_ACCEPTED"}
+                    and str(row.get("order_type") or "").upper() != "NO_SEND_LOCAL_BLOCK"]
+        if not accepted:
+            return None
+        # Preserve the exact persisted send details, but use canonical intent strings for the bound sleeve.
+        owner = dict(accepted[-1])
+        owner.update(leader_wallet=intent.fill.leader_wallet, coin=intent.fill.coin, side=intent.copy_side)
+        return owner
+
+    def _process_cutover_copy_fills(
+        self, fills: List[Dict[str, Any]], pending_ids: set, baseline: bool, poll_end_ms: int
+    ) -> Optional[Tuple[List[Dict[str, Any]], set, int]]:
+        """Custody ambiguous cutover fills across polls and restarts; never enter the generic matcher."""
+        historical: List[Dict[str, Any]] = []
+        pending = set()
+        booked = 0
+        floor = min((int(i.created_at_ms) for i in self.intents_by_id.values() if i.created_at_ms),
+                    default=poll_end_ms) - 60_000
+        candidates = [(raw, CopyAccountIngestor.copy_fill_id(raw),
+                       self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw)))
+                      for raw in fills if baseline or CopyAccountIngestor.copy_fill_id(raw) in pending_ids]
+        if not candidates:
+            return historical, pending, booked
+        wanted = {oid for _raw, _fid, oid in candidates if oid}
+        stamp = self._cutover_send_stamp() if wanted else ()
+        if stamp is None:
+            return None
+        try:
+            send_rows = self._cutover_send_rows(wanted, stamp)  # potentially large read: outside the send lock
+        except OSError:
+            return None
         with self._send_lock, self._copy_ingest_lock:
-            for raw in copy_fills:
-                fid = CopyAccountIngestor.copy_fill_id(raw)
-                if int(fnum(raw.get("timestamp_ms", raw.get("time")), 0)) < floor:
+            if wanted and self._cutover_send_stamp() != stamp:
+                return None  # proof changed during the scan; keep cursor and prior custody, retry next poll
+            for raw, fid, oid in candidates:
+                exch_hash = str(raw.get("hash") or "")
+                if (fid in self.dedupe.processed_copy or fid in self.matcher.matched_copy_fill_ids
+                        or (exch_hash and exch_hash in self.matcher.matched_exchange_hashes)):
                     continue
-                oid = CopyFillMatcher._normalize_oid(CopyFillMatcher._copy_fill_oid(raw))
-                if not oid:
-                    continue  # no OID: nothing positive to attribute on
-                owners = [iid for iid, oids in self._send_evidence_oids.items() if oid in oids and iid in self.intents_by_id]
-                if len(owners) != 1:
-                    continue  # no evidence, or evidence for more than one intent: not attributed
-                if self.matcher.match_and_apply(raw, {owners[0]: self.intents_by_id[owners[0]]}):
+                rows = send_rows.get(oid, [])
+                # Preserve the historical floor, but never discard a retained fill or an exact audit-row OID.
+                ts = int(fnum(raw.get("timestamp_ms", raw.get("time")), 0))
+                if baseline and fid not in pending_ids and not rows and 0 < ts < floor:
+                    historical.append(raw)
+                    continue
+                owner = self._cutover_send_owner(raw, rows)
+                if owner and self.matcher.match_cutover_and_apply(raw, owner, oid):
                     self.dedupe.accept_copy(fid)
-                    done.add(fid)
-        return done
+                    self.dedupe.confirm_copy(fid)
+                    booked += 1
+                    continue
+                pending.add(fid)
+                if fid not in pending_ids:
+                    self.audit.append_reconciliation(
+                        "COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_CUTOVER_OWNERSHIP_PENDING",
+                        copy_fill_id=fid, coin=raw.get("coin", ""), exchange_order_id=oid,
+                        notes="retained until an unambiguous actual send and exact ledger booking are established",
+                    )
+        return historical, pending, booked
 
     def copy_poll_once(self, summary: Optional[CycleSummary] = None, hot: bool = False) -> Dict[str, Any]:
         """Read the follower's fills and give each new one to the ledger. hot=True (the copy thread, run 5): read back
@@ -15042,6 +15141,8 @@ class LiveCopyCore:
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
         fetched_copy_fills = copy_fills
+        raw_cutover_ids = copy_state.get("pending_cutover_fill_ids", [])
+        cutover_ids = {fid for fid in raw_cutover_ids if isinstance(fid, str)} if isinstance(raw_cutover_ids, list) else set()
         if copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
             retained = copy_state.get("pending_copy_fills", [])
             retained = [row for row in retained if isinstance(row, dict)] if isinstance(retained, list) else []
@@ -15075,18 +15176,31 @@ class LiveCopyCore:
         # Astra P1(a): a successful EMPTY poll also completes the baseline, so the first real own fill is booked.
         # INVARIANT: hermes-gpt-control docs/invariants line 21 (review of 8b1f1177: partial read holds, baseline checkpoints first).
         baseline_just_set = False
+        cutover_pending_rows: List[Dict[str, Any]] = []
+        if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
+            is_baseline = not self.dedupe.copy_account_baseline_set
+            cutover = self._process_cutover_copy_fills(copy_fills, cutover_ids, is_baseline, poll_end_ms)
+            if cutover is None:
+                summary.copy_account_status = "COPY_ACCOUNT_CUTOVER_EVIDENCE_RETRY"
+                return {}
+            historical, pending, booked = cutover
+            cutover_pending_rows = [raw for raw in copy_fills if CopyAccountIngestor.copy_fill_id(raw) in pending]
+            if not is_baseline:
+                # Never give cutover obligations to the generic matcher, even on replay or empty read.
+                copy_fills = [raw for raw in copy_fills if CopyAccountIngestor.copy_fill_id(raw) not in cutover_ids]
+            cutover_ids = pending
+            summary.copy_fills_matched += booked
+            summary.ledger_updates += booked
         if partial_unbaselined:
             copy_fills = []
             summary.copy_account_status = "COPY_ACCOUNT_POLL_PARTIAL"
         elif copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
             baseline_just_set = True
-            # INVARIANT: hermes-gpt-control docs/invariants line 21. Own fills are attributed first; only the rest is history.
-            attributed = self._attribute_to_persisted_intents(copy_fills)
-            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(
-                [r for r in copy_fills if CopyAccountIngestor.copy_fill_id(r) not in attributed])
+            # Only pre-cutover history is baselined; the rest is booked or kept in durable custody.
+            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(historical)
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
-        elif not hot:
+        elif copy_status == "COPY_ACCOUNT_POLLED" and not hot:
           w0 = time.monotonic()
           with self._send_lock, self._copy_ingest_lock:  # send workers build intents from the same ledger
             lock_wait_ms = int((time.monotonic() - w0) * 1000)
@@ -15107,7 +15221,7 @@ class LiveCopyCore:
                     lags.append(max(0, utc_now_ms() - int(fnum(raw_copy.get("timestamp_ms", raw_copy.get("time")), 0))))
                 else:
                     summary.copy_fills_unmatched += 1
-        else:
+        elif copy_status == "COPY_ACCOUNT_POLLED":
             now_ms = utc_now_ms()
             ready: List[Tuple[Dict[str, Any], str, str, int]] = []
             for raw_copy in copy_fills:
@@ -15144,11 +15258,13 @@ class LiveCopyCore:
                     else:
                         summary.copy_fills_unmatched += 1
         if copy_status == "COPY_ACCOUNT_POLLED":
-            retry_copy_fills = [
+            retry_copy_fills = cutover_pending_rows if baseline_just_set else cutover_pending_rows + [
                 raw_copy for raw_copy in copy_fills
                 if CopyAccountIngestor.copy_fill_id(raw_copy) not in self.dedupe.processed_copy
                 and CopyAccountIngestor.copy_fill_id(raw_copy) not in self.matcher.matched_copy_fill_ids
             ]
+            if partial_unbaselined:
+                retry_copy_fills = copy_state.get("pending_copy_fills", [])
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window
@@ -15191,10 +15307,15 @@ class LiveCopyCore:
                      "slowest_sections": prof_take()}
             small = {"last_copy_poll_ms": next_cursor,
                      "pending_copy_fills": retry_copy_fills,
+                     "pending_cutover_fill_ids": sorted(cutover_ids),
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
             if baseline_just_set:  # INVARIANT: hermes-gpt-control docs/invariants line 21 (baseline durable before the cursor moves, hot or not)
+                # A crash between the flag and cursor checkpoints must not drop unresolved raw fills.
+                if cutover_ids:
+                    custody = dict(copy_state, pending_copy_fills=retry_copy_fills, pending_cutover_fill_ids=sorted(cutover_ids))
+                    atomic_write_json(COPY_POLL_STATE_FILE, custody)
                 self.dedupe.flush_jsonl()  # the full baseline ID set goes to the JSONL before the bounded JSON tail is written
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
