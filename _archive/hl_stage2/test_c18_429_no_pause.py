@@ -54,7 +54,8 @@ class LaterEntryAfter429(unittest.TestCase):
         gateway.audit = mock.Mock()
         gateway._pre_exchange_asset_safety = mock.Mock(return_value=(True, {}))
         gateway._format_limit_px = mock.Mock(return_value=10.0)
-        gateway._fetch_all_mids = mock.Mock(return_value={"BTC": 10.0})  # a real mid is needed: no accurate mid = no send (tolerance ruling, line 7292)
+        gateway._fetch_all_mids = mock.Mock(return_value={"BTC": 10.0})  # pinned-base red seam
+        gateway._fetch_all_mids_snapshot = mock.Mock(side_effect=lambda **_: (now[0], {"BTC": 10.0}))
         gateway._already_resting_block = mock.Mock(return_value=None)
         gateway._place_order = mock.Mock(return_value={})
         gateway._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))
@@ -64,15 +65,181 @@ class LaterEntryAfter429(unittest.TestCase):
             fill=fill, intent_id="intent",
         )
         sleeps = []
+        now = [1000]
+        def advance(seconds):
+            sleeps.append(seconds)
+            now[0] += round(seconds * 1000)
         with mock.patch.dict(os.environ, {"HL_LIVE_ENTRY_ADD_RATE_LIMIT_RECOVERY_MAX_AGE_MS": "0"}):
-            with mock.patch.object(core, "utc_now_ms", return_value=1000):
-                with mock.patch.object(core.time, "sleep", side_effect=sleeps.append):
+            with mock.patch.object(core, "utc_now_ms", side_effect=lambda: now[0]):
+                with mock.patch.object(core.time, "sleep", side_effect=advance):
                     result = gateway._entry_add_rate_limit_recovery(
                         mock.Mock(), "BTC", intent, 2, 1.0, 10.0, 10.0, "429", {}, {},
                     )
         self.assertIsNotNone(result)
         self.assertEqual(sleeps, [8.0], "only the retry waits out the active 429 cooldown")
         gateway._place_order.assert_called_once()
+
+
+class RecoveryMidFreshness(unittest.TestCase):
+    def run_recovery_case(self, *, age=6000, cooldown=0, refresh=None, lifecycle="ENTRY",
+                          paced_delay=None, direct_close=False, cache_ttl=2.0, mid_max_age=5.0,
+                          mode_after_wait="ON"):
+        gw = object.__new__(core.SenderGateway)
+        now = [20_000]
+        gw._exchange_rate_limit_cooldown_until_ms = now[0] + cooldown if cooldown else 0
+        gw._mids_snapshot = (now[0] - age, {"BTC": 11.0})
+        # Keep pinned-base support for running these exact regressions red before changing Core.
+        gw._mids_fetched_ms, gw._mids_cache = gw._mids_snapshot
+        gw.audit = mock.Mock()
+        gw._pre_exchange_asset_safety = mock.Mock(return_value=(True, {}))
+        gw._format_limit_px = mock.Mock(return_value=10.0)
+        gw._already_resting_block = mock.Mock(return_value=None)
+        if paced_delay is None:
+            gw._place_order = mock.Mock(return_value={})
+        gw._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))
+        modes = ["ON"]
+        gw.cfg = SimpleNamespace(send_mode_now=lambda: modes[0])
+        gw.ledger = None
+        gw._flag_entry_filled_after_reduce = mock.Mock()
+        gw._append_latency_warning_if_needed = mock.Mock()
+        gw._note_sender_key_rejection = mock.Mock()
+        gw.classify_latency = mock.Mock(return_value=("INFO", ""))
+        def reserve(paced):
+            now[0] += paced_delay or 0
+            modes[0] = mode_after_wait
+        gw._reserve_exchange_order_slot = mock.Mock(side_effect=reserve)
+        exchange = SimpleNamespace(order=mock.Mock(return_value={}))
+        gw.fixture_order = exchange.order
+        fill = SimpleNamespace(timestamp_ms=10_000, leader_wallet="wallet", leader_fill_id="fill", coin="BTC", price=10.0)
+        intent = SimpleNamespace(notes=f"lifecycle={lifecycle}", reason=lifecycle, wallet_position_before=0,
+                                 copy_side="BUY", copy_size=1.0, fill=fill, intent_id="intent",
+                                 reduce_only_intended=direct_close, sleeve_id="sleeve", position_id="pos",
+                                 coin_net_before=0, copy_notional=10.0)
+        timing = {}
+        gw.fixture_timing = timing
+        observations = []
+
+        def fake_sleep(seconds):
+            observations.append("sleep")
+            now[0] += round(seconds * 1000)
+
+        def fake_post(*args, **kwargs):
+            observations.append("fetch")
+            if refresh is None:
+                raise TimeoutError("synthetic failed refresh")
+            return mock.Mock(json=mock.Mock(return_value={"BTC": refresh}))
+
+        env = {"HL_LIVE_ENTRY_ADD_RATE_LIMIT_RECOVERY_ENABLED": "1",
+               "HL_LIVE_ENTRY_ADD_RATE_LIMIT_RECOVERY_MAX_AGE_MS": "0",
+               "HL_LIVE_MIDS_CACHE_TTL_SEC": str(cache_ttl), "HL_LIVE_MIDS_MAX_AGE_SEC": str(mid_max_age)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(core, "utc_now_ms", side_effect=lambda: now[0]), \
+                mock.patch.object(core.time, "sleep", side_effect=fake_sleep), \
+                mock.patch.object(core, "requests", SimpleNamespace(post=fake_post)), \
+                mock.patch.object(core, "_sdk_cloid", side_effect=lambda value: value), \
+                mock.patch.object(core, "_exchange_accepts_cloid", return_value=True):
+            if direct_close:
+                result = gw._place_order(exchange, "BTC", False, 1.0, 10.0, "Ioc", True,
+                                         timing, "close_test_started_ms", cloid=core.generate_cloid(intent.intent_id),
+                                         lifecycle="EXIT", intent=intent)
+            else:
+                result = gw._entry_add_rate_limit_recovery(
+                    exchange, "BTC", intent, 2, 1.0, 10.0, 10.0, "429", timing, {},
+                )
+        return gw, result, observations
+
+    def assert_no_accurate_mid(self, gw, result):
+        self.assertIsNone(result)
+        gw._place_order.assert_not_called()
+        row = gw.audit.append_reconciliation.call_args
+        self.assertEqual(row.args, ("ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND"))
+        self.assertFalse(row.kwargs["engine_can_send"])
+
+    def test_positive_stale_cache_after_failed_refresh_does_not_send(self):
+        for lifecycle in ("ENTRY", "ADD"):
+            with self.subTest(lifecycle=lifecycle):
+                gw, result, observations = self.run_recovery_case(age=5001, lifecycle=lifecycle)
+                self.assertEqual(observations, ["fetch"])
+                self.assert_no_accurate_mid(gw, result)
+
+    def test_cooldown_cannot_make_the_pre_wait_mid_stale_and_still_send(self):
+        gw, result, observations = self.run_recovery_case(age=100, cooldown=8000)
+        self.assertEqual(observations, ["sleep", "fetch"])
+        self.assert_no_accurate_mid(gw, result)
+
+    def test_fresh_mid_obtained_after_cooldown_allows_one_retry(self):
+        gw, result, observations = self.run_recovery_case(age=100, cooldown=8000, refresh=9.0)
+        self.assertEqual(observations, ["sleep", "fetch"])
+        self.assertTrue(result[0])
+        gw._place_order.assert_called_once()
+        self.assertEqual(gw._place_order.call_args.args[5], "Ioc")
+
+    def test_last_good_mid_exactly_five_seconds_old_remains_usable(self):
+        gw, result, observations = self.run_recovery_case(age=5000, cache_ttl=5.0)
+        self.assertEqual(observations, [])
+        self.assertTrue(result[0])
+        gw._place_order.assert_called_once()
+        self.assertEqual(gw._place_order.call_args.args[5], "Gtc")
+
+    def test_last_good_within_accuracy_bound_survives_failed_ttl_refresh(self):
+        gw, result, seen = self.run_recovery_case(age=4000, cache_ttl=2, mid_max_age=5)
+        self.assertEqual(seen, ["fetch"])
+        self.assertTrue(result[0])
+        gw._place_order.assert_called_once()
+
+    def test_exit_neither_reads_mid_nor_waits_in_entry_recovery(self):
+        gw, result, observations = self.run_recovery_case(age=6000, cooldown=8000, lifecycle="EXIT")
+        self.assertIsNone(result)
+        self.assertEqual(observations, [])
+        gw._place_order.assert_not_called()
+
+    def test_real_order_pacer_blocks_mid_expiring_while_waiting(self):
+        gw, result, observations = self.run_recovery_case(age=5000, paced_delay=1, cache_ttl=5.0)
+        gw.fixture_order.assert_not_called()
+        self.assertIsNone(result)
+        self.assertEqual(observations, [])
+        self.assertFalse(gw.fixture_timing["_physical_order_called"])
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+        rows = [c.args[0] for c in gw.audit.append_send_attempt.call_args_list]
+        self.assertEqual([r["status"] for r in rows], ["pending_send", "SEND_NOT_ATTEMPTED_STALE_RECOVERY_MID"])
+        self.assertEqual(rows[0]["attempt_id"], rows[1]["attempt_id"])
+        self.assertEqual(rows[0]["cloid"], rows[1]["cloid"])
+        self.assertTrue(rows[1]["cloid"])
+        self.assertFalse(rows[1]["exchange_order_id"])
+        loud = gw.audit.append_reconciliation.call_args
+        self.assertEqual(loud.args, ("ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND"))
+        self.assertFalse(loud.kwargs["engine_can_send"])
+        self.assertIn("wire_ms=20001", loud.kwargs["notes"])
+        self.assertIn("valid_through_ms=20000", loud.kwargs["notes"])
+
+    def test_real_order_pacer_allows_exact_five_second_boundary(self):
+        gw, result, _ = self.run_recovery_case(age=4999, paced_delay=1, cache_ttl=5.0)
+        self.assertTrue(result[0])
+        gw.fixture_order.assert_called_once()
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+
+    def test_lower_mid_max_age_is_honored_even_at_higher_cache_ttl(self):
+        gw, result, seen = self.run_recovery_case(age=2001, cache_ttl=10, mid_max_age=2)
+        self.assertEqual(seen, ["fetch"])
+        self.assert_no_accurate_mid(gw, result)
+
+    def test_pre_cooldown_price_is_not_reused_when_refresh_fails(self):
+        gw, result, seen = self.run_recovery_case(age=100, cooldown=1000, cache_ttl=5)
+        self.assertEqual(seen, ["sleep", "fetch"])
+        self.assert_no_accurate_mid(gw, result)
+
+    def test_off_and_close_modes_changed_while_waiting_still_block_entry(self):
+        for mode in ("OFF", "CLOSE"):
+            with self.subTest(mode=mode):
+                gw, result, _ = self.run_recovery_case(age=100, paced_delay=1, mode_after_wait=mode)
+                self.assertIsNone(result)
+                gw.fixture_order.assert_not_called()
+                self.assertFalse(gw.fixture_timing["_physical_order_called"])
+
+    def test_real_close_order_does_not_apply_entry_mid_deadline(self):
+        gw, _, observations = self.run_recovery_case(age=6000, paced_delay=1, lifecycle="EXIT", direct_close=True)
+        self.assertEqual(observations, [])
+        gw.fixture_order.assert_called_once()
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=False)
 
 
 if __name__ == "__main__":
