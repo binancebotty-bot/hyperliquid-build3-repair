@@ -753,6 +753,8 @@ class TimedLock:
         self.release()  # every read-modify-write of CORE_RUNTIME_STATE_FILE (cycle + copy thread)
 # leader re-read on each poll after the first: enough for the info API to index a fill (was the 5 min copy overlap)
 LEADER_POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_LEADER_POLL_OVERLAP_MS", "30000"))
+# an intent is written after its fill happened: the restart range starts this far before the intent's own time
+INTENT_RECOVERY_MARGIN_MS = int(os.getenv("HL_LIVE_INTENT_RECOVERY_MARGIN_MS", "600000"))
 POLL_WINDOW_MS = int(os.getenv("HL_LIVE_POLL_WINDOW_MS", str(24 * 60 * 60 * 1000)))
 POLL_MAX_PAGES_PER_WALLET = int(os.getenv("HL_LIVE_POLL_MAX_PAGES_PER_WALLET", "40"))
 MAX_WALLETS = int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10"))
@@ -13120,6 +13122,35 @@ def load_existing_intents() -> Dict[str, Intent]:
 
 
 class LiveCopyCore:
+    def _seed_intent_recovery_from_disk(self) -> None:
+        """Restart-side recovery floor. An entry intent on disk with no send attempt and no durable dedupe id is provably
+        unsent (a fill whose decision was taken is persisted before it is forgotten). The leader poll must re-read it, so
+        the restart range for its wallet starts before it, whatever the persisted cursor says. Exits/reduces are not
+        recovered here: their ids are not durable by design (they are re-offered per session)."""
+        self._intent_recovery_floor: Dict[str, int] = {}
+        attempted = {str(r.get("leader_fill_id") or "").strip() for r in iter_csv_rows(SEND_ATTEMPTS_CSV)}
+        for r in iter_audit_history(ORDER_INTENTS_CSV):
+            fid = str(r.get("leader_fill_id") or "").strip()
+            note = str(r.get("notes") or "")
+            if not fid or fid in self.dedupe.processed or fid in attempted:
+                continue
+            if "lifecycle=EXIT" in note or "lifecycle=REDUCE" in note:
+                continue
+            w = str(r.get("leader_wallet") or "").lower()
+            ts = int(fnum(r.get("created_at_ms"), 0))
+            if not w or ts <= 0:
+                continue
+            floor = ts - INTENT_RECOVERY_MARGIN_MS
+            prev = self._intent_recovery_floor.get(w)
+            self._intent_recovery_floor[w] = min(prev, floor) if prev else floor
+
+    def restart_poll_cursor(self, wallet: str, cursor_ms: int) -> int:
+        """The leader poll cursor, moved back to the intent-only floor of this wallet when that is earlier."""
+        floor = (getattr(self, "_intent_recovery_floor", {}) or {}).get(str(wallet).lower(), 0)
+        if not floor or int(cursor_ms or 0) <= 0:
+            return int(cursor_ms or 0)
+        return min(int(cursor_ms), floor)
+
     def _seed_idem_from_disk(self) -> None:
         """Startup seed of the pre-send guard from the durable record: every send attempt row (any outcome) blocks a replay."""
         for _irow in iter_csv_rows(SEND_ATTEMPTS_CSV):
@@ -13170,6 +13201,7 @@ class LiveCopyCore:
         self._idem_accepted: set[str] = set()
         self._idem_duplicate_audited: set[str] = set()
         self._seed_idem_from_disk()
+        self._seed_intent_recovery_from_disk()
         self._hot_stop_event = threading.Event()
         self._coin_locks: Dict[str, "threading.Lock"] = {}
         self._coin_locks_guard = threading.Lock()
@@ -15348,7 +15380,7 @@ class LiveCopyCore:
                     # Skip wallets that are turned off — no fills to copy, avoids wasteful network calls.
                     if self.cfg.wallet_mode(w) == "OFF":
                         continue
-                    _cursor = max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0))
+                    _cursor = self.restart_poll_cursor(w, max(_leader_poll_cursors.get(w, 0), self._held_read_cursor.get(w, 0)))
                     _start = leader_poll_start_ms(_cursor, now, LEADER_POLL_OVERLAP_MS, POLL_WINDOW_MS, POLL_OVERLAP_MS,
                                                        self.cfg.enabled_at_ms(w))
                     if _cursor > 0 and _cursor - LEADER_POLL_OVERLAP_MS < now - 7 * 86400000:
