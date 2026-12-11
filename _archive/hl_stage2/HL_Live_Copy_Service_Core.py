@@ -14990,7 +14990,9 @@ class LiveCopyCore:
                 update_xyz_position_state_from_fills(fetched_copy_fills, "copy_account_poll")
             except Exception as exc:
                 log_error("xyz_position_state_update", exc)
-        if copy_status == "COPY_ACCOUNT_POLLED" and copy_fills and not self.dedupe.copy_account_baseline_set:
+        # INVARIANT: hermes-gpt-control docs/invariants line 21 (per-leader ownership, any-age replay).
+        # Astra P1(a): a successful EMPTY poll also completes the baseline, so the first real own fill is booked.
+        if copy_status == "COPY_ACCOUNT_POLLED" and not self.dedupe.copy_account_baseline_set:
             summary.copy_fills_baselined = self.dedupe.baseline_copy_account(copy_fills)
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
