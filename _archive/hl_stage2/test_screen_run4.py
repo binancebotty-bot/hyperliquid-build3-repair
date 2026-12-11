@@ -105,6 +105,8 @@ def fake_urlopen(req, timeout=None):
                                     "assetPositions": aps}).encode())
     if kind == "spotClearinghouseState":
         return FakeResp(json.dumps({"balances": [{"coin": "USDC", "total": "1418.0", "hold": "0"}]}).encode())
+    if kind == "perpDexs":  # the real API lists the default DEX as null; this fixture has no HIP-3 DEX
+        return FakeResp(json.dumps([None]).encode())
     raise OSError("offline test: unexpected info call " + str(kind))
 
 

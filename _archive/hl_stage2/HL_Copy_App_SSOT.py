@@ -1725,7 +1725,10 @@ def _live_audit_summary_full() -> Dict[str, Any]:
     portfolio_history: List[Dict[str, Any]] = []
     exchange_history = load_json(EXCHANGE_ACCOUNT_HISTORY_FILE, [])
     pnl_tally = _build_pnl_tally(exchange_snapshot, follower_account, exchange_history if isinstance(exchange_history, list) else [])
-    open_positions_now = exchange_snapshot.get("open_positions") if exchange_snapshot.get("available") else None
+    open_positions_now = (
+        exchange_snapshot.get("open_positions")
+        if exchange_snapshot.get("available") and not exchange_snapshot.get("dex_positions_unread") else None
+    )
     status_banner = {
         "account_value": follower_account.get("value") if follower_account.get("ok") else None,
         "account_value_reason": "" if follower_account.get("ok") else str(follower_account.get("reason") or "unavailable"),
@@ -2724,6 +2727,55 @@ def _build_pnl_tally(exchange_snapshot: Dict[str, Any], follower_account: Dict[s
     return out
 
 
+DEX_CLEARINGHOUSE_FETCHER = None  # test seam: fn(account, dex) -> clearinghouseState dict
+DEX_NAMES_FETCHER = None  # test seam: fn() -> list of perp DEX names
+
+
+def _follower_perp_dex_names() -> List[str]:
+    """Names of the perp DEXes on the follower network (HIP-3 e.g. xyz). The default clearinghouseState read
+    covers only the default perps, so positions on these DEXes must be read separately."""
+    if DEX_NAMES_FETCHER is not None:
+        return list(DEX_NAMES_FETCHER())
+    req = urllib.request.Request(
+        FOLLOWER_INFO_URL,
+        data=json.dumps({"type": "perpDexs"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        rows = json.loads(resp.read().decode("utf-8"))
+    return [str(d.get("name")) for d in rows if isinstance(d, dict) and d.get("name")]
+
+
+def _fetch_dex_clearinghouse(account: str, dex: str) -> Dict[str, Any]:
+    if DEX_CLEARINGHOUSE_FETCHER is not None:
+        return DEX_CLEARINGHOUSE_FETCHER(account, dex)
+    req = urllib.request.Request(
+        FOLLOWER_INFO_URL,
+        data=json.dumps({"type": "clearinghouseState", "user": account, "dex": dex}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_all_dex_raws(account: str) -> List[Dict[str, Any]]:
+    """One clearinghouseState per perp DEX. Raises on a failed read so the caller never silently drops a DEX."""
+    return [_fetch_dex_clearinghouse(account, dex) for dex in _follower_perp_dex_names()]
+
+
+def merge_asset_positions(raw: Any, dex_raws: List[Any]) -> Dict[str, Any]:
+    """Default clearinghouseState plus every DEX's assetPositions, in one list the position builder reads."""
+    merged: Dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    items: List[Any] = list(merged.get("assetPositions") or [])
+    for d in dex_raws:
+        if isinstance(d, dict):
+            items.extend(d.get("assetPositions") or [])
+    merged["assetPositions"] = items
+    return merged
+
+
 def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any]:
     cached = load_json(EXCHANGE_ACCOUNT_SNAPSHOT_FILE, {})
     now_ms = int(time.time() * 1000)
@@ -2760,6 +2812,13 @@ def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
+        dex_unread = ""
+        try:
+            dex_raws = _fetch_all_dex_raws(account)
+        except Exception as exc:  # default perps still show; the count is flagged unread, never silently short
+            dex_raws = []
+            dex_unread = type(exc).__name__ or "DEX_READ_FAILED"
+        raw = merge_asset_positions(raw, dex_raws)
         spot_raw: Dict[str, Any] = {}
         spot_parse_status = "NOT_FETCHED"
         try:
@@ -2919,6 +2978,7 @@ def _fetch_exchange_account_snapshot(max_age_sec: float = 15.0) -> Dict[str, Any
             "realized_fills_paging": realized_snapshot.get("realized_fills_paging", {}),
             "pnl_tally_inputs": realized_snapshot.get("pnl_tally_inputs", {"available": False, "reason": realized_snapshot.get("reason", "")}),
             "open_positions": positions,
+            "dex_positions_unread": dex_unread,
             "open_positions_count": len(positions),
             "open_position_count": len(positions),
             "positions_by_coin": position_map,
