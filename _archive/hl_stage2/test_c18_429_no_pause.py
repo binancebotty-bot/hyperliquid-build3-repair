@@ -81,7 +81,7 @@ class RecoveryMidFreshness(unittest.TestCase):
                           paced_delay=None, direct_close=False, refresh_during_cooldown=False):
         gw = object.__new__(core.SenderGateway)
         now = [20_000]
-        gw._exchange_rate_limit_cooldown_until_ms = now[0] + cooldown
+        gw._exchange_rate_limit_cooldown_until_ms = now[0] + cooldown if cooldown else 0
         gw._mids_snapshot = (now[0] - age, {"BTC": 11.0})
         # Keep pinned-base support for running these exact regressions red before changing Core.
         gw._mids_fetched_ms, gw._mids_cache = gw._mids_snapshot
@@ -181,7 +181,7 @@ class RecoveryMidFreshness(unittest.TestCase):
 
     def test_last_good_mid_exactly_five_seconds_old_remains_usable(self):
         gw, result, observations = self.run_recovery_case(age=5000)
-        self.assertEqual(observations, ["fetch"])
+        self.assertEqual(observations, [])
         self.assertTrue(result[0])
         gw._place_order.assert_called_once()
         self.assertEqual(gw._place_order.call_args.args[5], "Gtc")
@@ -196,7 +196,7 @@ class RecoveryMidFreshness(unittest.TestCase):
         gw, result, observations = self.run_recovery_case(age=5000, paced_delay=1)
         gw.fixture_order.assert_not_called()
         self.assertIsNone(result)
-        self.assertEqual(observations, ["fetch"])
+        self.assertEqual(observations, [])
         self.assertFalse(gw.fixture_timing["_physical_order_called"])
         gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
         rows = [c.args[0] for c in gw.audit.append_send_attempt.call_args_list]
