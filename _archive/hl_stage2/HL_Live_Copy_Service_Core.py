@@ -13197,6 +13197,9 @@ class LiveCopyCore:
         # INVARIANT: hermes-gpt-control docs/invariants line 21. Attribution only: intents this engine placed are reloaded from disk
         # so a fill after a restart can be attributed to them. Nothing is sent or re-sent by this load.
         self.intents_by_id: Dict[str, Intent] = self._load_persisted_intents()
+        # INVARIANT: hermes-gpt-control docs/invariants line 21. Positive ownership: the exchange order ids this engine recorded
+        # per intent, from the persisted send-attempt rows. Attribution needs one of these OIDs on the copy fill.
+        self._send_evidence_oids: Dict[str, set] = self._load_send_evidence_oids()
         self._entry_sends_blocked_reason: str = ""
         self._held_read_cursor: Dict[str, int] = {}  # leader read position while the saved cursor is held (key stop)
         self._copy_ingest_lock = threading.RLock()  # copy-fill ownership from the cycle and from limit withdrawals
@@ -14983,12 +14986,24 @@ class LiveCopyCore:
                 continue
         return out
 
+    def _load_send_evidence_oids(self) -> Dict[str, set]:
+        """INVARIANT: hermes-gpt-control docs/invariants line 21. intent_id -> exchange order ids recorded for it, from the
+        persisted send-attempt rows. Read only; no send is made."""
+        out: Dict[str, set] = {}
+        for r in iter_audit_history(SEND_ATTEMPTS_CSV):
+            iid = str(r.get("intent_id") or "").strip()
+            oid = CopyFillMatcher._normalize_oid(str(r.get("exchange_order_id") or "").strip()) if str(r.get("exchange_order_id") or "").strip() else ""
+            if iid and oid:
+                out.setdefault(iid, set()).add(oid)
+        return out
+
     def _attribute_to_persisted_intents(self, copy_fills: List[Dict[str, Any]]) -> set:
-        """INVARIANT: hermes-gpt-control docs/invariants line 21. A fill that matches an intent this engine placed is booked
-        now, even inside the first baseline. Only fills at or after the earliest persisted intent are considered, so
-        historical fills never reach the matcher (which writes rows for what it sees)."""
+        """INVARIANT: hermes-gpt-control docs/invariants line 21. A copy fill is attributed to an intent only with POSITIVE
+        evidence: its OID equals an exchange order id recorded for that intent in the persisted send rows. Coin, side and
+        time alone never attribute (a foreign or ambiguous fill must not be booked). Only fills at or after the earliest
+        persisted intent are considered, so historical fills never reach the matcher."""
         done: set = set()
-        if not self.intents_by_id:
+        if not self.intents_by_id or not self._send_evidence_oids:
             return done
         floor = min(int(i.created_at_ms or 0) for i in self.intents_by_id.values()) - 60_000
         with self._send_lock, self._copy_ingest_lock:
@@ -14996,7 +15011,13 @@ class LiveCopyCore:
                 fid = CopyAccountIngestor.copy_fill_id(raw)
                 if int(fnum(raw.get("timestamp_ms", raw.get("time")), 0)) < floor:
                     continue
-                if self.matcher.match_and_apply(raw, self.intents_by_id):
+                oid = CopyFillMatcher._normalize_oid(CopyFillMatcher._copy_fill_oid(raw))
+                if not oid:
+                    continue  # no OID: nothing positive to attribute on
+                owners = [iid for iid, oids in self._send_evidence_oids.items() if oid in oids and iid in self.intents_by_id]
+                if len(owners) != 1:
+                    continue  # no evidence, or evidence for more than one intent: not attributed
+                if self.matcher.match_and_apply(raw, {owners[0]: self.intents_by_id[owners[0]]}):
                     self.dedupe.accept_copy(fid)
                     done.add(fid)
         return done

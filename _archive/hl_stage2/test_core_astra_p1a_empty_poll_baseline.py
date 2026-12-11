@@ -76,12 +76,12 @@ class AstraP1aEmptyPollBaseline(unittest.TestCase):
 
 class _OwnFillAfterRestart:
     """Exchange copy fill for the order this engine placed: same coin, side, size, and a time just after the intent."""
-    def __init__(self, fill_id, ts):
-        self.fill_id, self.ts = fill_id, ts
+    def __init__(self, fill_id, ts, oid=""):
+        self.fill_id, self.ts, self.oid = fill_id, ts, oid
 
     def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
         return ([{"copy_fill_id": self.fill_id, "coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01",
-                  "time": self.ts, "timestamp_ms": self.ts, "hash": self.fill_id}], "COPY_ACCOUNT_POLLED")
+                  "time": self.ts, "timestamp_ms": self.ts, "hash": self.fill_id, "oid": self.oid}], "COPY_ACCOUNT_POLLED")
 
 
 def _live_fill_rows_for(copy_fill_id):
@@ -173,6 +173,71 @@ class AstraP1aBoundedBaselineIds(unittest.TestCase):
         self.assertEqual(summary.copy_fills_baselined, 0)
 
 
+class AstraP1aPositiveOwnership(unittest.TestCase):
+    """RED first. A copy fill is attributed to an intent only with POSITIVE evidence: its OID equals an exchange_order_id
+    in a persisted send-attempt row for that intent. A foreign fill, or an ambiguous fill (same coin, side and time but no
+    OID or no send evidence), must not be booked. The control, with matching evidence, must still book exactly once.
+    Real startup: the intent and send row are written through the real writers, then a fresh Core runs its first baseline."""
+
+    def setUp(self):
+        _fresh_state()
+
+    def _case(self, tag, copy_oid, with_send_evidence):
+        now = c.utc_now_ms()
+        leader_fill_id = f"astra-p1a-leader-{tag}"
+        intent_id = f"astra-p1a-intent-{tag}"
+        sleeve_key = W + "::ETH"
+        leader = c.LeaderFill(leader_fill_id=leader_fill_id, leader_wallet=W, coin="ETH", side="BUY", price=1000.0, size=0.01,
+                              timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
+        intent = c.Intent(intent_id=intent_id, fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0, wallet_mode="ON",
+                          copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id=sleeve_key, position_id="p",
+                          position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
+                          reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
+        writer = c.AuditLogWriter()
+        writer.append_order_intent(intent)
+        # one exchange order id per case, so the shared audit directory never maps one OID to two intents
+        order_oid = {"foreign": "555201", "noid": "555202", "nosend": "555203", "own": "555204"}[tag]
+        if with_send_evidence:
+            writer.append_send_attempt({"created_at_ms": now, "attempt_id": f"attempt-{tag}", "intent_id": intent_id,
+                                        "leader_fill_id": leader_fill_id, "leader_wallet": W, "coin": "ETH", "side": "BUY",
+                                        "copy_size": "0.01", "sleeve_id": sleeve_key, "status": "SENT_ACCEPTED",
+                                        "exchange_order_id": order_oid, "terminal_state": "ACCEPTED"})
+        sleeve_before = float(_sleeve(W, "ETH").get("signed_size", 0.0))
+        copy_fill_id = f"astra-p1a-copy-{tag}"
+        fill = {"copy_fill_id": copy_fill_id, "coin": "ETH", "side": "BUY", "price": "1000", "size": "0.01",
+                "time": now + 50, "timestamp_ms": now + 50, "hash": copy_fill_id, "oid": copy_oid}
+
+        class OnePoll:
+            def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
+                return [dict(fill)], "COPY_ACCOUNT_POLLED"
+
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # real startup: intents and send rows come from disk
+        core.copy_ingestor = OnePoll()
+        core.copy_poll_once(c.CycleSummary(), hot=False)  # the first complete poll is the baseline poll
+        sleeve_delta = float(_sleeve(W, "ETH").get("signed_size", 0.0)) - sleeve_before
+        return _live_fill_rows_for(copy_fill_id), sleeve_delta
+
+    def test_foreign_fill_with_same_coin_side_time_is_not_booked(self):
+        rows, delta = self._case("foreign", copy_oid="700001", with_send_evidence=True)  # a different order: no evidence
+        self.assertEqual(len(rows), 0, "a foreign fill must not be attributed to our intent")
+        self.assertAlmostEqual(delta, 0.0, places=9)
+
+    def test_ambiguous_fill_without_oid_is_not_booked(self):
+        rows, delta = self._case("noid", copy_oid="", with_send_evidence=True)  # same coin, side and time, no OID
+        self.assertEqual(len(rows), 0, "a fill with no OID must not be attributed on coin, side and time alone")
+        self.assertAlmostEqual(delta, 0.0, places=9)
+
+    def test_ambiguous_fill_without_send_evidence_is_not_booked(self):
+        rows, delta = self._case("nosend", copy_oid="", with_send_evidence=False)  # no send row exists
+        self.assertEqual(len(rows), 0, "without send evidence nothing may be attributed")
+        self.assertAlmostEqual(delta, 0.0, places=9)
+
+    def test_control_matching_oid_with_send_evidence_is_booked_once(self):
+        rows, delta = self._case("own", copy_oid="555204", with_send_evidence=True)
+        self.assertEqual(len(rows), 1, "control: the matching OID with send evidence must be booked exactly once")
+        self.assertAlmostEqual(delta, 0.01, places=9)
+
+
 class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
     """Failed baseline checkpoint write, then a successful retry, then a restart: the first own fill is booked once."""
     def setUp(self):
@@ -252,6 +317,11 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
         cursor_before = c.copy_cursor_ms()
         c.AuditLogWriter().append_order_intent(intent)  # persisted through the real writer before the crash
 
+        c.AuditLogWriter().append_send_attempt({"created_at_ms": now, "attempt_id": "attempt-crash", "intent_id": "astra-p1a-intent-crash",
+                                                "leader_fill_id": "astra-p1a-leader-crash", "leader_wallet": W, "coin": "ETH",
+                                                "side": "BUY", "copy_size": "0.01", "sleeve_id": W + "::ETH",
+                                                "status": "SENT_ACCEPTED", "exchange_order_id": "555002", "terminal_state": "ACCEPTED"})
+
         with mock.patch.object(c, "atomic_write_json", side_effect=failing_write):
             core1 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
             core1.copy_ingestor = EmptyPoll()
@@ -271,7 +341,7 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
 
             core2 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart from disk
             self.assertIn(intent.intent_id, core2.intents_by_id, "the restarted Core must reload the persisted intent from disk")
-            core2.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
+            core2.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50, oid="555002")
             sleeve_before = _sleeve(W, "ETH")
             self.assertEqual(float(sleeve_before.get("signed_size", 0.0)), 0.0, "the persisted sleeve is empty before the first own fill")
             summary = c.CycleSummary()
@@ -294,7 +364,7 @@ class AstraP1aCrashWindowRed(unittest.TestCase):
 
         # second restart replays the same exchange fill: the persisted sleeve and the row must not change
         core3 = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
-        core3.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50)
+        core3.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-crash-1", now + 50, oid="555002")
         core3.copy_poll_once(c.CycleSummary(), hot=False)
         sleeve_after_replay = _sleeve(W, "ETH")
         self.assertAlmostEqual(float(sleeve_after_replay.get("signed_size", 0.0)), 0.01, places=9,
