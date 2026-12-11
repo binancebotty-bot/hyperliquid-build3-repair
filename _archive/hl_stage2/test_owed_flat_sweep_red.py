@@ -130,11 +130,14 @@ def held_flat_exchange_mismatch_is_kept_and_audited_once():
         assert expected in log_text, f"mismatch log omits {expected!r}: {log_text}"
 
 
-def held_flat_matching_exchange_net_is_cleared():
+def held_flat_matching_nonzero_exchange_net_is_kept():
+    # Per-leader, not coin-net-only ownership (Boss rule, 12-08; decision 20261211 13:37Z): matching coin nets while the
+    # exchange still holds a position must NOT clear the owed close. Keep it and alert.
     core = make_core(held=True, position=0.0, exchange_net=0.00544, ledger_net=0.00544)
     core._owed_stuck_check()
-    assert KEY not in core.owed._data, "held record remains despite matching exchange and ledger nets"
-    assert core.audit.rows and core.audit.rows[0][0][0] == "OWED_HELD_CLEARED_SLEEVE_FLAT"
+    assert KEY in core.owed._data, "held record cleared on matching coin nets while the exchange still holds a position"
+    assert not any(args and args[0] == "OWED_HELD_CLEARED_SLEEVE_FLAT" for args, _ in core.audit.rows), "coin-net-only clear row written"
+    assert any(args and args[0] == "OWED_HELD_MISMATCH" for args, _ in core.audit.rows), "no keep-and-alert row for a live exchange position"
 
 
 def held_flat_unreadable_exchange_is_kept():
@@ -154,21 +157,22 @@ def wallet_coin_position_read_does_not_create_sleeve():
 def d46f4dd7_flat_sweep_records_evidence():
     wallet = "0x8067cd23db56738d1c08fc6225846d2fd4b05261"
     key = f"{wallet}|BTC"
-    core = make_core(held=True, position=0.0, exchange_net=0.00544, ledger_net=0.00544)
+    # Evidence is recorded only for a CLEAR, which now requires the coin to be flat on the exchange (decision 20261211 13:37Z).
+    core = make_core(held=True, position=0.0, exchange_net=0.0, ledger_net=0.0)
     entry = dict(core.owed._data.pop(KEY))
     entry["intent_ids"] = ["d46f4dd784296f4d3c760d1a2a09dc2c"]
     core.owed._data[key] = entry
     core._owed_stuck_check()
-    assert key not in core.owed._data, "held record remains despite matching exchange and ledger nets"
+    assert key not in core.owed._data, "held record remains although the coin is flat on the exchange"
     assert len(core.audit.rows) == 1, f"expected exactly one reconciliation row, got {len(core.audit.rows)}"
     args, row = core.audit.rows[0]
     assert row.get("action") == "CLEARED", f"unexpected clear action: {row}"
-    for field, expected in (("exchange_net", 0.00544), ("ledger_net", 0.00544),
+    for field, expected in (("exchange_net", 0.0), ("ledger_net", 0.0),
                             ("sleeve_signed", 0.0), ("owed", 0.00154),
                             ("intent_ids", "d46f4dd784296f4d3c760d1a2a09dc2c")):
         assert row.get(field) == expected, f"clear row {field} expected {expected!r}, got {row.get(field)!r}"
     notes = row.get("notes", "")
-    for expected in ("signed 0.0", "0.00544", "d46f4dd784296f4d3c760d1a2a09dc2c", "no order sent"):
+    for expected in ("signed 0.0", "d46f4dd784296f4d3c760d1a2a09dc2c", "no order sent"):
         assert expected in notes, f"clear notes omit {expected!r}: {notes!r}"
     assert core.audit.send_attempts == [], "a send attempt was recorded"
 
@@ -179,7 +183,7 @@ run_check("HELD_NONFLAT_KEPT", held_nonflat_is_kept)
 run_check("NONHELD_FLAT_KEPT", nonheld_flat_is_kept)
 run_check("CLEAR_AUDITED_NO_SEND", clear_is_audited_without_sending)
 run_check("HELD_FLAT_MISMATCH_KEPT_LOGGED_ONCE", held_flat_exchange_mismatch_is_kept_and_audited_once)
-run_check("HELD_FLAT_MATCHING_NET_CLEARED", held_flat_matching_exchange_net_is_cleared)
+run_check("HELD_FLAT_MATCHING_NONZERO_NET_KEPT", held_flat_matching_nonzero_exchange_net_is_kept)
 run_check("HELD_FLAT_UNREADABLE_NET_KEPT", held_flat_unreadable_exchange_is_kept)
 run_check("WALLET_COIN_POSITION_READ_NO_CREATE", wallet_coin_position_read_does_not_create_sleeve)
 run_check("D46F4DD7_CLEAR_RECORDS_EVIDENCE", d46f4dd7_flat_sweep_records_evidence)

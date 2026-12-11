@@ -114,7 +114,9 @@ def run_check(name, assertion):
 
 
 def matching_flat_sleeve_is_cleared_by_cycle():
-    core, sender = make_cycle()
+    # Clear only when the coin is flat on the exchange (per-leader rule; decision 20261211 13:37Z). A matching non-zero
+    # coin net is NOT proof and is covered by mismatched_net_keeps_record_once below.
+    core, sender = make_cycle(exchange_net=0.0, ledger_net=0.0)
     summary = run_cycle(core)
     assert summary.ok, f"periodic cycle failed: {summary}"
     assert KEY not in sender.owed._data, "held flat record remains after periodic cycle"
@@ -131,6 +133,16 @@ def mismatched_net_keeps_record_once():
     assert KEY in sender.owed._data, "held record cleared despite exchange/ledger mismatch"
     rows = [(args, kw) for args, kw in sender.audit.rows if args and args[0] == "OWED_HELD_MISMATCH"]
     assert len(rows) == 1, f"expected one mismatch row, got {len(rows)}"
+    assert sender.audit.send_attempts == [], "periodic cycle attempted a send"
+
+
+def matching_nonzero_net_keeps_record():
+    # Coin nets equal but the exchange still holds a position: keep and alert, never clear on coin net alone.
+    core, sender = make_cycle(exchange_net=0.00544, ledger_net=0.00544)
+    summary = run_cycle(core)
+    assert summary.ok, f"periodic cycle failed: {summary}"
+    assert KEY in sender.owed._data, "held record cleared on matching coin nets while the exchange holds a position"
+    assert not any(args and args[0] == "OWED_HELD_CLEARED_SLEEVE_FLAT" for args, _ in sender.audit.rows), "coin-net-only clear row"
     assert sender.audit.send_attempts == [], "periodic cycle attempted a send"
 
 
@@ -151,6 +163,7 @@ def sweep_exception_does_not_stop_cycle():
 
 failed = 0
 run_check("CYCLE_MATCHING_FLAT_CLEARED_NO_SEND", matching_flat_sleeve_is_cleared_by_cycle)
+run_check("CYCLE_MATCHING_NONZERO_NET_KEPT", matching_nonzero_net_keeps_record)
 run_check("CYCLE_MISMATCH_KEPT_ONCE", mismatched_net_keeps_record_once)
 run_check("CYCLE_SWEEP_EXCEPTION_CONTAINED", sweep_exception_does_not_stop_cycle)
 print(f"TOTAL=3 FAILED={failed}")
