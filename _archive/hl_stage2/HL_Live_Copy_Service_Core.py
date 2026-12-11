@@ -15445,6 +15445,30 @@ class LiveCopyCore:
                     )
         return historical, pending, booked
 
+    @staticmethod
+    def _ordinary_raw_agrees(left, right):
+        keys = ("coin", "side", "dir", "timestamp_ms", "time", "size", "sz", "price", "px", "hash", "startPosition")
+        return (all(left.get(k) == right.get(k) for k in keys)
+                and CopyFillMatcher._normalize_oid(CopyFillMatcher._copy_fill_oid(left))
+                == CopyFillMatcher._normalize_oid(CopyFillMatcher._copy_fill_oid(right)))
+
+    def _ordinary_booking_complete(self, fid, raw, owner, oid):
+        # An applied sleeve can precede the live row and done marker after a crash.
+        if not owner or not self.ledger.has_applied_copy_fill(fid):
+            return False
+        marker = AUDIT_DIR / "copy_fill_claims" / (_safe_marker_name(fid) + ".done")
+        if not marker.is_file():
+            return False
+        rows = [row for row in iter_audit_history(LIVE_FILLS_CSV) if row.get("copy_fill_id") == fid]
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        return (all(str(row.get(k) or "") == str(owner.get(k) or "") for k in
+                    ("intent_id", "leader_fill_id", "leader_wallet", "sleeve_id", "coin", "side"))
+                and CopyFillMatcher._normalize_oid(row.get("exchange_order_id")) == oid
+                and fnum(row.get("fill_size")) == fnum(raw.get("size", raw.get("sz")))
+                and fnum(row.get("fill_price")) == fnum(raw.get("price", raw.get("px"))))
+
     def _nonhot_ordinary_custody(self, fills, custody, copy_state, old_cursor):
         """Keep unresolved ordinary OIDs out of the generic confirm/heuristic path."""
         durable = {CopyAccountIngestor.copy_fill_id(raw): raw for raw in custody}
@@ -15460,9 +15484,7 @@ class LiveCopyCore:
             if raw.get("_ordinary_evidence_conflict"):
                 staged[fid] = dict(previous or raw, _ordinary_evidence_conflict=True)
             if previous is not None:
-                keys = ("coin", "side", "dir", "timestamp_ms", "time", "size", "sz", "price", "px", "hash", "startPosition")
-                old_oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(previous))
-                if old_oid != oid or any(previous.get(k) != raw.get(k) for k in keys):
+                if not self._ordinary_raw_agrees(previous, raw):
                     staged[fid] = dict(previous, _ordinary_evidence_conflict=True)
             incoming.setdefault(fid, raw)
         candidates = {**incoming, **staged}
@@ -15488,8 +15510,9 @@ class LiveCopyCore:
                     owners[fid] = self._cutover_send_owner(raw, rows.get(oid, []))
                 if fid in durable or fid in staged:
                     continue
-                if not owners.get(fid) and not self.ledger.has_applied_copy_fill(fid):
-                    staged[fid] = raw
+                # Stage first even if a fresh row already has exact ownership. A later
+                # audit/claim error must not route the row through a generic confirmation.
+                staged[fid] = raw
             held_ids = set(staged)
             if staged != durable:
                 atomic_write_json(COPY_POLL_STATE_FILE, dict(
@@ -15497,18 +15520,27 @@ class LiveCopyCore:
                     pending_nonhot_ordinary_fills=list(staged.values())))
             booked = 0
             for fid, raw in list(staged.items()):
-                if self.ledger.has_applied_copy_fill(fid):
-                    staged.pop(fid)
-                    continue
                 owner = owners.get(fid)
+                oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
+                if self.ledger.has_applied_copy_fill(fid):
+                    if self._ordinary_booking_complete(fid, raw, owner, oid):
+                        self.dedupe.accept_copy(fid)
+                        self.dedupe.confirm_copy(fid)
+                        staged.pop(fid)
+                    else:
+                        self.audit.append_reconciliation(
+                            "COPY_FILL", "COPY_FILL_NONHOT_BOOKKEEPING_PENDING",
+                            copy_fill_id=fid, exchange_order_id=oid,
+                            notes="ledger already applied; exact live-fill audit or done marker is missing; held without rebooking")
+                    continue
                 if not owner:
                     continue
-                oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
                 if self.matcher.match_cutover_and_apply(raw, owner, oid):
-                    self.dedupe.accept_copy(fid)
-                    self.dedupe.confirm_copy(fid)
                     booked += 1
-                    staged.pop(fid)
+                    if self._ordinary_booking_complete(fid, raw, owner, oid):
+                        self.dedupe.accept_copy(fid)
+                        self.dedupe.confirm_copy(fid)
+                        staged.pop(fid)
             remaining = [raw for raw in fills if CopyAccountIngestor.copy_fill_id(raw) not in held_ids]
             return remaining, list(staged.values()), booked
 
@@ -15540,6 +15572,16 @@ class LiveCopyCore:
         fetched_copy_fills = copy_fills
         ordinary_custody = copy_state.get("pending_nonhot_ordinary_fills", [])
         ordinary_custody = [raw for raw in ordinary_custody if isinstance(raw, dict)] if isinstance(ordinary_custody, list) else []
+        if hot and ordinary_custody and copy_status in {"COPY_ACCOUNT_POLLED", "COPY_ACCOUNT_POLL_PARTIAL"}:
+            retained = {CopyAccountIngestor.copy_fill_id(raw): raw for raw in ordinary_custody}
+            for raw in fetched_copy_fills:
+                if not isinstance(raw, dict):
+                    continue
+                fid = CopyAccountIngestor.copy_fill_id(raw)
+                held = retained.get(fid)
+                if held is not None and not self._ordinary_raw_agrees(held, raw):
+                    retained[fid] = dict(held, _ordinary_evidence_conflict=True)
+            ordinary_custody = list(retained.values())
         ordinary_custody_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in ordinary_custody}
         raw_cutover_ids = copy_state.get("pending_cutover_fill_ids", [])
         cutover_ids = {fid for fid in raw_cutover_ids if isinstance(fid, str)} if isinstance(raw_cutover_ids, list) else set()
