@@ -7311,6 +7311,19 @@ class SenderGateway:
 
     def _exchange_client_for_coin(self, raw_coin: str) -> Tuple[Any, str]:
         resolved = self._resolve_coin(raw_coin)
+        if not resolved.get("ok") and ":" in str(raw_coin or ""):
+            # _fetch_builder_meta latches a DEX as fetched before it fetches. A market listed after that fetch would
+            # never resolve, so a cancel forces one refresh of its DEX, at most once per 60 s per DEX.
+            dex = str(raw_coin).strip().split(":", 1)[0].lower()
+            last = getattr(self, "_cancel_meta_refresh_ms", None)
+            if last is None:
+                last = self._cancel_meta_refresh_ms = {}
+            now_ms = utc_now_ms()
+            if now_ms - int(last.get(dex, 0)) >= 60_000:
+                last[dex] = now_ms
+                self._builder_meta_fetched.pop(dex, None)
+                self._fetch_builder_meta(dex)
+                resolved = self._resolve_coin(raw_coin)
         if not resolved.get("ok"):
             raise ValueError(f"symbol unresolved for cancel: {raw_coin}")
         private_key = os.getenv("HL_LIVE_HL_PRIVATE_KEY", "").strip()
