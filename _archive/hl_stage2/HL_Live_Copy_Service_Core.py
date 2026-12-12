@@ -13807,7 +13807,28 @@ class LiveCopyCore:
         held = [t for t in held if t > 0]
         if held:
             floor = min([floor, *held]) if floor else min(held)
+        stale = self.__dict__.get("_stale_floor")
+        if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
+            with self._idem_lock:
+                done = [k for k, (_w, _t, _fid) in list(stale.items()) if k in self._idem_accepted or _fid in self.dedupe.processed]
+            with self._queued_lock:
+                for k in done:
+                    stale.pop(k, None)
+            sts = [t for (pw, t, _fid) in list(stale.values()) if pw == w and t > 0]
+            if sts:
+                floor = min([floor, *sts]) if floor else min(sts)
         return min(int(proposed_ms), floor) if floor and proposed_ms else int(proposed_ms)
+
+    def _hold_cursor_for_stale(self, fill: "LeaderFill") -> None:
+        """Any-age replay: a stale WS snapshot copy is deferred to the leader poll, so its time is a cursor floor until it is handled."""
+        times = [int(fnum(getattr(fill, "timestamp_ms", 0), 0))]
+        times += [int(fnum((m or {}).get("timestamp_ms"), 0)) for m in (getattr(fill, "enable_members", ()) or ())]  # head time is the LAST merged fill's
+        times = [t for t in times if t > 0]
+        if not times:
+            return
+        ts = min(times)
+        with self._queued_lock:
+            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (str(fill.leader_wallet).lower(), ts, str(fill.leader_fill_id))
 
     def hot_backlog(self) -> int:
         return sum(q.qsize() for q in self._hot_queues) + sum(q.qsize() for q in getattr(self, "_prio_queues", []))
@@ -14257,6 +14278,8 @@ class LiveCopyCore:
                 with self._idem_lock:
                     self._idem_accepted.add(self._guard_key(fill))
             self._fill_trace("proc_end", fill, {"status_of": _res})
+            if _res[1] in {"STALE_WS_SNAPSHOT_IGNORED", STALE_WS_SNAPSHOT_DEFERRED}:
+                self._hold_cursor_for_stale(fill)
             self._rows_for_merged_siblings(fill, _res)
             return _res
         except Exception as exc:
