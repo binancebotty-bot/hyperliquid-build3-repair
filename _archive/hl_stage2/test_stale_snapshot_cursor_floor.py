@@ -222,6 +222,24 @@ def test_only_a_canonical_finite_nonnegative_integer_cursor_is_verified():
         assert core.rewind_leader_poll_cursor(state, W, T_FILL) is expect, good
 
 
+def test_an_actual_manual_review_hold_row_does_not_release_its_own_floor():
+    d = Path(tempfile.mkdtemp(prefix="stale_mr_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()  # the exact shape _hold_add_for_pending_close writes
+        a.append_reconciliation("ADD_HOLD_PENDING_CLOSE", "MANUAL_REVIEW", leader_wallet=W, leader_fill_id="add1", terminal_state="MANUAL_REVIEW",
+                                action="CRITICAL_PENDING_CLOSE_EXCEEDED_ADD_HOLD_MAX", notes="held pending close")
+        e = _engine()
+        e.audit = a
+        _hold(e, SimpleNamespace(leader_wallet=W, leader_fill_id="add1", timestamp_ms=T_FILL, raw={}, enable_members=()))
+        assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "the ADD hold row released its own floor"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
 def test_hold_only_rows_are_not_terminal_evidence_and_do_not_release_a_floor():
     d = Path(tempfile.mkdtemp(prefix="stale_hold_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
@@ -231,11 +249,14 @@ def test_hold_only_rows_are_not_terminal_evidence_and_do_not_release_a_floor():
         a = core.AuditLogWriter()
         holds = ("WALLET_ADMISSION_HELD", "HELD_FLIP_OPEN_WAITING", "HELD_FLIP_OPEN_NOT_DURABLE", "STANDING_CLOSE_HELD_BELOW_MIN",
                  "PENDING_CLOSE_DEFERRED", "EXIT_RECOVERY_PENDING", "FILL_PENDING_STUCK", "EXIT_RECOVERY_PENDING_SDK_RETRY",
-                 "STANDING_CLOSE_WITHDRAW_PENDING", "ENGINE_CLOSE_RETRY_REQUIRED")
+                 "STANDING_CLOSE_WITHDRAW_PENDING", "ENGINE_CLOSE_RETRY_REQUIRED",
+                 "MANUAL_REVIEW", "SEND_OUTCOME_REVIEW_REQUIRED", "ORDER_UNKNOWN", "SEND_OUTCOME_UNKNOWN", "ADD_BLOCKED_CLOSE_FAULT",
+                 "CRITICAL_CLOSE_FAILURE", "MISSED_ENTRY_MANUAL_REVIEW")
         for i, st in enumerate(holds):
             a.append_reconciliation("HOLD", st, leader_wallet=W, leader_fill_id="x%d" % i, terminal_state=st)
             assert not a.has_durable_fill_row("x%d" % i, strict=True), "hold-only state counted as terminal: " + st
-        for i, st in enumerate(("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED", "CATCHUP_NET_ZERO", "PRE_CUTOVER_NOT_SENT")):
+        for i, st in enumerate(("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED", "CATCHUP_NET_ZERO", "PRE_CUTOVER_NOT_SENT",
+                                "SEND_NOT_ATTEMPTED_NO_MANUAL_POSITION", "SEND_NOT_ATTEMPTED_SYMBOL_UNRESOLVED", "ILLIQUID_SKIP")):
             a.append_reconciliation("SEND_TERMINAL", st, leader_wallet=W, leader_fill_id="t%d" % i, terminal_state=st)
             assert a.has_durable_fill_row("t%d" % i, strict=True), "real terminal state not accepted: " + st
         e = _engine()

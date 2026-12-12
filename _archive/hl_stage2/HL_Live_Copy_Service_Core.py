@@ -5157,7 +5157,8 @@ STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO
 
 # strict proof also refuses any hold/wait/pending/defer state (the engine still owes that fill an outcome), except these true terminals
 STALE_RELEASE_EVAL_SEC = 15.0  # how often a held stale floor re-reads the audit files for its release proof
-_STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STUCK", "NOT_DURABLE", "RESTING", "QUEUED", "REQUIRED")
+_STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STUCK", "NOT_DURABLE", "RESTING", "QUEUED", "REQUIRED",
+                       "REVIEW", "UNKNOWN", "FAULT", "CRITICAL", "EXCEEDED", "MANUAL_REVIEW")
 _STRICT_TERMINAL_EXCEPTIONS = ("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED")
 
 
