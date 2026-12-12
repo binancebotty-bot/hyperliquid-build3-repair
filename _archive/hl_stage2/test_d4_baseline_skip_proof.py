@@ -471,7 +471,8 @@ class D4BaselineSkipProof(unittest.TestCase):
         self._held_lane(hot_first=False, offer_empty=True, drop_oid=True)
 
     def test_nonhot_no_oid_lane_with_ordinary_control(self):
-        self._held_lane(hot_first=False, offer_empty=False, drop_oid=True)
+        seen = self._held_lane(hot_first=False, offer_empty=False, drop_oid=True)
+        self.assertIn("d4-ctrl-0", seen, "positive control missing in the no-OID lane")
 
 
 if __name__ == "__main__":
