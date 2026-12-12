@@ -5156,6 +5156,7 @@ STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO
 
 
 # strict proof also refuses any hold/wait/pending/defer state (the engine still owes that fill an outcome), except these true terminals
+STALE_HOLD_ALERT_SEC = 1800.0  # a stale hold with no outcome this long raises ONE named CRITICAL alert row (never an outcome)
 STALE_RELEASE_EVAL_SEC = 15.0  # how often a held stale floor re-reads the audit files for its release proof
 _STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STUCK", "NOT_DURABLE", "RESTING", "QUEUED", "REQUIRED",
                        "REVIEW", "UNKNOWN", "FAULT", "CRITICAL", "EXCEEDED", "MANUAL_REVIEW")
@@ -13522,6 +13523,8 @@ class ServiceStateWriter:
             "networks": {"leader": LEADER_NETWORK, "follower": FOLLOWER_NETWORK},
             **dedupe.export(),
         }
+        if isinstance(_existing_rt, dict) and isinstance(_existing_rt.get("stale_cursor_floors"), list):
+            core_state["stale_cursor_floors"] = _existing_rt["stale_cursor_floors"]  # held stale fills survive the state rewrite (restart durability)
         # the copy thread keeps its stats in copy_poll_state.json; mirror the snapshot time, never stale stats
         _cps = load_json(COPY_POLL_STATE_FILE, {})
         if isinstance(_cps, dict) and "last_exchange_snapshot_refresh_ms" in _cps:
@@ -13913,6 +13916,7 @@ class LiveCopyCore:
         held = [t for t in held if t > 0]
         if held:
             floor = min([floor, *held]) if floor else min(held)
+        self._load_stale_floors()  # a restart re-reads the held floors saved with the runtime state
         stale = self.__dict__.get("_stale_floor")
         if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
             # released only when the HEAD has typed terminal proof and every sibling has its own terminal row or a merge link to that head
@@ -13932,10 +13936,75 @@ class LiveCopyCore:
                 for k, v in done:
                     if stale.get(k) == v:  # revalidate: a re-registered entry for the same key is not released by an old verdict
                         stale.pop(k, None)
+                        self.__dict__.get("_stale_meta", {}).pop(k, None)
+            if done:
+                self._persist_stale_floors()
+            if stale:
+                self._alert_stale_holds()
             sts = [v[1] for v in list(stale.values()) if v[0] == w and v[1] > 0]
             if sts:
                 floor = min([floor, *sts]) if floor else min(sts)
         return min(int(proposed_ms), floor) if floor and proposed_ms else int(proposed_ms)
+
+    def _load_stale_floors(self) -> None:
+        """Once per process: put back the stale floors saved by an earlier run so a restart cannot run the cursor past a held fill."""
+        if self.__dict__.get("_stale_loaded"):
+            return
+        self.__dict__["_stale_loaded"] = True
+        try:
+            with RUNTIME_STATE_LOCK:
+                _recs = (load_json(CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors")
+            for _r in (_recs if isinstance(_recs, list) else []):
+                try:
+                    _k, _w, _ts, _ids, _head, _first, _al = _r
+                    _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
+                    if not (isinstance(_k, str) and isinstance(_w, str) and isinstance(_head, str) and isinstance(_ids, list)) or not _ts:
+                        log_error("stale_floor_load", "skipped a malformed saved floor")
+                        continue
+                    with self._queued_lock:
+                        self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
+                        self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [_first or utc_now_ms(), bool(_al)])
+                except Exception as _e1:
+                    log_error("stale_floor_load", _e1)
+        except Exception as _e:
+            log_error("stale_floor_load", _e)
+
+    def _persist_stale_floors(self) -> None:
+        try:
+            with self._queued_lock:
+                _fl = dict(self.__dict__.get("_stale_floor") or {})
+                _meta = dict(self.__dict__.get("_stale_meta") or {})
+            _recs = [[k, v[0], v[1], list(v[2]), v[3], int((_meta.get(k) or [utc_now_ms(), False])[0]), bool((_meta.get(k) or [0, False])[1])]
+                     for k, v in _fl.items()]
+            with RUNTIME_STATE_LOCK:
+                _st = load_json(CORE_RUNTIME_STATE_FILE, {})
+                if isinstance(_st, dict):
+                    _st["stale_cursor_floors"] = _recs
+                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _st, durable=True)
+        except Exception as _e:
+            log_error("stale_floor_persist", _e)
+
+    def _alert_stale_holds(self) -> None:
+        """A hold still undecided after STALE_HOLD_ALERT_SEC gets ONE named CRITICAL row. The state starts with STALE_WS_SNAPSHOT, so it is never durable proof."""
+        _now = utc_now_ms()
+        with self._queued_lock:
+            _due = [(k, v) for k, v in (self.__dict__.get("_stale_floor") or {}).items()
+                    if not (self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[1]
+                    and _now - int((self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[0]) >= int(STALE_HOLD_ALERT_SEC * 1000)]
+        _any = False
+        for k, v in _due:
+            try:
+                self.audit.append_reconciliation(
+                    "ALERT", "STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT", leader_wallet=v[0], leader_fill_id=v[3],
+                    action="STALE_HOLD_NO_OUTCOME", terminal_state="STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT", severity="CRITICAL",
+                    engine_can_send=False, notes=f"severity=CRITICAL; stale hold has no outcome after {STALE_HOLD_ALERT_SEC:.0f}s; members={len(v[2])}; the provider may no longer return them")
+                with self._queued_lock:
+                    self.__dict__.setdefault("_stale_meta", {}).setdefault(k, [_now, False])[1] = True
+                _any = True
+            except Exception as _e:
+                log_error("stale_hold_alert", _e)
+        if _any:
+            self._persist_stale_floors()
 
     def _hold_cursor_for_stale(self, fill: "LeaderFill") -> None:
         """Any-age replay: a stale WS snapshot copy is deferred to the leader poll, so its time is a cursor floor until it is handled."""
@@ -13948,8 +14017,12 @@ class LiveCopyCore:
         ids = {str(fill.leader_fill_id)} | {str(i) for i in ((getattr(fill, "raw", None) or {}).get("merged_fill_ids") or []) if i}
         ids |= {str((m or {}).get("leader_fill_id")) for m in (getattr(fill, "enable_members", ()) or ()) if (m or {}).get("leader_fill_id")}
         w = str(fill.leader_wallet).lower()
+        self._load_stale_floors()
         with self._queued_lock:
-            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
+            _k = self._guard_key(fill)
+            self.__dict__.setdefault("_stale_floor", {})[_k] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
+            self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [utc_now_ms(), False])
+        self._persist_stale_floors()
         try:
             rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
         except Exception as _re:

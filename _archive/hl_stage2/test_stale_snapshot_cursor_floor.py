@@ -23,13 +23,24 @@ W = "0x" + "7f" * 20
 T_FILL = 1_000_000
 
 
-def _engine():
+def _reset_persisted():
+    with core.RUNTIME_STATE_LOCK:
+        st = core.load_json(core.CORE_RUNTIME_STATE_FILE, {}) or {}
+        st.pop("stale_cursor_floors", None)
+        core.atomic_write_json(core.CORE_RUNTIME_STATE_FILE, st)
+
+
+def _engine(reset=True):
+    if reset:
+        _reset_persisted()
     e = SimpleNamespace(_deferred_lock=threading.RLock(), _queued_lock=threading.RLock(), _idem_lock=threading.Lock(),
                         _pending_ts={}, _deferred={}, _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()),
                         durable=set())
-    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: str(i) in _e.durable, merge_link_heads=lambda i, w: set())
+    e.rows = []
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: str(i) in _e.durable, merge_link_heads=lambda i, w: set(),
+                              append_reconciliation=lambda *a, _e=e, **k: _e.rows.append((a, k)))
     e._guard_key = lambda f: "%s:%s" % (f.leader_wallet, f.leader_fill_id)
-    for n in ("leader_cursor_next", "_hold_cursor_for_stale", "_process_leader_fill_stale_hold"):
+    for n in ("leader_cursor_next", "_hold_cursor_for_stale", "_process_leader_fill_stale_hold", "_load_stale_floors", "_persist_stale_floors", "_alert_stale_holds"):
         if hasattr(core.LiveCopyCore, n):
             setattr(e, n, getattr(core.LiveCopyCore, n).__get__(e))
     return e
@@ -309,6 +320,50 @@ def test_a_partial_trailing_row_and_a_replaced_file_are_not_credited():
         time.sleep(0.02)
         a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="new1", terminal_state="CATCHUP_NET_ZERO")
         assert a.has_durable_fill_row("new1", strict=True) and not a.has_durable_fill_row("ok1", strict=True), "stale cached rows survived a file replacement"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
+def test_floor_survives_a_restart_and_is_cleared_when_released():
+    e1 = _engine()
+    _hold(e1, _fill("rs1"))
+    e2 = _engine(reset=False)  # a NEW process on the same saved state: nothing in memory
+    assert core.LiveCopyCore.leader_cursor_next(e2, W, T_FILL + 9_000_000) == T_FILL, "restart lost the stale floor: the cursor ran past the held fill"
+    e2.durable.add("rs1")
+    assert core.LiveCopyCore.leader_cursor_next(e2, W, T_FILL + 9_000_000) == T_FILL + 9_000_000, "decided fill did not release the floor"
+    e3 = _engine(reset=False)
+    assert core.LiveCopyCore.leader_cursor_next(e3, W, T_FILL + 9_000_000) == T_FILL + 9_000_000, "a released floor came back after another restart"
+
+
+def test_unresolved_hold_raises_one_named_alert_row_and_it_is_not_proof():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _fill("al1"))
+        core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000)
+        core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000)
+        al = [k for (a, k) in e.rows if "STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT" in (a + tuple(map(str, k.values())))]
+        assert len(al) == 1, "expected exactly one alert row for the unresolved hold, got %d" % len(al)
+        assert al[0].get("leader_fill_id") == "al1" and str(al[0].get("severity")).upper() == "CRITICAL", al[0]
+        e2 = _engine(reset=False)  # restart: already alerted holds do not re-alert every start forever, but stay held
+        assert core.LiveCopyCore.leader_cursor_next(e2, W, T_FILL + 9_000_000) == T_FILL
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_alert_row_state_is_never_durable_proof_in_the_real_audit_writer():
+    d = Path(tempfile.mkdtemp(prefix="stale_alert_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        st = "STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT"
+        a.append_reconciliation("ALERT", st, leader_wallet=W, leader_fill_id="alr1", terminal_state=st, severity="CRITICAL", engine_can_send=False, notes="x")
+        assert not a.has_durable_fill_row("alr1"), "the alert row counted as a durable decision (non-strict path)"
+        assert not a.has_durable_fill_row("alr1", strict=True), "the alert row counted as strict proof"
     finally:
         core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
         core._DURABLE_FILL_CACHE.clear()

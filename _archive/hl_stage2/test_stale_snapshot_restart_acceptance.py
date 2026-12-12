@@ -162,6 +162,7 @@ def phase(name, tmp):
     out["dup_n"] = {i: sum(1 for r in c.read_csv_rows(c.RECONCILIATION_CSV) if str(r.get("leader_fill_id")) == i
                            and str(r.get("terminal_state") or r.get("status") or "").startswith("BLOCKED_DUPLICATE_")) for i in out["ids_" + LEADER_A]}
     out["head_rows_raw"] = [{k: str(r.get(k))[:60] for k in ("terminal_state", "status", "action", "intent_id")} for r in c.read_csv_rows(c.RECONCILIATION_CSV) if str(r.get("leader_fill_id")) == out["ids_" + LEADER_A][0]]
+    out["floors"] = [[r[0][-12:], r[1][-4:], r[2], len(r[3]), r[5], r[6]] for r in ((c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors") or [])]
     out["cursor"] = (c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("last_leader_poll_cursor_ms", {})
     per = decided(c)
     out["decided"] = dict(per)
@@ -228,6 +229,8 @@ def main():
     check("P2_OUT_OF_RETENTION_STAYS_UNRESOLVED", all(not p2["ok_ids"].get(i) for i in ids_b), "ok=%s" % {i[-4:]: p2["ok_ids"].get(i) for i in ids_b})
     check("P2_OUT_OF_RETENTION_VISIBLE_AS_UNRESOLVED", ids_b[0] in p2["deferral_rows"], "non-terminal deferral rows %s" % p2["deferral_rows"])
     p3 = run_phase("p3", tmp, now)
+    check("P2_B_CURSOR_STAYS_PINNED_AFTER_RESTART", 0 < int(p2["cursor"].get(LEADER_B, 0)) <= t0, "cursor %s earliest member %s" % (p2["cursor"].get(LEADER_B), t0))
+    check("P3_B_CURSOR_STAYS_PINNED_AFTER_SECOND_RESTART", 0 < int(p3["cursor"].get(LEADER_B, 0)) <= t0, "cursor %s earliest member %s floors p1=%s p2=%s p3=%s" % (p3["cursor"].get(LEADER_B), t0, p1["floors"], p2["floors"], p3["floors"]))
     check("P3_CYCLE_OK", p3.get("cycle_ok"))
     check("P3_DUPLICATE_MARKER_DELTA_EXACTLY_ONE_ON_HEAD_ONLY", [p3["dup_n"][i] - p2["dup_n"][i] for i in ids_a] == [1, 0, 0], str({i[-4:]: (p2["dup_n"][i], p3["dup_n"][i]) for i in ids_a}))
     check("P3_PROVIDER_REOFFERED_THE_EXACT_IDS", p3["a_tids"] == [2000, 2001, 2002] and p3["a_offered"] >= 3, "returned tids %s (%s rows)" % (p3["a_tids"], p3["a_offered"]))
