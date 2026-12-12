@@ -72,7 +72,7 @@ def main():
     # (2) multi-week replay: 35 days of fills, one every 5 minutes, all returned exactly once
     first_ts = now - 35 * DAY
     fills = [{"coin": "BTC", "side": "B", "px": "100", "sz": "1", "time": first_ts + i * 300000,
-              "hash": f"h{i}", "dir": "Open Long", "user": LEADER} for i in range(10000)]
+              "hash": f"h{i}", "tid": i + 1, "dir": "Open Long", "user": LEADER} for i in range(10000)]
     real_requests = c.requests
     fake = _FakeRequests(fills)
     c.requests = fake

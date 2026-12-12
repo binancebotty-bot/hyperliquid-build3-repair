@@ -87,9 +87,13 @@ def main():
         ),
     )
 
+    native_tid = 1000
+
     def raw(coin, side, dirn, age, size, tag):
-        keys = ("coin", "px", "sz", "side", "dir", "time", "hash")
-        return dict(zip(keys, (coin, "100.0", str(size), side, dirn, now - age, tag)))
+        nonlocal native_tid
+        native_tid += 1
+        keys = ("coin", "px", "sz", "side", "dir", "time", "hash", "tid")
+        return dict(zip(keys, (coin, "100.0", str(size), side, dirn, now - age, tag, native_tid)))
 
     window = {LEADER_A: [], LEADER_B: []}
     r10d1h = raw("EN00", "B", "Open Long", 10 * DAY + HOUR, 1.0, "a10d1h")
