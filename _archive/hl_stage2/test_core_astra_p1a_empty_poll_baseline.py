@@ -84,6 +84,30 @@ class _OwnFillAfterRestart:
                   "time": self.ts, "timestamp_ms": self.ts, "hash": self.fill_id, "oid": self.oid}], "COPY_ACCOUNT_POLLED")
 
 
+def _persist_own_attempt(intent, oid):
+    """Persist fake-exchange ownership evidence through the real audit writers."""
+    writer = c.AuditLogWriter()
+    writer.append_order_intent(intent)
+    writer.append_send_attempt({
+        "created_at_ms": c.utc_now_ms(),
+        "attempt_id": "astra-p1a-attempt-" + oid,
+        "intent_id": intent.intent_id,
+        "leader_fill_id": intent.fill.leader_fill_id,
+        "leader_wallet": intent.fill.leader_wallet,
+        "coin": intent.fill.coin,
+        "side": intent.copy_side,
+        "copy_size": str(intent.copy_size),
+        "copy_notional": str(intent.copy_notional),
+        "limit_price": str(intent.fill.price),
+        "leader_fill_timestamp_ms": intent.fill.timestamp_ms,
+        "sleeve_id": intent.sleeve_id,
+        "position_id": intent.position_id,
+        "status": "SENT_ACCEPTED",
+        "exchange_order_id": oid,
+        "terminal_state": "ACCEPTED",
+    })
+
+
 def _live_fill_rows_for(copy_fill_id):
     """Exact match on the copy fill id column (not a substring of the whole row)."""
     return [r for r in c.read_csv_rows(c.LIVE_FILLS_CSV) if r.get("copy_fill_id") == copy_fill_id]
@@ -96,8 +120,8 @@ def _sleeve(wallet, coin):
 
 
 class AstraP1aRestartMatcher(unittest.TestCase):
-    """SYNTHETIC matcher case, not startup recovery: intents_by_id is injected by hand here. The real-startup case, where
-    intents are loaded from disk, is AstraP1aCrashWindowRed. Matcher mechanics only: booked exactly once across a replay."""
+    """Offline matcher case: persisted send evidence and a matching OID establish ownership.
+    Retain the original injected-intent boundary and restart/replay sequence."""
     def setUp(self):
         _fresh_state()
 
@@ -111,18 +135,15 @@ class AstraP1aRestartMatcher(unittest.TestCase):
         leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-1", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
                               size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
         intent = c.Intent(intent_id="astra-p1a-intent-1", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
-                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s", position_id="p",
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id=W + "::ETH", position_id="p",
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
-        c.AuditLogWriter().append_send_attempt({"created_at_ms": now, "attempt_id": "attempt-astra-p1a-restart",
-                                                "intent_id": intent.intent_id, "leader_fill_id": leader.leader_fill_id,
-                                                "leader_wallet": W, "coin": "ETH", "side": "BUY", "copy_size": "0.01",
-                                                "sleeve_id": "s", "status": "SENT_ACCEPTED", "exchange_order_id": "555001",
-                                                "terminal_state": "ACCEPTED"})
 
+        oid = "555101"
+        _persist_own_attempt(intent, oid)
         restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart: state from disk
         restarted.intents_by_id = {intent.intent_id: intent}
-        restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid="555001")
+        restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid=oid)
         restarted.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertIn("astra-p1a-own-restart-1", restarted.matcher.matched_copy_fill_ids, "first own fill after restart must match")
         rows = _live_fill_rows_for("astra-p1a-own-restart-1")
@@ -132,11 +153,12 @@ class AstraP1aRestartMatcher(unittest.TestCase):
         self.assertEqual(row["leader_fill_id"], "astra-p1a-leader-1")
         self.assertEqual(row["leader_wallet"], W)
         self.assertEqual(row["side"], "BUY")
+        self.assertEqual(row["exchange_order_id"], oid)
         self.assertAlmostEqual(float(row["fill_size"]), 0.01, places=9, msg="booked quantity must equal the copy fill quantity")
 
         again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # second restart replays the same exchange fill
         again.intents_by_id = {intent.intent_id: intent}
-        again.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid="555001")
+        again.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid=oid)
         again.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-restart-1")), 1, "replay after a second restart must not book it again")
 
@@ -262,15 +284,10 @@ class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
         leader = c.LeaderFill(leader_fill_id="astra-p1a-leader-retry", leader_wallet=W, coin="ETH", side="BUY", price=1000.0,
                               size=0.01, timestamp_ms=now, source="POLL", ws_received_ms=0, raw={"dir": "Open Long", "startPosition": "0"})
         intent = c.Intent(intent_id="astra-p1a-intent-retry", fill=leader, copy_side="BUY", copy_size=0.01, copy_notional=10.0,
-                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s", position_id="p",
+                          wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id=W + "::ETH", position_id="p",
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
 
-        c.AuditLogWriter().append_send_attempt({"created_at_ms": now, "attempt_id": "attempt-astra-p1a-retry",
-                                                "intent_id": intent.intent_id, "leader_fill_id": leader.leader_fill_id,
-                                                "leader_wallet": W, "coin": "ETH", "side": "BUY", "copy_size": "0.01",
-                                                "sleeve_id": "s", "status": "SENT_ACCEPTED", "exchange_order_id": "555002",
-                                                "terminal_state": "ACCEPTED"})
         with mock.patch.object(c, "atomic_write_json", side_effect=flaky_write):
             core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
             core.copy_ingestor = EmptyPoll()
@@ -287,16 +304,20 @@ class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
             persisted = c.load_json(c.CORE_RUNTIME_STATE_FILE, {})
             self.assertTrue(persisted.get("copy_account_baseline_set"), "after the retry the baseline must be durable on disk")
 
+            oid = "555102"
+            _persist_own_attempt(intent, oid)
             core.intents_by_id = {intent.intent_id: intent}  # the first own fill arrives after the retry
-            core.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid="555002")
+            core.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid=oid)
             core.copy_poll_once(c.CycleSummary(), hot=False)
 
             restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart after the retry
             restarted.intents_by_id = {intent.intent_id: intent}
-            restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid="555002")
+            restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid=oid)
             restarted.copy_poll_once(c.CycleSummary(), hot=False)
 
         self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-retry-1")), 1, "the first own fill is booked exactly once across failed write, retry and restart")
+        self.assertEqual(_live_fill_rows_for("astra-p1a-own-retry-1")[0]["exchange_order_id"], oid)
+        self.assertEqual(_live_fill_rows_for("astra-p1a-own-retry-1")[0]["intent_id"], intent.intent_id)
 
 
 class AstraP1aCrashWindowRed(unittest.TestCase):
