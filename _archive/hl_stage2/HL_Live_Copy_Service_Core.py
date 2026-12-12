@@ -439,9 +439,8 @@ def follower_mid_snapshot(coin: str) -> Tuple[float, Optional[Tuple[int, int]]]:
     with _FOLLOWER_MIDS_REFRESH_LOCK:
         fetched_ms = int(m["ms"])
         mid = fnum(m["px"].get(str(coin or "").upper()), 0.0)
-        max_age_ms = int(max(0.0, min(5.0, fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0))) * 1000)
-        valid_through_ms = fetched_ms + max_age_ms
-        if not fetched_ms or not fetched_ms <= utc_now_ms() <= valid_through_ms:
+        valid_through_ms = fetched_ms + int(fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000)
+        if not fetched_ms or utc_now_ms() > valid_through_ms:
             return 0.0, None
         return mid, (fetched_ms, valid_through_ms)
 

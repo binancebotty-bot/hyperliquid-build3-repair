@@ -75,11 +75,10 @@ def intent(lifecycle, side, size):
 NOMID = lambda coin: 0.0
 def no_mid_everywhere():
     c.follower_mid = NOMID
-    c.follower_mid_snapshot = lambda coin: (0.0, None)
     c.follower_position_mark = NOMID
-c_orig = (c.follower_mid, c.follower_mid_snapshot, c.follower_position_mark, c.FOLLOWER_NETWORK)
+c_orig = (c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK)
 def restore():
-    c.follower_mid, c.follower_mid_snapshot, c.follower_position_mark, c.FOLLOWER_NETWORK = c_orig
+    c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK = c_orig
 
 # site 1: cross-network close with no follower mid (fresh_required is true for every cross-network order)
 c.FOLLOWER_NETWORK = "testnet-other"
