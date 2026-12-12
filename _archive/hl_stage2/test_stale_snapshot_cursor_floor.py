@@ -79,6 +79,49 @@ def test_persisted_cursor_is_rewound_durably_before_a_restart():
         core.CORE_RUNTIME_STATE_FILE = old
 
 
+def test_a_stale_deferral_row_is_not_terminal_evidence():
+    import csv
+    d = Path(tempfile.mkdtemp(prefix="stale_aud_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        a.append_reconciliation("REPLAY_DEFERRED", core.STALE_WS_SNAPSHOT_DEFERRED, leader_wallet=W, leader_fill_id="d1",
+                                terminal_state=core.STALE_WS_SNAPSHOT_DEFERRED, action="DEFERRED_TO_CURSOR_POLL")
+        a.append_reconciliation("STALE_SNAPSHOT_REPLAY_SKIPPED", core.STALE_WS_SNAPSHOT_DEFERRED, leader_wallet=W, leader_fill_id="d2",
+                                terminal_state=core.STALE_WS_SNAPSHOT_DEFERRED)
+        assert not a.has_durable_fill_row("d1") and not a.has_durable_fill_row("d2"), "a deferral diagnostic cleared the hold"
+        a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="d1", terminal_state="CATCHUP_NET_ZERO")
+        assert a.has_durable_fill_row("d1"), "a real terminal row must count"
+        core._DURABLE_FILL_CACHE.clear()  # and again from disk, as a fresh process sees it
+        assert a.has_durable_fill_row("d1") and not a.has_durable_fill_row("d2")
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
+def test_failed_rewind_is_retried_not_memoized():
+    e = _engine()
+    old = core.CORE_RUNTIME_STATE_FILE
+    bad = Path(tempfile.mkdtemp(prefix="stale_bad_")) / "state.json"
+    bad.write_text("{not json")  # unreadable state: the write cannot be verified
+    core.CORE_RUNTIME_STATE_FILE = bad
+    try:
+        try:
+            _hold(e, _fill("r1"))
+        except Exception:
+            pass
+        good = Path(tempfile.mkdtemp(prefix="stale_good_")) / "state.json"
+        import json
+        good.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: T_FILL + 5_000_000}}))
+        core.CORE_RUNTIME_STATE_FILE = good
+        _hold(e, _fill("r2"))  # same wallet, same time: must retry because the first write never succeeded
+        assert json.loads(good.read_text())["last_leader_poll_cursor_ms"][W] == T_FILL, "memoized a rewind that never happened"
+    finally:
+        core.CORE_RUNTIME_STATE_FILE = old
+
+
 def _hold(e, f):
     core.LiveCopyCore._hold_cursor_for_stale(e, f)
 

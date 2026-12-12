@@ -1316,12 +1316,15 @@ def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms
 
 
 def rewind_leader_poll_cursor(state_path: Path, wallet: str, ts_ms: int) -> bool:
-    """Move a wallet's SAVED cursor back to ts_ms when it is beyond it (never forward). True if it wrote."""
+    """Move a wallet's SAVED cursor back to ts_ms when it is beyond it (never forward). True only when the saved cursor is
+    VERIFIED at or before ts_ms (already there, or the durable write just succeeded); False when it could not be verified."""
     with RUNTIME_STATE_LOCK:
         _cs = load_json(state_path, {})
         _ec = _cs.get("last_leader_poll_cursor_ms") if isinstance(_cs, dict) else None
-        if not isinstance(_ec, dict) or int(fnum(_ec.get(wallet), 0)) <= int(ts_ms):
+        if not isinstance(_ec, dict) or wallet not in _ec:
             return False
+        if int(fnum(_ec.get(wallet), 0)) <= int(ts_ms):
+            return True
         _ec[wallet] = int(ts_ms)
         atomic_write_json(state_path, _cs, durable=True)
         return True
@@ -5130,6 +5133,10 @@ class _ReconGuard:
         return False  # never swallow
 
 
+# a "waiting" or stale-deferral row is never proof a leader fill was decided (the poll must still decide it)
+NON_TERMINAL_STATE_PREFIXES = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAPSHOT")
+
+
 class AuditLogWriter:
     def append_order_intent(self, intent: Intent) -> None:
         append_csv(ORDER_INTENTS_CSV, ORDER_INTENT_FIELDS, {
@@ -5200,7 +5207,7 @@ class AuditLogWriter:
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
-                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                if row_fid and state and not state.startswith(NON_TERMINAL_STATE_PREFIXES):
                     fill_ids.add(row_fid)
             cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids}
         elif size > cached["size"]:
@@ -5217,7 +5224,7 @@ class AuditLogWriter:
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
-                if row_fid and state and not state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+                if row_fid and state and not state.startswith(NON_TERMINAL_STATE_PREFIXES):
                     cached["ids"].add(row_fid)
             cached["size"] = size
         return cached["ids"]
@@ -5225,7 +5232,7 @@ class AuditLogWriter:
     def _note_durable_fill_row(self, path: Path, fid: Any, state: Any) -> None:
         fid = str(fid or "").strip()
         state = str(state or "")
-        if not fid or not state or state.startswith(("FILL_PENDING", "REPLAY_DEFERRED")):
+        if not fid or not state or state.startswith(NON_TERMINAL_STATE_PREFIXES):
             return
         with _DURABLE_FILL_CACHE_LOCK:
             cached = _DURABLE_FILL_CACHE.get(str(path))
@@ -13847,8 +13854,14 @@ class LiveCopyCore:
             _low = self.__dict__.setdefault("_stale_rewound", {})
             if ts >= _low.get(w, ts + 1):
                 return
-            _low[w] = ts
-        rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
+        try:
+            _ok = rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
+        except Exception as _re:
+            log_error("stale_cursor_rewind", _re)
+            _ok = False
+        if _ok:  # remembered only after the cursor is verified on disk; a failed write is retried on the next stale fill
+            with self._queued_lock:
+                self.__dict__.setdefault("_stale_rewound", {})[w] = min(ts, self.__dict__["_stale_rewound"].get(w, ts))
 
     def hot_backlog(self) -> int:
         return sum(q.qsize() for q in self._hot_queues) + sum(q.qsize() for q in getattr(self, "_prio_queues", []))
