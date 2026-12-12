@@ -294,7 +294,13 @@ def run_checks():
         gw.cfg.marketable_bps = lambda: 20.0
         gw._place_order = calls
         c.leader_mid = lambda coin, use_cached=False: 100.0
-        gw._send_real(intent("ENTRY", "BUY"))
+        original_snapshot = c.follower_mid_snapshot
+        try:
+            acquired_ms = c.utc_now_ms()
+            c.follower_mid_snapshot = lambda coin: (100.0, (acquired_ms, acquired_ms + 5000))
+            gw._send_real(intent("ENTRY", "BUY"))
+        finally:
+            c.follower_mid_snapshot = original_snapshot
         check("ENTRY_20BPS_PRICING_UNCHANGED", bool(calls.prices) and abs(calls.prices[0] - 100.2) < 0.011,
               "prices=%s" % calls.prices)
     finally:

@@ -253,7 +253,7 @@ def main() -> None:
     now = c.utc_now_ms()
     t_stop = now - 300_000
     window = {LEADER: [], LEADER2: []}
-    hashes = []
+    execution_ids = []
     tid = [0]
 
     def api_fill(w, coin, side, dirn, ts, start, sz, h):
@@ -261,8 +261,8 @@ def main() -> None:
         window[w].append({"coin": coin, "px": "100.0", "sz": str(sz), "side": side, "time": ts, "startPosition": str(start),
                           "dir": dirn, "closedPnl": "0.0", "hash": h, "oid": 7000 + tid[0], "crossed": True, "fee": "0.01",
                           "tid": 90000 + tid[0], "feeToken": "USDC"})
-        if h not in hashes:
-            hashes.append(h)
+        # Native fills use wallet + immutable trade ID, even when several share a hash.
+        execution_ids.append(f"hl-execution:{w.lower()}:{90000 + tid[0]}")
 
     # leader A closes a short in BN01, 38 fills, some orders matched in two pieces (shared hash)
     pos = -380.0
@@ -312,10 +312,12 @@ def main() -> None:
 
     from collections import Counter as _C
     import outage_classify as oc
-    res = oc.classify(Path(tmp) / "append_only", hashes)
+    if len(execution_ids) != 57 or len(set(execution_ids)) != 57:
+        raise AssertionError("fixture must cover all 57 distinct native executions")
+    res = oc.classify(Path(tmp) / "append_only", execution_ids)
     from collections import Counter
     missing = [k for k, v in res.items() if v == "MISSING"]
-    print("MEASURE:: window ids=%d outcomes=%s" % (len(hashes), dict(Counter(res.values()))))
+    print("MEASURE:: window ids=%d outcomes=%s" % (len(execution_ids), dict(Counter(res.values()))))
     check("WINDOW_EVERY_ID_HAS_AN_OUTCOME", not missing, f"{len(missing)} missing: {missing[:8]}")
 
     import json as _json

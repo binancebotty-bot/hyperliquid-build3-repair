@@ -93,7 +93,7 @@ def make_cycle():
     core.wallets = []
     core.intent_builder = SimpleNamespace(cfg=cfg)
     core.sender = sender
-    core.dedupe = None
+    core.dedupe = engine.DedupeStore(state_dir=Path(TMP))
     core.hot_send_workers = 1
     core.copy_poll_interval_seconds = 0.0
     core.ws = SimpleNamespace(write_health=lambda: {}, drain=lambda: [])

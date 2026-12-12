@@ -47,7 +47,7 @@ def main():
     now = c.utc_now_ms()
     fill_raw = {
         "coin": "EN00", "px": "100.0", "sz": "1.0", "side": "B",
-        "dir": "Open Long", "time": now - 2 * HOUR, "hash": "cursor-crash-fill",
+        "dir": "Open Long", "time": now - 2 * HOUR, "hash": "cursor-crash-fill", "tid": 91201,
     }
     px = {"EN00": "100.0"}
     c.MIDS_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(px)
@@ -120,8 +120,9 @@ def main():
         return rows
 
     core = new_core()
-    fill = core.ingestor.parse_fill(LEADER, fill_raw, "POLL")
-    assert fill is not None
+    expected_id = f"hl-execution:{LEADER}:91201"
+    fill = core.ingestor.parse_fill(LEADER, fill_raw, "POLL", native_transport=True)
+    assert fill is not None and fill.leader_fill_id == expected_id
     original_collapse = c.collapse_stale_runs
     crashed = []
 
@@ -152,7 +153,7 @@ def main():
     restarted = new_core()
     sm = restarted.run_cycle(use_source_csv=False, poll_live=True)
     drain(restarted)
-    rows = journal().get(fill.leader_fill_id, [])
+    rows = journal().get(expected_id, [])
     check("RESTART_REPLAYED_FILL", bool(rows), f"id={fill.leader_fill_id} rows={rows} ok={sm.ok}")
     restarted.stop()
 

@@ -194,9 +194,22 @@ def main() -> None:
         "px": "1", "hash": "k8", "tid": 1, "time": c.utc_now_ms(), "timestamp_ms": c.utc_now_ms(), "copy_fill_id": "k8"}],
         "COPY_ACCOUNT_POLLED")
     held = []
-    core.matcher.match_and_apply = lambda raw, intents: held.append(core._send_lock.locked()) or True
+    core.audit.append_send_attempt({
+        "exchange_order_id": "9", "intent_id": "k8-exact", "attempt_id": "k8-attempt",
+        "leader_fill_id": "k8-leader-fill", "leader_wallet": A, "coin": "BTC", "side": "BUY",
+        "sleeve_id": c.ManualLedger.sleeve_id(A, "BTC"), "status": "ORDER_FILLED",
+    })
+    exact_book = core.matcher.match_cutover_and_apply
+
+    def observe_exact_book(raw, owner, oid):
+        held.append((core._send_lock.locked(), oid, owner.get("leader_wallet")))
+        return exact_book(raw, owner, oid)
+
+    core.matcher.match_cutover_and_apply = observe_exact_book
     core.run_cycle(use_source_csv=False, poll_copy=True)
-    check("K8_COPY_POLL_HOLDS_THE_SEND_LOCK_WORKERS_BUILD_UNDER", held == [True], str(held))
+    check("K8_COPY_POLL_HOLDS_THE_SEND_LOCK_WORKERS_BUILD_UNDER",
+          held == [(True, "9", A)] and core.ledger.wallet_coin_position(A, "BTC") == 1.0,
+          str(held))
     led = c.ManualLedger(path=tmp / "k8.json")
     led._lock.acquire()
     got = []

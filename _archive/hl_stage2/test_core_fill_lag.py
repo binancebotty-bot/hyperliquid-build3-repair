@@ -85,6 +85,7 @@ def main() -> None:
         if record_send:
             c.AuditLogWriter().append_send_attempt({
                 "created_at_ms": c.utc_now_ms(), "intent_id": f"i{seq[0]}", "leader_fill_id": f"lf{seq[0]}",
+                "attempt_id": f"attempt:{oid}", "sleeve_id": c.ManualLedger.sleeve_id(A, "BTC"),
                 "leader_wallet": A, "coin": "BTC", "side": "BUY" if seq[0] % 2 else "SELL", "copy_size": 0.001,
                 "limit_price": 100.0, "status": "ORDER_FILLED", "exchange_order_id": str(oid),
                 "terminal_state": "FILLED_AWAITING_COPY_POLL", "notes": "lifecycle=ENTRY"})
@@ -261,6 +262,7 @@ def main() -> None:
           and str(oid) not in {x.get("exchange_order_id") for x in c.read_csv_rows(c.LIVE_FILLS_CSV)}, str(r1))
     c.AuditLogWriter().append_send_attempt({
         "created_at_ms": c.utc_now_ms(), "intent_id": f"i{seq[0]}", "leader_fill_id": f"lf{seq[0]}", "leader_wallet": A,
+        "attempt_id": f"attempt:{oid}", "sleeve_id": c.ManualLedger.sleeve_id(A, "BTC"),
         "coin": "BTC", "side": "BUY" if side == "B" else "SELL", "copy_size": 0.001, "limit_price": 100.0,
         "status": "ORDER_FILLED", "exchange_order_id": str(oid), "terminal_state": "FILLED_AWAITING_COPY_POLL",
         "notes": "lifecycle=ENTRY"})
