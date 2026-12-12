@@ -97,8 +97,9 @@ def main():
     )
 
     def raw(coin, side, dirn, age, size, tag):
-        keys = ("coin", "px", "sz", "side", "dir", "time", "hash")
-        return dict(zip(keys, (coin, "100.0", str(size), side, dirn, now - age, tag)))
+        keys = ("coin", "px", "sz", "side", "dir", "time", "hash", "tid")
+        tids = dict(a34d=1001, a21d=1002, a9d=1003, a2d=1004, a1h=1005, aclose15d=1006, bpre61d=1007)
+        return dict(zip(keys, (coin, "100.0", str(size), side, dirn, now - age, tag, tids[tag])))
 
     r34d = raw("EN00", "B", "Open Long", 34 * DAY, 1.0, "a34d")
     r21d = raw("EN01", "B", "Open Long", 21 * DAY, 1.0, "a21d")

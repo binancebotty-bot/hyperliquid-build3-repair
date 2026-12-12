@@ -83,7 +83,7 @@ def main():
         # replay from the restored cursor returns a 39-day-old fill that was never processed
         start = c.leader_poll_start_ms(restored.get(A, 0), now, c.LEADER_POLL_OVERLAP_MS, c.POLL_WINDOW_MS, c.POLL_OVERLAP_MS)
         fill_ts = now - 39 * DAY
-        fills = [raw_fill(fill_ts, "unprocessed-39d")]
+        fills = [dict(raw_fill(fill_ts, "unprocessed-39d"), tid=39001)]
 
         class _Resp:
             def json(self):
@@ -100,7 +100,7 @@ def main():
             got, status = c.LeaderFillIngestor().poll_hyperliquid_fills(A, start, now)
         finally:
             c.requests = real
-        check("restart_replay_returns_unprocessed_old_fill", any(f.leader_fill_id == "unprocessed-39d" for f in got),
+        check("restart_replay_returns_unprocessed_old_fill", any(f.leader_fill_id == f"hl-execution:{A}:39001" for f in got),
               f"status={status} n={len(got)}")
 
     safe("cursor_survives_restart", restart_cursor)
