@@ -15992,6 +15992,11 @@ class LiveCopyCore:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}
                     state_update.update(self.dedupe.export())
+                    # D4: exact per-fill proof of what the baseline skipped, written with the checkpoint and only after the
+                    # journal flush succeeded. Anything without this record is not proven skipped and stays held.
+                    state_update["copy_baseline_skipped_fill_ids"] = sorted(
+                        set(state_update.get("copy_baseline_skipped_fill_ids") or [])
+                        | {CopyAccountIngestor.copy_fill_id(raw) for raw in historical})
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             if not hot and not baseline_just_set:
                 # Keep the small file authoritative even if it did not previously exist.
