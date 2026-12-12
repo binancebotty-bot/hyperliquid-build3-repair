@@ -15837,7 +15837,8 @@ class LiveCopyCore:
                     by_id[fid] = dict(old, _cutover_evidence_conflict=True)
                 elif new_oid and not old_oid and not old.get("_cutover_evidence_conflict"):
                     by_id[fid] = raw_copy  # only fill in a previously missing OID on an otherwise identical execution
-            copy_fills = list(by_id.values())
+            # D4 shared boundary: the retained pending seed is merged above, so held ids are removed AFTER the merge; their raw stays in _prior_inc_rows
+            copy_fills = [r for fid, r in by_id.items() if fid not in self._d4_held_ids]
         http_ms = int((time.monotonic() - t0) * 1000)
         # a read that hit the page cap is applied, and the next read resumes after its newest fill
         # INVARIANT: hermes-gpt-control docs/invariants line 21. A page-capped read taken before any baseline must

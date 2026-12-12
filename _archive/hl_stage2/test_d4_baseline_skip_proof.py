@@ -431,6 +431,48 @@ class D4BaselineSkipProof(unittest.TestCase):
         self.assertNotIn("d4-held-0", seen, "the held raw reached a booking path with exact owner evidence: %r" % seen)
         self.assertIn("d4-ctrl-0", seen, "positive control: an ordinary fill with the same evidence must still be booked")
 
+    def _held_lane(self, hot_first, offer_empty, drop_oid):
+        held = _raw("d4-held-0", 0)
+        now = c.utc_now_ms()
+        ctrl = dict(_raw("d4-ctrl-0", 1), timestamp_ms=now - 1000, time=now - 1000)
+        if drop_oid:
+            held.pop("oid", None); ctrl.pop("oid", None)
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"pending_copy_fills": [dict(held, _baseline_unproven=True)] + ([] if offer_empty else [ctrl]),
+                                                     "pending_cutover_fill_ids": [], "pending_nonhot_ordinary_fills": [],
+                                                     "last_copy_poll_ms": now - 60000})
+        class Offer:
+            def poll_copy_account_fills(self_, user_wallet, start_ms, end_ms=None, **_k):
+                return ([] if offer_empty else [dict(ctrl)]), "COPY_ACCOUNT_POLLED"
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.dedupe.copy_account_baseline_set = True
+        core.copy_ingestor = Offer()
+        seen = []
+        def rec_a(raw, *a, **k):
+            seen.append(c.CopyAccountIngestor.copy_fill_id(raw)); return True
+        def rec_b(raw, owner, oid, *a, **k):
+            seen.append(c.CopyAccountIngestor.copy_fill_id(raw)); return True
+        with unittest.mock.patch.object(core.matcher, "match_and_apply", rec_a), \
+             unittest.mock.patch.object(core.matcher, "match_cutover_and_apply", rec_b), \
+             unittest.mock.patch.object(core, "_cutover_send_owner", lambda raw, rows: {"owner": "synthetic-exact"}):
+            for hot in ((True, False) if hot_first else (False, True)):
+                core.copy_poll_once(c.CycleSummary(), hot=hot)
+        self.assertNotIn("d4-held-0", seen, "held raw booked: %r" % seen)
+        self.assertIn("d4-held-0", self._held_ids(), "held raw custody lost")
+        return seen
+
+    def test_hot_first_fresh_core_with_empty_exchange_never_books_the_retained_held_seed(self):
+        self._held_lane(hot_first=True, offer_empty=True, drop_oid=False)
+
+    def test_hot_first_with_an_ordinary_control_books_only_the_control(self):
+        seen = self._held_lane(hot_first=True, offer_empty=False, drop_oid=False)
+        self.assertIn("d4-ctrl-0", seen, "positive control missing")
+
+    def test_nonhot_fallback_without_a_positive_oid_never_books_the_held_seed(self):
+        self._held_lane(hot_first=False, offer_empty=True, drop_oid=True)
+
+    def test_nonhot_no_oid_lane_with_ordinary_control(self):
+        self._held_lane(hot_first=False, offer_empty=False, drop_oid=True)
+
 
 if __name__ == "__main__":
     unittest.main()
