@@ -13781,9 +13781,9 @@ class LiveCopyCore:
         queued or in flight: those fills exist only in memory, so after a crash or restart the poll must re-read
         them (they were once lost this way; the ledger/idempotency guard makes the re-read harmless)."""
         w = str(wallet).lower()
-        with self._queued_lock:
+        # Take deferred first so the global queue lock never waits on held-entry disk writes.
+        with self._deferred_lock, self._queued_lock:
             floor = min((ts for (pw, ts) in self._pending_ts.values() if pw == w and ts > 0), default=0)
-        with self._deferred_lock:  # a fill held for unreadable truth lives only in memory too
             held = [int(fnum(f.timestamp_ms, 0)) for (f, _at) in self._deferred.values() if str(f.leader_wallet).lower() == w]
         held = [t for t in held if t > 0]
         if held:
