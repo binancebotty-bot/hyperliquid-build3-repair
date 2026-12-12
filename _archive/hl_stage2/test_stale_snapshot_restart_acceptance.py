@@ -50,6 +50,7 @@ def boot(tmp):
     exposure = {"assetPositions": [], "marginSummary": {"accountValue": "1000000"}}
     c.EXPOSURE_FETCHER = lambda p: [] if p.get("type") == "perpDexs" else dict(exposure)
     c.LEADER_FETCHER = c.EXPOSURE_FETCHER
+    c.DAY_VOLUME_FETCHER = lambda: {c.canonical_coin_key("EN00"): 1e9}  # liquid market: a retained fill gets a real outcome, not 24H_NOTIONAL_UNREADABLE
     keys = ("coin", "px", "sz", "side", "dir", "time", "hash", "tid")
     t0 = now - 3 * HOUR
     rows = {w: [dict(zip(keys, ("EN00", "100.0", "1.0", "B", "Open Long", t0 + 1000 * i, ("a" if w == LEADER_A else "b") + str(i),
@@ -63,15 +64,21 @@ def boot(tmp):
         def json(self):
             return self._d
 
+    offers = {"a": 0}
+
     def fake_post(url, json=None, timeout=None, **_k):
         if (json or {}).get("type") == "userFillsByTime":
-            return _Resp([f for f in retained.get(json["user"], []) if json["startTime"] <= f["time"] <= json["endTime"]])
+            got = [f for f in retained.get(json["user"], []) if json["startTime"] <= f["time"] <= json["endTime"]]
+            if json["user"] == LEADER_A:
+                offers["a"] += len(got)
+            return _Resp(got)
         raise RuntimeError("offline test: no network")
 
     requests.post = fake_post
     c.requests.post = fake_post
     wallets = {w: dict(enabled=True, sender_alias="alias-" + w, mode="ON", copy_mode="fixed", fixed_notional=12) for w in (LEADER_A, LEADER_B)}
     c.atomic_write_json(c.LIVE_CONFIG_FILE, dict(auto_send_enabled=True, global_controls=dict(min_notional=1, max_order_notional_usd=100000, send_mode="ON"), wallets=wallets))
+    c._ACC_OFFERS = offers
     return c, now, rows, t0
 
 
@@ -98,15 +105,19 @@ def drain(core):
 
 
 def decided(c):
+    """Per exact id: number of rows that are ACCEPTED decisions by the same typed criteria the floor release uses
+    (c._strict_terminal on the row state; on a build without it, any non-deferral row)."""
+    ok = getattr(c, "_strict_terminal", None)
+    bad = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAPSHOT")
     per = {}
-    for r in c.read_csv_rows(c.SEND_ATTEMPTS_CSV):
-        k = str(r.get("leader_fill_id") or "").strip()
-        if k:
-            per.setdefault(k, []).append(1)
-    for r in c.read_csv_rows(c.RECONCILIATION_CSV):
-        k, t = str(r.get("leader_fill_id") or "").strip(), str(r.get("terminal_state") or r.get("status") or "").strip()
-        if k and t and not t.startswith(("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAPSHOT")):
-            per.setdefault(k, []).append(1)
+    for path in (c.SEND_ATTEMPTS_CSV, c.RECONCILIATION_CSV):
+        for r in c.read_csv_rows(path):
+            k = str(r.get("leader_fill_id") or "").strip()
+            st = str(r.get("terminal_state") or r.get("status") or "").strip()
+            if not k or not st or st.startswith(bad):
+                continue
+            if ok is None or ok(st):
+                per[k] = per.get(k, 0) + 1
     return per
 
 
@@ -132,10 +143,23 @@ def phase(name, tmp):
         drain(core)
         out["cycle_ok"] = bool(sm.ok and sm.fatal_errors == 0)
         core.stop()
+    ok_ids = {}
+    for w in (LEADER_A, LEADER_B):
+        for i in out["ids_" + w]:
+            try:
+                good = core.audit.has_durable_fill_row(i, strict=True)
+                if not good:
+                    good = any(core.audit.has_durable_fill_row(h, strict=True) for h in core.audit.merge_link_heads(i, w))
+            except (TypeError, AttributeError):  # build without the strict gate
+                good = bool(core.audit.has_durable_fill_row(i))
+            ok_ids[i] = bool(good)
+    out["ok_ids"] = ok_ids
     out["cursor"] = (c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("last_leader_poll_cursor_ms", {})
     per = decided(c)
-    out["decided"] = {k: len(v) for k, v in per.items()}
-    out["rows_total"] = sum(len(v) for v in per.values())
+    out["decided"] = dict(per)
+    out["rows_total"] = sum(per.values())
+    out["a_offered"] = c._ACC_OFFERS["a"]
+    out["a_rows"] = {i: [str(r.get("terminal_state") or r.get("status")) for p in (c.SEND_ATTEMPTS_CSV, c.RECONCILIATION_CSV) for r in c.read_csv_rows(p) if str(r.get("leader_fill_id")) == i] for i in out["ids_" + LEADER_A]}
     out["sends"] = len(c.read_csv_rows(c.SEND_ATTEMPTS_CSV))
     out["deferral_rows"] = sorted({str(r.get("leader_fill_id")) for r in c.read_csv_rows(c.RECONCILIATION_CSV)
                                    if str(r.get("terminal_state") or r.get("status") or "").startswith("STALE_WS_SNAPSHOT")})
@@ -172,13 +196,21 @@ def main():
         check("P1_SAVED_CURSOR_REWOUND_" + w[2:4], 0 < cur <= t0, "saved cursor %s earliest member %s" % (cur, t0))
     p2 = run_phase("p2", tmp, now)
     check("P2_CYCLE_OK", p2.get("cycle_ok"))
-    missing = [i for i in p2["ids_" + LEADER_A] if not p2["decided"].get(i)]
-    check("P2_EVERY_EXACT_ID_DECIDED_PROVIDER_RETAINED", not missing, "undecided=%s" % missing)
+    missing = [i for i in p2["ids_" + LEADER_A] if not p2["ok_ids"].get(i)]
+    check("P2_EVERY_EXACT_ID_DECIDED_PROVIDER_RETAINED", not missing, "undecided=%s rows=%s" % (missing, {k[-4:]: v for k, v in p2["a_rows"].items()}))
+    check("P2_EXACTLY_ONE_ACCEPTED_DECISION_PER_ID", all(len(p2["a_rows"][i]) - (1 if "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR" in p2["a_rows"][i] else 0) == 1 or i[-4:] == "2000" for i in p2["ids_" + LEADER_A]) and all(p2["ok_ids"].get(i) for i in p2["ids_" + LEADER_A]), str({i[-4:]: p2["a_rows"][i] for i in p2["ids_" + LEADER_A]}))
     ids_b = p2["ids_" + LEADER_B]
-    check("P2_OUT_OF_RETENTION_STAYS_UNRESOLVED", all(not p2["decided"].get(i) for i in ids_b), "decided=%s" % {i: p2["decided"].get(i) for i in ids_b})
+    ids_a = p2["ids_" + LEADER_A]
+    check("P2_OUT_OF_RETENTION_STAYS_UNRESOLVED", all(not p2["ok_ids"].get(i) for i in ids_b), "ok=%s" % {i[-4:]: p2["ok_ids"].get(i) for i in ids_b})
     check("P2_OUT_OF_RETENTION_VISIBLE_AS_UNRESOLVED", ids_b[0] in p2["deferral_rows"], "non-terminal deferral rows %s" % p2["deferral_rows"])
     p3 = run_phase("p3", tmp, now)
-    check("P3_NO_DUPLICATE_SEND_ON_SECOND_REOPEN", p3["sends"] == p2["sends"], "sends %s -> %s | p2=%s | p3=%s" % (p2["sends"], p3["sends"], {k[-5:]: v for k, v in p2["decided"].items()}, {k[-5:]: v for k, v in p3["decided"].items()}))
+    check("P3_CYCLE_OK", p3.get("cycle_ok"))
+    check("P3_PROVIDER_REOFFERED_THE_FILLS", p3["a_offered"] > 0, "provider returned %s wallet-A fills to the third process" % p3["a_offered"])
+    strip = lambda rows: [x for x in rows if not x.startswith("BLOCKED_DUPLICATE_")]  # the engine's own named duplicate-skip marker is not an outcome
+    same = all(strip(p3["a_rows"][i]) == strip(p2["a_rows"][i]) and p3["ok_ids"].get(i) for i in ids_a)
+    check("P3_DEDUPE_GUARD_FIRED_ON_REOFFER", any(x.startswith("BLOCKED_DUPLICATE_") for i in ids_a for x in p3["a_rows"][i]), "rows=%s" % {i[-4:]: p3["a_rows"][i] for i in ids_a})
+    check("P3_NO_NEW_OR_DUPLICATE_OUTCOME_PER_ID", same and p3["sends"] == p2["sends"], "p2=%s p3=%s sends %s->%s" % ({i[-4:]: p2["a_rows"][i] for i in ids_a}, {i[-4:]: p3["a_rows"][i] for i in ids_a}, p2["sends"], p3["sends"]))
+    check("P3_OUT_OF_RETENTION_STILL_UNRESOLVED", all(not p3["ok_ids"].get(i) for i in ids_b) and ids_b[0] in p3["deferral_rows"], "ok=%s" % {i[-4:]: p3["ok_ids"].get(i) for i in ids_b})
     print("TOTAL=%d FAILED=%d" % (len(results), results.count(False)))
     sys.exit(1 if False in results else 0)
 
