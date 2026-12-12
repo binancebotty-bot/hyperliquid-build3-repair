@@ -5159,7 +5159,7 @@ STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO
 STALE_RELEASE_EVAL_SEC = 15.0  # how often a held stale floor re-reads the audit files for its release proof
 _STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STUCK", "NOT_DURABLE", "RESTING", "QUEUED", "REQUIRED",
                        "REVIEW", "UNKNOWN", "FAULT", "CRITICAL", "EXCEEDED", "MANUAL_REVIEW")
-_STRICT_TERMINAL_EXCEPTIONS = ("CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED")  # HELD_ENTRY_ALREADY_SENT is a no-resend marker, never proof
+_STRICT_TERMINAL_EXCEPTIONS = ("CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED", "ORDER_RESTING")  # HELD_ENTRY_ALREADY_SENT is a no-resend marker, never proof
 
 
 # reconciliation rows prove a decision ONLY when the state is a named per-fill outcome (fail closed: an unlisted state keeps the hold)
@@ -5167,11 +5167,13 @@ _RECON_TERMINAL_STATES = frozenset({
     "CATCHUP_NET_ZERO", "PRE_CUTOVER_NOT_SENT", "CLOSE_ALREADY_AT_TARGET", "CLOSE_DIFF_VS_MID", "CLOSE_RETRY_CONSUMED", "CLOSE_RETRY_SENT",
     "ENTRY_BLOCKED_RISK", "ENTRY_FILLED_AFTER_LEADER_REDUCED", "ILLIQUID_SKIP", "NO_ACCURATE_MID_NO_SEND",
     "NO_MANUAL_POSITION_TO_CLOSE", "OPEN_OUTSIDE_TOLERANCE_REST_AT_LEADER", "PRICE_SANITY_REJECTED", "REDUCE_ONLY_REJECT_EXCHANGE_FLAT",
-    "SPOT_MARKET_SKIPPED", "UNSUPPORTED_SYMBOL_OR_METADATA", "LIQUIDATION_APPLIED", "LIQUIDATION_NOT_APPLIED"})
+    "SPOT_MARKET_SKIPPED", "UNSUPPORTED_SYMBOL_OR_METADATA", "LIQUIDATION_APPLIED", "LIQUIDATION_NOT_APPLIED",
+    # send_attempts: the exchange accepted the order, or the engine named why it did not send
+    "OK", "ORDER_FILLED", "DUST_BELOW_MIN_NOTIONAL", "BELOW_SYMBOL_MIN_EXCEEDS_COPY_NOTIONAL", "BELOW_SYMBOL_MIN_EXCEEDS_MAX_ORDER"})
 _RECON_TERMINAL_PREFIXES = ("SEND_NOT_ATTEMPTED_", "CLOSE_OUTSIDE_TOLERANCE_", "MISSED_ENTRY_LEADER_ALREADY_", "MISSED_ADD_LEADER_ALREADY_", "BLOCKED_DUPLICATE_")
 
 
-def _strict_terminal(state: str, recon: bool = False) -> bool:
+def _strict_terminal(state: str, recon: bool = True) -> bool:  # one allowlist covers reconciliation AND send_attempts rows
     s = str(state or "")
     if s in _STRICT_TERMINAL_EXCEPTIONS:
         return True
@@ -5275,7 +5277,7 @@ class AuditLogWriter:
                     _state = str(row.get("terminal_state") or row.get("status") or "")
                     if _fid:
                         _collect_link(_links, row, _state)
-                    if _fid and _state and not _state.startswith(excl) and _strict_terminal(_state, str(path) == str(RECONCILIATION_CSV)):
+                    if _fid and _state and not _state.startswith(excl) and _strict_terminal(_state):
                         _ids.add(_fid)
                 _c = _DURABLE_FILL_CACHE[key] = {"size": _ident[0], "ident": _ident, "ids": _ids, "links": _links}
             return _c["ids"]

@@ -240,6 +240,28 @@ def test_an_actual_manual_review_hold_row_does_not_release_its_own_floor():
         core._DURABLE_FILL_CACHE.clear()
 
 
+def test_send_attempt_rows_prove_a_decision_only_for_accepted_or_named_outcomes():
+    d = Path(tempfile.mkdtemp(prefix="stale_send_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        for fid, st in (("sa_ok", "OK"), ("sa_fill", "ORDER_FILLED"), ("sa_rest", "ORDER_RESTING")):
+            a.append_send_attempt({"leader_fill_id": fid, "leader_wallet": W, "status": st})
+            assert a.has_durable_fill_row(fid, strict=True), "an accepted send did not count: " + st
+        for fid, st, ts in (("sa_key", "SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK", ""), ("sa_rej", "ORDER_REJECTED", "MANUAL_REVIEW_FIX_SENDER_KEY_SENDING_STOPPED"),
+                            ("sa_rej2", "ORDER_REJECTED", ""), ("sa_pend", "PENDING_SEND", ""), ("sa_unl", "SOME_NEW_SEND_STATE", "")):
+            row = {"leader_fill_id": fid, "leader_wallet": W, "status": st}
+            if ts:
+                row["terminal_state"] = ts
+            a.append_send_attempt(row)
+            assert not a.has_durable_fill_row(fid, strict=True), "a non-decision send row counted: %s/%s" % (st, ts)
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
 def test_hold_only_rows_are_not_terminal_evidence_and_do_not_release_a_floor():
     d = Path(tempfile.mkdtemp(prefix="stale_hold_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
