@@ -5155,6 +5155,17 @@ NON_TERMINAL_STATE_PREFIXES = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAP
 STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO_HEAD_COPY", "LEADER_FILL_MERGED")
 
 
+# strict proof also refuses any hold/wait/pending/defer state (the engine still owes that fill an outcome), except these true terminals
+STALE_RELEASE_EVAL_SEC = 15.0  # how often a held stale floor re-reads the audit files for its release proof
+_STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STUCK", "NOT_DURABLE", "RESTING", "QUEUED", "REQUIRED")
+_STRICT_TERMINAL_EXCEPTIONS = ("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED")
+
+
+def _strict_terminal(state: str) -> bool:
+    s = str(state or "")
+    return s in _STRICT_TERMINAL_EXCEPTIONS or not any(t in s for t in _STRICT_HOLD_TOKENS)
+
+
 _LINK_NOTE_RE = re.compile(r"(?:merged_into=|merged with leader fill )([^\s;]+)")
 
 
@@ -5238,6 +5249,22 @@ class AuditLogWriter:
     def _durable_fill_ids(self, path: Path, fields: List[str], strict: bool = False) -> set:
         key = str(path) + ("#strict" if strict else "")
         excl = STRICT_NON_TERMINAL_STATE_PREFIXES if strict else NON_TERMINAL_STATE_PREFIXES
+        if strict:  # release proof: whole active file via the complete-row reader, re-read whenever the file's identity (size, mtime) changes
+            _st = path.stat() if path.exists() else None
+            _ident = (_st.st_size, _st.st_mtime_ns) if _st else (0, 0)
+            _c = _DURABLE_FILL_CACHE.get(key)
+            if _c is None or _c.get("ident") != _ident:
+                _ids: set = set()
+                _links: Dict[Any, set] = {}
+                for row in read_csv_rows(path):
+                    _fid = str(row.get("leader_fill_id") or "").strip()
+                    _state = str(row.get("terminal_state") or row.get("status") or "")
+                    if _fid:
+                        _collect_link(_links, row, _state)
+                    if _fid and _state and not _state.startswith(excl) and _strict_terminal(_state):
+                        _ids.add(_fid)
+                _c = _DURABLE_FILL_CACHE[key] = {"size": _ident[0], "ident": _ident, "ids": _ids, "links": _links}
+            return _c["ids"]
         size = path.stat().st_size if path.exists() else 0
         cached = _DURABLE_FILL_CACHE.get(key)
         if cached is None or size < cached["size"]:
@@ -5249,7 +5276,7 @@ class AuditLogWriter:
                 state = str(row.get("terminal_state") or row.get("status") or "")
                 if strict and row_fid:
                     _collect_link(links, row, state)
-                if row_fid and state and not state.startswith(excl):
+                if row_fid and state and not state.startswith(excl) and (not strict or _strict_terminal(state)):
                     fill_ids.add(row_fid)
             cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids, "links": links}
         elif size > cached["size"]:
@@ -5268,7 +5295,7 @@ class AuditLogWriter:
                 state = str(row.get("terminal_state") or row.get("status") or "")
                 if strict and row_fid:
                     _collect_link(cached.setdefault("links", {}), row, state)
-                if row_fid and state and not state.startswith(excl):
+                if row_fid and state and not state.startswith(excl) and (not strict or _strict_terminal(state)):
                     cached["ids"].add(row_fid)
             cached["size"] = size
         return cached["ids"]
@@ -13873,11 +13900,18 @@ class LiveCopyCore:
         stale = self.__dict__.get("_stale_floor")
         if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
             # released only when the HEAD has typed terminal proof and every sibling has its own terminal row or a merge link to that head
+            _now = time.monotonic()
+            if _now - self.__dict__.get("_stale_eval_at", -1e9) < STALE_RELEASE_EVAL_SEC:
+                done = []  # evaluated recently: floors stay held until the next evaluation (the safe direction)
+            else:
+                self.__dict__["_stale_eval_at"] = _now
+                done = None
             def _decided(_w, _ids, _head):
                 _h = self.audit.has_durable_fill_row(_head, strict=True)
                 return _h and all(self.audit.has_durable_fill_row(i, strict=True)
                                   or (i != _head and _head in self.audit.merge_link_heads(i, _w)) for i in _ids)
-            done = [(k, v) for k, v in list(stale.items()) if _decided(v[0], v[2], v[3])]
+            if done is None:
+                done = [(k, v) for k, v in list(stale.items()) if _decided(v[0], v[2], v[3])]
             with self._queued_lock:
                 for k, v in done:
                     if stale.get(k) == v:  # revalidate: a re-registered entry for the same key is not released by an old verdict

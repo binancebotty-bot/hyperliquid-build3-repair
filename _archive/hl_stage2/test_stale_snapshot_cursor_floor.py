@@ -17,6 +17,8 @@ os.environ.update({"HL_LIVE_ENV_FILE": "/nonexistent", "HL_LIVE_WS_ENABLED": "0"
                    "HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(prefix="stale_cursor_")})
 import HL_Live_Copy_Service_Core as core  # noqa: E402
 
+core.STALE_RELEASE_EVAL_SEC = 0.0  # tests evaluate every call
+
 W = "0x" + "7f" * 20
 T_FILL = 1_000_000
 
@@ -218,6 +220,54 @@ def test_only_a_canonical_finite_nonnegative_integer_cursor_is_verified():
     for good, expect in ((T_FILL - 1, True), (str(T_FILL), True), (float(T_FILL), True)):
         state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: good}}))
         assert core.rewind_leader_poll_cursor(state, W, T_FILL) is expect, good
+
+
+def test_hold_only_rows_are_not_terminal_evidence_and_do_not_release_a_floor():
+    d = Path(tempfile.mkdtemp(prefix="stale_hold_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        holds = ("WALLET_ADMISSION_HELD", "HELD_FLIP_OPEN_WAITING", "HELD_FLIP_OPEN_NOT_DURABLE", "STANDING_CLOSE_HELD_BELOW_MIN",
+                 "PENDING_CLOSE_DEFERRED", "EXIT_RECOVERY_PENDING", "FILL_PENDING_STUCK", "EXIT_RECOVERY_PENDING_SDK_RETRY",
+                 "STANDING_CLOSE_WITHDRAW_PENDING", "ENGINE_CLOSE_RETRY_REQUIRED")
+        for i, st in enumerate(holds):
+            a.append_reconciliation("HOLD", st, leader_wallet=W, leader_fill_id="x%d" % i, terminal_state=st)
+            assert not a.has_durable_fill_row("x%d" % i, strict=True), "hold-only state counted as terminal: " + st
+        for i, st in enumerate(("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED", "CATCHUP_NET_ZERO", "PRE_CUTOVER_NOT_SENT")):
+            a.append_reconciliation("SEND_TERMINAL", st, leader_wallet=W, leader_fill_id="t%d" % i, terminal_state=st)
+            assert a.has_durable_fill_row("t%d" % i, strict=True), "real terminal state not accepted: " + st
+        e = _engine()
+        e.audit = a
+        head = SimpleNamespace(leader_wallet=W, leader_fill_id="x0", timestamp_ms=T_FILL, raw={}, enable_members=())
+        _hold(e, head)
+        assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "a hold-only row released the floor"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
+def test_a_partial_trailing_row_and_a_replaced_file_are_not_credited():
+    d = Path(tempfile.mkdtemp(prefix="stale_part_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="ok1", terminal_state="CATCHUP_NET_ZERO")
+        assert a.has_durable_fill_row("ok1", strict=True)
+        with open(core.RECONCILIATION_CSV, "ab") as fh:  # a crash mid-append: a partial row, no newline
+            fh.write(b"2026-12-12T00:00:00Z,1,SEND_TERMINAL,CATCHUP_NET_ZERO," + W.encode() + b",part1")
+        assert not a.has_durable_fill_row("part1", strict=True), "a partial trailing row was credited"
+        import os, time
+        os.remove(core.RECONCILIATION_CSV)  # replaced file: old cached rows must not survive
+        time.sleep(0.02)
+        a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="new1", terminal_state="CATCHUP_NET_ZERO")
+        assert a.has_durable_fill_row("new1", strict=True) and not a.has_durable_fill_row("ok1", strict=True), "stale cached rows survived a file replacement"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
 
 
 def _hold(e, f):
