@@ -261,12 +261,25 @@ def _follower_dex_names() -> Optional[set]:
         res = _XNET.list_perp_dexes(fetcher=EXPOSURE_FETCHER or MIDS_FETCHER, info_url=HL_INFO_URL, timeout=HTTP_TIMEOUT_SEC)
         cache["ms"] = utc_now_ms()
         got = {str(d).strip().lower() for d in res.get("dexes", []) if str(d).strip()} if res.get("ok") else set()
+        previous = cache.get("last_good_names") or cache["names"] or set()
         if res.get("ok") and got:
-            cache["names"] = got
+            # Match the scope-sweep >50% shrink boundary, counting the default
+            # DEX too. Require the same actual named set on a second read,
+            # not just an equal count. First-ever valid lists rely on the API.
+            if len(got) + 1 < (len(previous) + 1) * 0.5 and cache.get("pending_shrink") != got:
+                cache["last_good_names"] = set(previous)
+                cache["pending_shrink"] = set(got)
+                cache["names"] = None
+            else:
+                cache["last_good_names"] = set(got)
+                cache.pop("pending_shrink", None)
+                cache["names"] = got
         else:
+            cache.pop("pending_shrink", None)
             cache["names"] = None
     except Exception as exc:
         cache["ms"] = utc_now_ms()
+        cache.pop("pending_shrink", None)
         cache["names"] = None
         log_error("follower_dex_names", exc)
     finally:
@@ -11314,6 +11327,17 @@ class SenderGateway:
             self._fetch_builder_meta(dex)
             item = self._meta_cache.get(key)
         if item is None:
+            # A cache miss is not absence. Only a fresh, completed follower
+            # perpDexs enumeration can prove that this entire DEX is absent.
+            if dex and key.split(":", 1)[1].strip() and _FOLLOWER_DEX_LOCK.acquire(blocking=False):
+                try:
+                    known = _FOLLOWER_DEX_NAMES["names"]
+                    age_ms = utc_now_ms() - _FOLLOWER_DEX_NAMES["ms"]
+                    if isinstance(known, set) and known and 0 <= age_ms <= 300000 and dex not in known:
+                        return {"ok": False, "raw_coin": raw, "status": "SYMBOL_NOT_TRADABLE_BY_SENDER",
+                                "error": f"DEX '{dex}' does not exist on the follower network", "exchange_called": False}
+                finally:
+                    _FOLLOWER_DEX_LOCK.release()
             status = "SYMBOL_CACHE_MISS_NEEDS_REFRESH" if ":" in key or key.startswith(("@", "#")) else ("SYMBOL_UNRESOLVED" if self._meta_fetched or self._core_meta_fetched else "META_UNAVAILABLE")
             reason = "symbol absent from local asset universe cache; run build_hl_asset_universe_cache.py outside hot path" if status == "SYMBOL_CACHE_MISS_NEEDS_REFRESH" else f"{key} not in local meta cache"
             return {"ok": False, "raw_coin": raw, "status": status,

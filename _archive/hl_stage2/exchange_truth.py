@@ -306,11 +306,25 @@ def list_perp_dexes(fetcher=None, info_url=HL_INFO_URL, timeout=8.0):
     res = _post(fetcher, {"type": "perpDexs"}, info_url, timeout)
     if not res.get("ok"):
         return {"ok": False, "status": DEX_ENUM_UNAVAILABLE, "detail": res.get("detail", "")}
+    data = res.get("data")
+    if not isinstance(data, list):
+        return {"ok": False, "status": DEX_ENUM_UNAVAILABLE, "detail": "perpDexs is not a list"}
     names = [""]
-    for item in (res["data"] if isinstance(res["data"], list) else []):
-        name = (item.get("name") if isinstance(item, dict) else item) or ""
-        if str(name).strip():
-            names.append(str(name).strip())
+    for index, item in enumerate(data):
+        # The default scope may be the first null/empty entry. Named-only
+        # lists and legacy string names are also supported. Never silently
+        # drop malformed rows: their missing names are not absence proof.
+        if isinstance(item, dict):
+            if "name" not in item:
+                return {"ok": False, "status": DEX_ENUM_UNAVAILABLE, "detail": f"perpDexs row {index} has no name"}
+            name = item["name"]
+        else:
+            name = item
+        if index == 0 and (name is None or name == ""):
+            continue
+        if not isinstance(name, str) or not name.strip():
+            return {"ok": False, "status": DEX_ENUM_UNAVAILABLE, "detail": f"perpDexs row {index} has invalid name"}
+        names.append(name.strip())
     return {"ok": True, "status": TRUTH_OK, "dexes": sorted(set(names))}
 
 def master_account_net(master_address, coin, fetcher=None, info_url=HL_INFO_URL, timeout=8.0, dexes=None):
