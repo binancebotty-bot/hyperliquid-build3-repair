@@ -77,9 +77,10 @@ def run_checks():
         MARK_CALLS.append(coin)
         return 0.0
 
-    orig = (c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK)
+    orig = (c.follower_mid, c.follower_mid_snapshot, c.follower_position_mark, c.FOLLOWER_NETWORK)
     c.FOLLOWER_NETWORK = "testnet-other"   # cross-network: a fresh follower price is required for every order
     c.follower_mid, c.follower_position_mark = no_mid, no_mark
+    c.follower_mid_snapshot = lambda coin: (0.0, None)
     try:
         CALLS.clear(); MARK_CALLS.clear()
         gw = gateway()
@@ -102,7 +103,7 @@ def run_checks():
         check("ENTRY_WITH_NO_FRESH_FOLLOWER_MID_STILL_REFUSED", status == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE" and CALLS == [],
               f"status={status} calls={CALLS}")
     finally:
-        c.follower_mid, c.follower_position_mark, c.FOLLOWER_NETWORK = orig
+        c.follower_mid, c.follower_mid_snapshot, c.follower_position_mark, c.FOLLOWER_NETWORK = orig
 
     return [n for n, ok in R if not ok]
 

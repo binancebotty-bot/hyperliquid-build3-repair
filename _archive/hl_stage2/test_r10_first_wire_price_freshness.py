@@ -18,7 +18,7 @@ W = "0x" + "a" * 40
 
 class NormalFirstAttemptPrice(unittest.TestCase):
     def drive(self, lifecycle, side, elapsed, mode="ON", cache_replaced=False, leader_px=100.0,
-              journal=False, fail_terminal=False):
+              journal=False, fail_terminal=False, cache_age_ms=0, age_override="5"):
         clock = [100_000]
         mode_now = ["ON"]
         orders, waits = [], []
@@ -68,7 +68,7 @@ class NormalFirstAttemptPrice(unittest.TestCase):
             return {"status": "ok", "response": {"data": {"statuses": [
                 {"filled": {"totalSz": str(qty), "avgPx": str(px), "oid": 3001}}]}}}
         gateway._get_exchange_client = lambda *_a: SimpleNamespace(order=order)
-        mid = {"px": {"BTC": 100.0}, "ms": clock[0], "scope": ("",)}
+        mid = {"px": {"BTC": 100.0}, "ms": clock[0] - cache_age_ms, "scope": ("",)}
         def wait(paced):
             waits.append(paced)
             clock[0] += elapsed
@@ -83,7 +83,7 @@ class NormalFirstAttemptPrice(unittest.TestCase):
                                  sleeve_id=f"{W}|BTC", position_id="fixture", coin_net_before=0,
                                  send_allowed=True, created_at_ms=clock[0])
         env = {"HL_LIVE_HL_PRIVATE_KEY": "synthetic-presence-marker-not-a-key",
-               "HL_LIVE_MIDS_MAX_AGE_SEC": "5", "HL_LIVE_MIDS_CACHE_TTL_SEC": "2",
+               "HL_LIVE_MIDS_MAX_AGE_SEC": age_override, "HL_LIVE_MIDS_CACHE_TTL_SEC": "60" if cache_age_ms else "2",
                "HL_LIVE_MISSED_ENTRY_RULE": "1"}
         if journal:
             env["HL_LIVE_TEST_LOCAL_BLOCK_SEND_ATTEMPT"] = "1"  # no synthetic duplicate even if enabled
@@ -97,6 +97,10 @@ class NormalFirstAttemptPrice(unittest.TestCase):
             if journal:
                 rows = c.read_csv_rows(c.SEND_ATTEMPTS_CSV)
                 reconciliation = c.read_csv_rows(c.RECONCILIATION_CSV)
+        if result[1] == "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE":
+            self.assertFalse(waits)
+            gateway._begin_pending_send.assert_not_called()
+            return orders, result
         self.assertEqual(waits, [lifecycle != "EXIT"])
         gateway._begin_pending_send.assert_called_once()
         self.assertEqual(gateway._begin_pending_send.call_args.args[1:3],
@@ -104,6 +108,17 @@ class NormalFirstAttemptPrice(unittest.TestCase):
         if journal:
             return orders, result, rows, reconciliation
         return orders, result
+
+    def test_override_cannot_extend_warmed_entry_mid_beyond_five_seconds(self):
+        orders, (ok, status, _) = self.drive("ENTRY", "BUY", 0, cache_age_ms=5000, age_override="60")
+        self.assertTrue(ok, status)
+        self.assertEqual(len(orders), 1)
+        self.assertAlmostEqual(orders[0][0], 100.2)
+        orders, (ok, status, details) = self.drive("ENTRY", "BUY", 0, cache_age_ms=5001, age_override="60")
+        self.assertFalse(ok)
+        self.assertEqual(status, "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_UNAVAILABLE")
+        self.assertFalse(orders)
+        self.assertFalse(details["exchange_called"])
 
     def test_expiry_after_first_attempt_pacing_cannot_borrow_new_cache_time(self):
         for lifecycle, side in (("ENTRY", "BUY"), ("ADD", "SELL")):
