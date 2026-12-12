@@ -12463,20 +12463,7 @@ class CopyFillMatcher:
         recovery_candidates = self._missed_exit_recovery_candidates(copy_fill)
         if len(recovery_candidates) == 1:
             return self._intent_from_send_attempt(recovery_candidates[0])
-        coin = str(copy_fill.get("coin") or "").upper()
-        side = normalise_copy_fill_side(copy_fill.get("side") or copy_fill.get("dir") or "")
-        ts = int(fnum(copy_fill.get("timestamp_ms", copy_fill.get("time")), utc_now_ms()))
-        window_ms = int(os.getenv("HL_LIVE_COPY_MATCH_WINDOW_MS", "600000"))
-        candidates: List[Intent] = []
-        for intent in list(intents_by_id.values()):
-            if intent.intent_id in self.matched_intent_ids:
-                continue
-            if intent.fill.coin != coin or intent.copy_side != side:
-                continue
-            if intent.fill.timestamp_ms <= ts + window_ms and abs(ts - intent.fill.timestamp_ms) <= window_ms:
-                candidates.append(intent)
-        candidates.sort(key=lambda i: (abs(ts - i.fill.timestamp_ms), i.fill.timestamp_ms, i.intent_id))
-        return candidates[0] if len(candidates) == 1 else None
+        return None
 
     def _unmatched_reason(self, copy_fill: Dict[str, Any], intents_by_id: Dict[str, Intent]) -> str:
         oid = self._copy_fill_oid(copy_fill)
