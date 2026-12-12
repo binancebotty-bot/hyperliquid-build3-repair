@@ -15626,6 +15626,8 @@ class LiveCopyCore:
             if wanted and self._cutover_send_stamp() != stamp:
                 return None  # proof changed during the scan; keep cursor and prior custody, retry next poll
             for raw, fid, oid in candidates:
+                if fid in getattr(self, "_d4_held_ids", ()):
+                    continue  # D4 explicit hold
                 exch_hash = str(raw.get("hash") or "")
                 if (fid in self.dedupe.processed_copy or fid in self.matcher.matched_copy_fill_ids
                         or (exch_hash and exch_hash in self.matcher.matched_exchange_hashes)):
@@ -15861,6 +15863,7 @@ class LiveCopyCore:
         _prior_inc_rows = ([dict(r, _baseline_unproven=True) for r in _pcf if isinstance(r, dict)
                             and (copy_state.get("cutover_baseline_incomplete") or r.get("_baseline_unproven"))]
                            if isinstance(_pcf, list) else [])  # unproven raws stay held until a validated receipt or an explicit decision
+        self._d4_held_ids = {CopyAccountIngestor.copy_fill_id(r) for r in _prior_inc_rows}  # explicit hold: never re-baselined or replayed here
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
             is_baseline = needs_baseline
@@ -15979,8 +15982,10 @@ class LiveCopyCore:
             if partial_unbaselined:
                 retry_copy_fills = copy_state.get("pending_copy_fills", [])
             # keep every raw of a prior incomplete generation held through the final replace (it has no validated receipt)
+            _held = {CopyAccountIngestor.copy_fill_id(r) for r in _prior_inc_rows} - baseline_skipped_ids
+            retry_copy_fills = [dict(r, _baseline_unproven=True) if isinstance(r, dict) and CopyAccountIngestor.copy_fill_id(r) in _held else r for r in retry_copy_fills]  # merge the tag into the existing row by exact id
             _have = {CopyAccountIngestor.copy_fill_id(r) for r in retry_copy_fills if isinstance(r, dict)}
-            retry_copy_fills = list(retry_copy_fills) + [r for r in _prior_inc_rows if CopyAccountIngestor.copy_fill_id(r) not in _have and CopyAccountIngestor.copy_fill_id(r) not in baseline_skipped_ids]
+            retry_copy_fills = retry_copy_fills + [r for r in _prior_inc_rows if CopyAccountIngestor.copy_fill_id(r) not in _have and CopyAccountIngestor.copy_fill_id(r) not in baseline_skipped_ids]
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window

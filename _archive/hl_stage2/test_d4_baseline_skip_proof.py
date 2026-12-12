@@ -367,6 +367,46 @@ class D4BaselineSkipProof(unittest.TestCase):
         for fid in HIST:
             self.assertTrue(fid in held and fid not in c.baseline_skip_proof_ids(), "%s: raw dropped without a receipt" % fid)
 
+    def _held_ids(self):
+        sm = _small()
+        return {c.CopyAccountIngestor.copy_fill_id(r) for r in (sm.get("pending_copy_fills") or []) + (sm.get("pending_nonhot_ordinary_fills") or [])}
+
+    def test_page_cap_then_complete_reopen_keeps_the_raw_held(self):
+        class Partial:
+            def poll_copy_account_fills(self, user_wallet, start_ms, end_ms=None, **_k):
+                return [_raw(fid, i) for i, fid in enumerate(HIST)], "COPY_ACCOUNT_POLL_PARTIAL"
+        rows = [_raw(h, i) for i, h in enumerate(HIST)]
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"cutover_baseline_incomplete": True, "pending_copy_fills": rows,
+                                                     "pending_cutover_fill_ids": [], "copy_baseline_skip_intent_ids": list(HIST)})
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        for h in HIST:
+            core.dedupe.processed_copy.add(h)
+        core.copy_ingestor = Partial()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        for _ in range(2):
+            again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            for h in HIST:
+                again.dedupe.processed_copy.add(h)
+            again.copy_ingestor = Empty()
+            again.copy_poll_once(c.CycleSummary(), hot=False)
+            for fid in HIST:
+                self.assertIn(fid, self._held_ids(), "%s dropped after page cap then a complete poll" % fid)
+                self.assertNotIn(fid, c.baseline_skip_proof_ids())
+
+    def test_before_first_journal_crash_neither_certifies_nor_replays_automatically(self):
+        rows = [_raw(h, i) for i, h in enumerate(HIST)]
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"cutover_baseline_incomplete": True, "pending_copy_fills": rows,
+                                                     "pending_cutover_fill_ids": [], "copy_baseline_skip_intent_ids": list(HIST)})
+        for _ in range(2):
+            again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            self.assertFalse(set(HIST) & again.dedupe.processed_copy, "precondition: the journal never saw the ids")
+            again.copy_ingestor = Empty()
+            again.copy_poll_once(c.CycleSummary(), hot=False)
+            for fid in HIST:
+                self.assertNotIn(fid, c.baseline_skip_proof_ids(), "%s certified without a committed baseline" % fid)
+                self.assertIn(fid, self._held_ids(), "%s lost" % fid)
+            self.assertFalse(set(HIST) & again.dedupe.processed_copy, "held raws must not be silently re-baselined or replayed")
+
 
 if __name__ == "__main__":
     unittest.main()
