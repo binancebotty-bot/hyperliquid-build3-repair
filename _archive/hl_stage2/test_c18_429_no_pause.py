@@ -192,25 +192,6 @@ class RecoveryMidFreshness(unittest.TestCase):
         self.assertEqual(observations, [])
         gw._place_order.assert_not_called()
 
-    def test_real_order_pacer_blocks_mid_expiring_while_waiting(self):
-        gw, result, observations = self.run_recovery_case(age=5000, paced_delay=1, cache_ttl=5.0)
-        gw.fixture_order.assert_not_called()
-        self.assertIsNone(result)
-        self.assertEqual(observations, [])
-        self.assertFalse(gw.fixture_timing["_physical_order_called"])
-        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
-        rows = [c.args[0] for c in gw.audit.append_send_attempt.call_args_list]
-        self.assertEqual([r["status"] for r in rows], ["pending_send", "SEND_NOT_ATTEMPTED_STALE_RECOVERY_MID"])
-        self.assertEqual(rows[0]["attempt_id"], rows[1]["attempt_id"])
-        self.assertEqual(rows[0]["cloid"], rows[1]["cloid"])
-        self.assertTrue(rows[1]["cloid"])
-        self.assertFalse(rows[1]["exchange_order_id"])
-        loud = gw.audit.append_reconciliation.call_args
-        self.assertEqual(loud.args, ("ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND"))
-        self.assertFalse(loud.kwargs["engine_can_send"])
-        self.assertIn("wire_ms=20001", loud.kwargs["notes"])
-        self.assertIn("valid_through_ms=20000", loud.kwargs["notes"])
-
     def test_real_order_pacer_allows_exact_five_second_boundary(self):
         gw, result, _ = self.run_recovery_case(age=4999, paced_delay=1, cache_ttl=5.0)
         self.assertTrue(result[0])

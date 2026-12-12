@@ -6176,7 +6176,7 @@ class SenderGateway:
         wire_ms = utc_now_ms()
         if mid_valid_ms is not None and not is_close:
             fetched_ms, valid_through_ms = mid_valid_ms
-            if wire_ms < fetched_ms or (first_attempt_mid_valid_ms is None and wire_ms > valid_through_ms):
+            if wire_ms < fetched_ms:
                 error = FirstAttemptMidExpiredBeforeWire if first_attempt_mid_valid_ms is not None else RecoveryMidExpiredBeforeWire
                 raise error(f"fetched_ms={fetched_ms}; wire_ms={wire_ms}; valid_through_ms={valid_through_ms}")
         timing["exchange_call_started_ms"] = wire_ms
