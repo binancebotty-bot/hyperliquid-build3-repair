@@ -15853,6 +15853,8 @@ class LiveCopyCore:
         baseline_just_set = False
         baseline_skipped_ids: set = set()
         _intent = copy_state.get("copy_baseline_skip_intent_ids") if copy_state.get("cutover_baseline_incomplete") else None
+        _pr = copy_state.get("copy_baseline_skipped_fill_ids")  # carry a prior receipt ONLY if it is already typed v1: never re-stamp an old list
+        prior_receipt_ids = {i for i in _pr if isinstance(i, str)} if isinstance(_pr, list) and copy_state.get("copy_baseline_receipt_v") == 1 else set()
         baseline_promoted_ids = ({i for i in _intent if isinstance(i, str) and i in self.dedupe.processed_copy}
                                  if isinstance(_intent, list) else set())  # intent written ahead + journal fsynced = completed skip
         cutover_pending_rows: List[Dict[str, Any]] = []
@@ -15879,9 +15881,16 @@ class LiveCopyCore:
             # D4: the baseline admits only ids not held in any custody; a held id is never put into dedupe nor proven skipped
             _admitted = [raw for raw in historical
                          if CopyAccountIngestor.copy_fill_id(raw) not in cutover_ids and CopyAccountIngestor.copy_fill_id(raw) not in ordinary_custody_ids]
-            custody = dict(copy_state, cutover_baseline_incomplete=True, pending_copy_fills=cutover_pending_rows + historical,
+            # An interim replace must never drop the previous incomplete generation: carry its raw rows and intent forward.
+            _prev_inc = bool(copy_state.get("cutover_baseline_incomplete"))
+            _prev_rows = [r for r in (copy_state.get("pending_copy_fills") or []) if isinstance(r, dict)] if _prev_inc and isinstance(copy_state.get("pending_copy_fills"), list) else []
+            _prev_intent = [i for i in (copy_state.get("copy_baseline_skip_intent_ids") or []) if isinstance(i, str)] if _prev_inc and isinstance(copy_state.get("copy_baseline_skip_intent_ids"), list) else []
+            _staged = cutover_pending_rows + historical
+            _staged_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in _staged}
+            _staged = _staged + [r for r in _prev_rows if CopyAccountIngestor.copy_fill_id(r) not in _staged_ids]
+            custody = dict(copy_state, cutover_baseline_incomplete=True, pending_copy_fills=_staged,
                            pending_cutover_fill_ids=sorted(cutover_ids),
-                           copy_baseline_skip_intent_ids=sorted({CopyAccountIngestor.copy_fill_id(raw) for raw in _admitted}))  # write-ahead intent
+                           copy_baseline_skip_intent_ids=sorted({CopyAccountIngestor.copy_fill_id(raw) for raw in _admitted} | set(_prev_intent)))  # write-ahead intent
             self._cutover_retry_custody = custody
             atomic_write_json(COPY_POLL_STATE_FILE, custody)
             self._cutover_retry_custody = None
@@ -16010,7 +16019,7 @@ class LiveCopyCore:
                      "pending_cutover_fill_ids": sorted(cutover_ids),
                      "pending_nonhot_ordinary_fills": ordinary_custody,
                      "copy_baseline_receipt_v": 1,  # completed-generation marker the reader requires
-                     "copy_baseline_skipped_fill_ids": sorted((set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids | baseline_promoted_ids)
+                     "copy_baseline_skipped_fill_ids": sorted((prior_receipt_ids | baseline_skipped_ids | baseline_promoted_ids)
                                                               - set(cutover_ids) - ordinary_custody_ids
                                                               - {CopyAccountIngestor.copy_fill_id(r) for r in retry_copy_fills}),
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),

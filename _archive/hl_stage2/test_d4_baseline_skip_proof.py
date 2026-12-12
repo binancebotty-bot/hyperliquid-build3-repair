@@ -250,6 +250,86 @@ class D4BaselineSkipProof(unittest.TestCase):
             if fid not in restarted.dedupe.processed_copy:
                 self.assertNotIn(fid, c.baseline_skip_proof_ids(), "an intent whose journal write never happened must not become a proof")
 
+    def test_two_faults_during_recovery_never_leave_an_id_neither_proven_nor_held(self):
+        real = c.os.replace
+        st = {"phase": 1, "n": 0, "fired": 0}
+        def flaky(src, dst, *a, **k):
+            if str(dst).endswith(c.COPY_POLL_STATE_FILE.name) and ".tmp" in str(src):
+                st["n"] += 1
+                if (st["phase"] == 1 and st["n"] == 2) or st["phase"] == 2:  # poll 1: the final replace; poll 2: EVERY replace
+                    st["fired"] += 1
+                    raise OSError("simulated replace failure")
+            return real(src, dst, *a, **k)
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+            self.assertEqual(st["fired"], 1, "fault 1 must have fired")
+            st["phase"] = 2
+            core.copy_ingestor = Empty()
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        for _ in range(2):  # reopen twice with healthy writes
+            again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            again.copy_ingestor = Empty()
+            again.copy_poll_once(c.CycleSummary(), hot=False)
+            raw = {c.CopyAccountIngestor.copy_fill_id(r) for r in (_small().get("pending_copy_fills") or [])}
+            for fid in HIST:
+                self.assertTrue(fid in c.baseline_skip_proof_ids() or fid in raw, "%s is neither proven nor held after two faults" % fid)
+
+    def test_an_unversioned_prior_receipt_is_never_restamped_by_a_clean_poll(self):
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {KEY: ["A"], "pending_copy_fills": [], "pending_cutover_fill_ids": [],
+                                                     "pending_nonhot_ordinary_fills": []})  # old/unversioned list
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = Empty()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertNotIn("A", c.baseline_skip_proof_ids(), "an unversioned old list must not be certified by re-stamping")
+
+    def test_two_faults_crash_between_flush_and_runtime_state_then_failed_recovery_writes(self):
+        real = c.os.replace
+        st = {"phase": 1, "fired1": 0, "fired2": 0}
+        def flaky(src, dst, *a, **k):
+            d = str(dst)
+            if ".tmp" in str(src):
+                if st["phase"] == 1 and d.endswith(c.CORE_RUNTIME_STATE_FILE.name):  # the runtime-state write right after the flush
+                    st["fired1"] += 1
+                    raise OSError("simulated runtime-state replace failure")
+                if st["phase"] == 2 and d.endswith(c.COPY_POLL_STATE_FILE.name):  # recovery: every checkpoint write fails
+                    st["fired2"] += 1
+                    raise OSError("simulated recovery replace failure")
+            return real(src, dst, *a, **k)
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        self.assertGreaterEqual(st["fired1"], 1, "fault 1 must have fired")
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            st["phase"] = 2
+            r = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            r.copy_ingestor = HistPoll()  # the exchange re-offers the same historical fills
+            try:
+                r.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        self.assertGreaterEqual(st["fired2"], 1, "fault 2 must have fired")
+        for _ in range(2):
+            again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            again.copy_ingestor = HistPoll()
+            again.copy_poll_once(c.CycleSummary(), hot=False)
+            sm = _small()
+            raw = {c.CopyAccountIngestor.copy_fill_id(r) for r in (sm.get("pending_copy_fills") or []) + (sm.get("pending_nonhot_ordinary_fills") or [])}
+            for fid in HIST:
+                self.assertTrue(fid in c.baseline_skip_proof_ids() or fid in raw or fid not in again.dedupe.processed_copy,
+                                "%s is processed but neither proven nor held after two faults" % fid)
+
 
 if __name__ == "__main__":
     unittest.main()
