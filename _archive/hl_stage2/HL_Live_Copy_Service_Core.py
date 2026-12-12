@@ -6126,6 +6126,8 @@ class SenderGateway:
         is_close = str(lifecycle).upper() in {"EXIT", "REDUCE"}
         timing = timing if isinstance(timing, dict) else {}
         timing["_physical_order_called"] = False
+        timing.pop("exchange_call_started_ms", None)
+        timing.pop("exchange_call_finished_ms", None)
         durable_attempt = intent is not None
         if durable_attempt and timing.get("_prepared_physical_cloid") != cloid:
             cloid = cloid or generate_cloid(intent.intent_id)  # the deterministic cloid, never a random one
@@ -6158,16 +6160,15 @@ class SenderGateway:
         if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
             raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
         mid_valid_ms = first_attempt_mid_valid_ms or recovery_mid_valid_ms
+        wire_ms = utc_now_ms()
         if mid_valid_ms is not None and not is_close:
             fetched_ms, valid_through_ms = mid_valid_ms
-            wire_ms = utc_now_ms()
             if not fetched_ms <= wire_ms <= valid_through_ms:
                 error = FirstAttemptMidExpiredBeforeWire if first_attempt_mid_valid_ms is not None else RecoveryMidExpiredBeforeWire
                 raise error(f"fetched_ms={fetched_ms}; wire_ms={wire_ms}; valid_through_ms={valid_through_ms}")
-            if started_key:
-                timing[started_key] = wire_ms
-        elif started_key:
-            timing[started_key] = utc_now_ms()
+        timing["exchange_call_started_ms"] = wire_ms
+        if started_key and started_key != "exchange_call_started_ms":
+            timing[started_key] = wire_ms
         timing["_physical_order_called"] = True
         try:
             response = exchange.order(sdk_coin, is_buy, size, limit_px, {"limit": {"tif": tif}}, **order_kwargs)
@@ -6189,6 +6190,8 @@ class SenderGateway:
                 log_error("physical_send_journal_final", audit_exc)
             timing.pop("_prepared_physical_cloid", None)
             raise
+        if response is not None:
+            timing["exchange_call_finished_ms"] = utc_now_ms()  # SDK reply, before any local journal work
         _, status, oid, error = self._parse_hl_response(response)
         if durable_attempt and is_close and self.ledger is not None:
             try:
@@ -9919,7 +9922,6 @@ class SenderGateway:
                                          cloid=cloid, lifecycle=lifecycle, intent=intent,
                                          **({"first_attempt_mid_valid_ms": first_attempt_mid_valid_ms}
                                             if first_attempt_mid_valid_ms is not None else {}))
-            timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
                 if tolerance_rest:
@@ -10136,7 +10138,6 @@ class SenderGateway:
                 **({"notes": netting_note} if netting_note else {}),
             }
         except FirstAttemptMidExpiredBeforeWire as exc:
-            timing["exchange_call_finished_ms"] = utc_now_ms()
             timing.pop("_prepared_physical_cloid", None)
             status = "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_STALE"
             result = {
@@ -10156,7 +10157,6 @@ class SenderGateway:
                 result["notes"] += f"; pending attempt terminal write not confirmed: {audit_exc!r}"
             return False, status, result
         except Exception as exc:
-            timing["exchange_call_finished_ms"] = utc_now_ms()
             log_error("send_real", exc)
             if isinstance(exc, KeyError):
                 self._learn_sdk_incompatible(intent.fill.coin, resolved, repr(exc))
