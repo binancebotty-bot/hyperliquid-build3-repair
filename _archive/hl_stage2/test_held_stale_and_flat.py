@@ -1,6 +1,7 @@
 """Held-close behaviour pinned to line 9 of ops/BOSS_RULES_CHECKLIST.md (Boss 30 Nov 13:15Z, final): a held close is re-sent
 once ownership appears, including when our sleeve reopens after it was held. Nothing prevents a close from going out. (1) pins
-the re-send onto a reopened sleeve as intended; (2) pins that a flat sleeve clears its held amount.
+the re-send onto a reopened sleeve as intended; (2) requires sizing to retain held debt while the exchange is nonflat,
+and lets the sweep clear it only with confirmed flat account truth.
 Run from _archive/hl_stage2: python -u test_held_stale_and_flat.py   (also runs under pytest)"""
 import os, sys, tempfile
 from pathlib import Path
@@ -50,11 +51,24 @@ def close(side, size, iid):
 
 def run_checks():
     R.clear()
-    # (2) sleeve flat (ledger 0) while the exchange still shows 1.0: the held amount is cleared by the close plan
+    # (2) Own sleeve is flat but the exchange is still long. Sizing cannot write off the held debt.
     gw, led = world({}, 1.0)
     gw.owed.add(LEADER, "BTC", "SELL", 1.0, "held-sf2", c.utc_now_ms(), held=True)
-    gw._close_wire_plan(close("SELL", 0.5, "o-sf2"), 0.5, 2, OK, {}, False)
-    check("FLAT_SLEEVE_CLEARS_HELD_AMOUNT", gw.owed.get(LEADER, "BTC") is None, str(gw.owed.get(LEADER, "BTC")))
+    original = gw.owed.get(LEADER, "BTC")
+    plan = gw._close_wire_plan(close("SELL", 0.5, "o-sf2"), 0.5, 2, OK, {}, False)
+    reloaded = c.OwedCloseQueue(gw.owed.path)
+    check("FLAT_SLEEVE_NONFLAT_ACCOUNT_KEEPS_HELD_AMOUNT",
+          plan[1] == 0.0 and gw.owed.get(LEADER, "BTC") == original
+          and reloaded.get(LEADER, "BTC") == original and "held-sf2" not in reloaded._cleared_intent_ids,
+          f"plan={plan} reloaded={reloaded.get(LEADER, 'BTC')}")
+
+    # Readable flat exchange and ledger, plus the header-only fill proof, let the sweep settle the debt.
+    gw._fresh_exchange_net = lambda coin: 0.0
+    gw._owed_stuck_check()
+    swept = c.OwedCloseQueue(gw.owed.path)
+    check("CONFIRMED_FLAT_ACCOUNT_SWEEP_CLEARS_HELD_AMOUNT",
+          swept.get(LEADER, "BTC") is None and "held-sf2" in swept._cleared_intent_ids,
+          str(swept.get(LEADER, "BTC")))
 
     # (1) line 9 re-send on reopen (Boss 13:15Z, accepted): a close held while we hold nothing is re-sent with the owned
     # close once our sleeve appears, even if it reopens later. Owned 0.5 plus held 0.5, capped at the sleeve (1.0).
