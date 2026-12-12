@@ -251,7 +251,8 @@ def test_hold_only_rows_are_not_terminal_evidence_and_do_not_release_a_floor():
                  "PENDING_CLOSE_DEFERRED", "EXIT_RECOVERY_PENDING", "FILL_PENDING_STUCK", "EXIT_RECOVERY_PENDING_SDK_RETRY",
                  "STANDING_CLOSE_WITHDRAW_PENDING", "ENGINE_CLOSE_RETRY_REQUIRED",
                  "MANUAL_REVIEW", "SEND_OUTCOME_REVIEW_REQUIRED", "ORDER_UNKNOWN", "SEND_OUTCOME_UNKNOWN", "ADD_BLOCKED_CLOSE_FAULT",
-                 "CRITICAL_CLOSE_FAILURE", "MISSED_ENTRY_MANUAL_REVIEW")
+                 "CRITICAL_CLOSE_FAILURE", "MISSED_ENTRY_MANUAL_REVIEW",
+                 "SOME_STATE_NOBODY_LISTED", "EXIT_RECOVERY_ACTIVE", "OPEN_UNTIL_FLAT", "BLOCKED_PROCESS_EXCEPTION", "OWED_UNTIL_FLAT")
         for i, st in enumerate(holds):
             a.append_reconciliation("HOLD", st, leader_wallet=W, leader_fill_id="x%d" % i, terminal_state=st)
             assert not a.has_durable_fill_row("x%d" % i, strict=True), "hold-only state counted as terminal: " + st

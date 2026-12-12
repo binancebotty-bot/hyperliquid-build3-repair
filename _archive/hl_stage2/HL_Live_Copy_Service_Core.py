@@ -5162,9 +5162,22 @@ _STRICT_HOLD_TOKENS = ("HELD", "HOLD", "WAIT", "PENDING", "DEFER", "RETRY", "STU
 _STRICT_TERMINAL_EXCEPTIONS = ("HELD_ENTRY_ALREADY_SENT", "CLOSE_RETRY_SENT", "CLOSE_RETRY_CONSUMED")
 
 
-def _strict_terminal(state: str) -> bool:
+# reconciliation rows prove a decision ONLY when the state is a named per-fill outcome (fail closed: an unlisted state keeps the hold)
+_RECON_TERMINAL_STATES = frozenset({
+    "CATCHUP_NET_ZERO", "PRE_CUTOVER_NOT_SENT", "CLOSE_ALREADY_AT_TARGET", "CLOSE_DIFF_VS_MID", "CLOSE_RETRY_CONSUMED", "CLOSE_RETRY_SENT",
+    "ENTRY_BLOCKED_RISK", "ENTRY_FILLED_AFTER_LEADER_REDUCED", "HELD_ENTRY_ALREADY_SENT", "ILLIQUID_SKIP", "NO_ACCURATE_MID_NO_SEND",
+    "NO_MANUAL_POSITION_TO_CLOSE", "OPEN_OUTSIDE_TOLERANCE_REST_AT_LEADER", "PRICE_SANITY_REJECTED", "REDUCE_ONLY_REJECT_EXCHANGE_FLAT",
+    "SPOT_MARKET_SKIPPED", "UNSUPPORTED_SYMBOL_OR_METADATA", "LIQUIDATION_APPLIED", "LIQUIDATION_NOT_APPLIED"})
+_RECON_TERMINAL_PREFIXES = ("SEND_NOT_ATTEMPTED_", "CLOSE_OUTSIDE_TOLERANCE_", "MISSED_ENTRY_LEADER_ALREADY_", "MISSED_ADD_LEADER_ALREADY_", "BLOCKED_DUPLICATE_")
+
+
+def _strict_terminal(state: str, recon: bool = False) -> bool:
     s = str(state or "")
-    return s in _STRICT_TERMINAL_EXCEPTIONS or not any(t in s for t in _STRICT_HOLD_TOKENS)
+    if s in _STRICT_TERMINAL_EXCEPTIONS:
+        return True
+    if any(t in s for t in _STRICT_HOLD_TOKENS):
+        return False
+    return (s in _RECON_TERMINAL_STATES or s.startswith(_RECON_TERMINAL_PREFIXES)) if recon else True
 
 
 _LINK_NOTE_RE = re.compile(r"(?:merged_into=|merged with leader fill )([^\s;]+)")
@@ -5262,7 +5275,7 @@ class AuditLogWriter:
                     _state = str(row.get("terminal_state") or row.get("status") or "")
                     if _fid:
                         _collect_link(_links, row, _state)
-                    if _fid and _state and not _state.startswith(excl) and _strict_terminal(_state):
+                    if _fid and _state and not _state.startswith(excl) and _strict_terminal(_state, str(path) == str(RECONCILIATION_CSV)):
                         _ids.add(_fid)
                 _c = _DURABLE_FILL_CACHE[key] = {"size": _ident[0], "ident": _ident, "ids": _ids, "links": _links}
             return _c["ids"]
