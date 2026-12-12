@@ -144,6 +144,48 @@ class D4BaselineSkipProof(unittest.TestCase):
         restarted.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertEqual(c.baseline_skip_proof_ids(), set(), "reopen after the failed final write must not invent a proof")
 
+    def test_reader_rejects_incomplete_conflicting_or_malformed_receipts(self):
+        W = c.COPY_POLL_STATE_FILE
+        c.atomic_write_json(W, {"cutover_baseline_incomplete": True, KEY: ["A"]})
+        self.assertEqual(c.baseline_skip_proof_ids(), set(), "an incomplete baseline generation proves nothing")
+        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_cutover_fill_ids": ["A"]})
+        self.assertEqual(c.baseline_skip_proof_ids(), {"B"}, "an id in pending custody is not proven")
+        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_copy_fills": [{"copy_fill_id": "B"}]})
+        self.assertEqual(c.baseline_skip_proof_ids(), {"A"})
+        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_nonhot_ordinary_fills": [{"copy_fill_id": "A"}]})
+        self.assertEqual(c.baseline_skip_proof_ids(), {"B"})
+        for bad in ("ABC", 7, {"A": 1}, None, [1, None, ""]):
+            c.atomic_write_json(W, {KEY: bad})
+            self.assertEqual(c.baseline_skip_proof_ids(), set(), "malformed receipt %r must yield nothing and not raise" % (bad,))
+
+    def test_proof_covers_only_newly_added_ids_not_already_known_ones(self):
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.dedupe.accept_copy(HIST[1])  # already known to dedupe before the baseline
+        core.copy_ingestor = HistPoll()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertNotIn(HIST[1], _small().get(KEY) or [], "an already-known id was not newly baselined; no proof for it")
+
+    def test_failed_final_write_keeps_raw_unresolved_custody_on_disk(self):
+        real = c.os.replace
+        n = {"n": 0}
+        def flaky(src, dst, *a, **k):
+            if str(dst).endswith(c.COPY_POLL_STATE_FILE.name) and ".tmp" in str(src):
+                n["n"] += 1
+                if n["n"] == 2:
+                    raise OSError("simulated final replace failure")
+            return real(src, dst, *a, **k)
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        st = _small()
+        raw = {c.CopyAccountIngestor.copy_fill_id(r) for r in (st.get("pending_copy_fills") or [])}
+        self.assertTrue(set(HIST) <= raw, "the raw unresolved custody for the skipped fills must still be on disk: %r" % raw)
+        self.assertTrue(st.get("cutover_baseline_incomplete"), "the generation must still be marked incomplete")
+
 
 if __name__ == "__main__":
     unittest.main()

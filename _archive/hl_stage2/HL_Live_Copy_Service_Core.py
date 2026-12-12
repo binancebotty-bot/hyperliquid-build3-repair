@@ -1598,7 +1598,17 @@ def atomic_write_json(path: Path, payload: Any, durable: bool = False) -> None:
 def baseline_skip_proof_ids() -> set:
     """Exact fill ids a completed baseline proved skipped (final checkpoint file). Absent id = not proven, stays held."""
     st = load_json(COPY_POLL_STATE_FILE, {})
-    return set(str(i) for i in (st.get("copy_baseline_skipped_fill_ids") or [])) if isinstance(st, dict) else set()
+    if not isinstance(st, dict) or st.get("cutover_baseline_incomplete"):  # incomplete generation proves nothing
+        return set()
+    raw = st.get("copy_baseline_skipped_fill_ids")
+    if not isinstance(raw, list):
+        return set()
+    held = {str(i) for i in (st.get("pending_cutover_fill_ids") or []) if isinstance(i, str)} if isinstance(st.get("pending_cutover_fill_ids"), list) else set()
+    for key in ("pending_copy_fills", "pending_nonhot_ordinary_fills"):
+        for row in (st.get(key) if isinstance(st.get(key), list) else []):
+            if isinstance(row, dict):
+                held.add(CopyAccountIngestor.copy_fill_id(row))
+    return {i for i in raw if isinstance(i, str) and i and i not in held}
 
 
 def load_json(path: Path, default: Any) -> Any:
