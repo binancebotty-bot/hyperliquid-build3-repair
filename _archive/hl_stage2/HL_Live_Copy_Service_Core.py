@@ -15855,8 +15855,12 @@ class LiveCopyCore:
         _intent = copy_state.get("copy_baseline_skip_intent_ids") if copy_state.get("cutover_baseline_incomplete") else None
         _pr = copy_state.get("copy_baseline_skipped_fill_ids")  # carry a prior receipt ONLY if it is already typed v1: never re-stamp an old list
         prior_receipt_ids = {i for i in _pr if isinstance(i, str)} if isinstance(_pr, list) and copy_state.get("copy_baseline_receipt_v") == 1 else set()
-        baseline_promoted_ids = ({i for i in _intent if isinstance(i, str) and i in self.dedupe.processed_copy}
-                                 if isinstance(_intent, list) else set())  # intent written ahead + journal fsynced = completed skip
+        # Recovered dedupe membership is NOT proof of a committed baseline skip (it may be visible bytes of a failed fsync): never promote it.
+        baseline_promoted_ids: set = set()
+        _pcf = copy_state.get("pending_copy_fills")
+        _prior_inc_rows = ([dict(r, _baseline_unproven=True) for r in _pcf if isinstance(r, dict)
+                            and (copy_state.get("cutover_baseline_incomplete") or r.get("_baseline_unproven"))]
+                           if isinstance(_pcf, list) else [])  # unproven raws stay held until a validated receipt or an explicit decision
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
             is_baseline = needs_baseline
@@ -15974,6 +15978,9 @@ class LiveCopyCore:
             ]
             if partial_unbaselined:
                 retry_copy_fills = copy_state.get("pending_copy_fills", [])
+            # keep every raw of a prior incomplete generation held through the final replace (it has no validated receipt)
+            _have = {CopyAccountIngestor.copy_fill_id(r) for r in retry_copy_fills if isinstance(r, dict)}
+            retry_copy_fills = list(retry_copy_fills) + [r for r in _prior_inc_rows if CopyAccountIngestor.copy_fill_id(r) not in _have and CopyAccountIngestor.copy_fill_id(r) not in baseline_skipped_ids]
             if sweep:
                 self._last_copy_sweep = time.monotonic()
             # a deferred fill must stay inside the next read's window

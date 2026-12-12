@@ -330,6 +330,43 @@ class D4BaselineSkipProof(unittest.TestCase):
                 self.assertTrue(fid in c.baseline_skip_proof_ids() or fid in raw or fid not in again.dedupe.processed_copy,
                                 "%s is processed but neither proven nor held after two faults" % fid)
 
+    def test_visible_journal_bytes_after_fd_fsync_eio_do_not_become_a_proof(self):
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        fired = {"n": 0}
+        real_flush = core.dedupe.flush_jsonl
+        def visible_then_eio():
+            real_flush()  # complete bytes become visible in the journal ...
+            fired["n"] += 1
+            return False  # ... but the fd fsync failed (EIO): the baseline is NOT committed
+        with unittest.mock.patch.object(core.dedupe, "flush_jsonl", visible_then_eio):
+            core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertGreaterEqual(fired["n"], 1, "the fd fsync fault must have fired")
+        probe = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        self.assertTrue(set(HIST) <= probe.dedupe.processed_copy, "precondition: the visible bytes are loaded as membership on reopen")
+        for _ in range(2):
+            again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+            again.copy_ingestor = Empty()
+            again.copy_poll_once(c.CycleSummary(), hot=False)
+            sm = _small()
+            held = {c.CopyAccountIngestor.copy_fill_id(r) for r in (sm.get("pending_copy_fills") or []) + (sm.get("pending_nonhot_ordinary_fills") or [])}
+            for fid in HIST:
+                self.assertIn(fid, held, "%s must stay held: recovered membership is not a verified baseline commit" % fid)
+                self.assertNotIn(fid, c.baseline_skip_proof_ids())
+
+    def test_legacy_incomplete_raw_without_intent_survives_the_final_replace(self):
+        rows = [{"copy_fill_id": h, "time": 1} for h in HIST]
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"cutover_baseline_incomplete": True, "pending_copy_fills": rows, "pending_cutover_fill_ids": []})
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        for h in HIST:
+            core.dedupe.processed_copy.add(h)
+        core.copy_ingestor = Empty()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        sm = _small()
+        held = {c.CopyAccountIngestor.copy_fill_id(r) for r in (sm.get("pending_copy_fills") or [])}
+        for fid in HIST:
+            self.assertTrue(fid in held and fid not in c.baseline_skip_proof_ids(), "%s: raw dropped without a receipt" % fid)
+
 
 if __name__ == "__main__":
     unittest.main()
