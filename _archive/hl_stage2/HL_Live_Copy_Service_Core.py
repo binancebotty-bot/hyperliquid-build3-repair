@@ -15832,6 +15832,7 @@ class LiveCopyCore:
         # Astra P1(a): a successful EMPTY poll also completes the baseline, so the first real own fill is booked.
         # INVARIANT: hermes-gpt-control docs/invariants line 21 (review of 8b1f1177: partial read holds, baseline checkpoints first).
         baseline_just_set = False
+        baseline_skipped_ids: set = set()
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
             is_baseline = needs_baseline
@@ -15860,6 +15861,8 @@ class LiveCopyCore:
             self._cutover_retry_custody = None
             # Only pre-cutover history is baselined; the rest is booked or kept in durable custody.
             summary.copy_fills_baselined = self.dedupe.baseline_copy_account(historical)
+            # D4: exactly the newly skipped ids; an id held in any custody is never proven skipped
+            baseline_skipped_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in historical} - set(cutover_ids) - ordinary_custody_ids
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
         elif copy_status == "COPY_ACCOUNT_POLLED" and not hot:
@@ -15981,6 +15984,7 @@ class LiveCopyCore:
                      "pending_copy_fills": retry_copy_fills,
                      "pending_cutover_fill_ids": sorted(cutover_ids),
                      "pending_nonhot_ordinary_fills": ordinary_custody,
+                     "copy_baseline_skipped_fill_ids": sorted(set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids),
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
@@ -15992,11 +15996,6 @@ class LiveCopyCore:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
                     state_update = state_update if isinstance(state_update, dict) else {}
                     state_update.update(self.dedupe.export())
-                    # D4: exact per-fill proof of what the baseline skipped, written with the checkpoint and only after the
-                    # journal flush succeeded. Anything without this record is not proven skipped and stays held.
-                    state_update["copy_baseline_skipped_fill_ids"] = sorted(
-                        set(state_update.get("copy_baseline_skipped_fill_ids") or [])
-                        | {CopyAccountIngestor.copy_fill_id(raw) for raw in historical})
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             if not hot and not baseline_just_set:
                 # Keep the small file authoritative even if it did not previously exist.
