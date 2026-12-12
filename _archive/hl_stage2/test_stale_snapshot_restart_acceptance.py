@@ -64,13 +64,14 @@ def boot(tmp):
         def json(self):
             return self._d
 
-    offers = {"a": 0}
+    offers = {"a": 0, "tids": []}
 
     def fake_post(url, json=None, timeout=None, **_k):
         if (json or {}).get("type") == "userFillsByTime":
             got = [f for f in retained.get(json["user"], []) if json["startTime"] <= f["time"] <= json["endTime"]]
             if json["user"] == LEADER_A:
                 offers["a"] += len(got)
+                offers["tids"] += [int(f["tid"]) for f in got]
             return _Resp(got)
         raise RuntimeError("offline test: no network")
 
@@ -159,6 +160,18 @@ def phase(name, tmp):
     out["decided"] = dict(per)
     out["rows_total"] = sum(per.values())
     out["a_offered"] = c._ACC_OFFERS["a"]
+    out["a_tids"] = sorted(set(c._ACC_OFFERS["tids"]))
+    link = {}
+    for i in out["ids_" + LEADER_A]:
+        try:
+            link[i] = sorted(core.audit.merge_link_heads(i, LEADER_A))
+        except (TypeError, AttributeError):
+            link[i] = None
+    out["a_link_heads"] = link
+    nonout = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAPSHOT", "BLOCKED_DUPLICATE_")
+    out["a_outcome_n"] = {i: sum(1 for p in (c.SEND_ATTEMPTS_CSV, c.RECONCILIATION_CSV) for r in c.read_csv_rows(p)
+                                 if str(r.get("leader_fill_id")) == i and str(r.get("terminal_state") or r.get("status") or "").strip()
+                                 and not str(r.get("terminal_state") or r.get("status")).startswith(nonout)) for i in out["ids_" + LEADER_A]}
     out["a_rows"] = {i: [str(r.get("terminal_state") or r.get("status")) for p in (c.SEND_ATTEMPTS_CSV, c.RECONCILIATION_CSV) for r in c.read_csv_rows(p) if str(r.get("leader_fill_id")) == i] for i in out["ids_" + LEADER_A]}
     out["sends"] = len(c.read_csv_rows(c.SEND_ATTEMPTS_CSV))
     out["deferral_rows"] = sorted({str(r.get("leader_fill_id")) for r in c.read_csv_rows(c.RECONCILIATION_CSV)
@@ -196,18 +209,20 @@ def main():
         check("P1_SAVED_CURSOR_REWOUND_" + w[2:4], 0 < cur <= t0, "saved cursor %s earliest member %s" % (cur, t0))
     p2 = run_phase("p2", tmp, now)
     check("P2_CYCLE_OK", p2.get("cycle_ok"))
-    missing = [i for i in p2["ids_" + LEADER_A] if not p2["ok_ids"].get(i)]
-    check("P2_EVERY_EXACT_ID_DECIDED_PROVIDER_RETAINED", not missing, "undecided=%s rows=%s" % (missing, {k[-4:]: v for k, v in p2["a_rows"].items()}))
-    check("P2_EXACTLY_ONE_ACCEPTED_DECISION_PER_ID", all(len(p2["a_rows"][i]) - (1 if "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR" in p2["a_rows"][i] else 0) == 1 or i[-4:] == "2000" for i in p2["ids_" + LEADER_A]) and all(p2["ok_ids"].get(i) for i in p2["ids_" + LEADER_A]), str({i[-4:]: p2["a_rows"][i] for i in p2["ids_" + LEADER_A]}))
-    ids_b = p2["ids_" + LEADER_B]
     ids_a = p2["ids_" + LEADER_A]
+    missing = [i for i in ids_a if not p2["ok_ids"].get(i)]
+    check("P2_EVERY_EXACT_ID_DECIDED_PROVIDER_RETAINED", not missing, "undecided=%s rows=%s" % (missing, {k[-4:]: v for k, v in p2["a_rows"].items()}))
+    head = ids_a[0]
+    check("P2_EXACTLY_ONE_OUTCOME_RECORD_PER_ID_NO_HEAD_BYPASS", all(p2["a_outcome_n"][i] == 1 for i in ids_a), str({i[-4:]: p2["a_outcome_n"][i] for i in ids_a}))
+    check("P2_EXACT_OWNING_HEAD_LINKAGE", p2["ok_ids"].get(head) and all(p2["a_link_heads"][i] == [head] for i in ids_a[1:]), str({i[-4:]: p2["a_link_heads"][i] for i in ids_a}))
+    ids_b = p2["ids_" + LEADER_B]
     check("P2_OUT_OF_RETENTION_STAYS_UNRESOLVED", all(not p2["ok_ids"].get(i) for i in ids_b), "ok=%s" % {i[-4:]: p2["ok_ids"].get(i) for i in ids_b})
     check("P2_OUT_OF_RETENTION_VISIBLE_AS_UNRESOLVED", ids_b[0] in p2["deferral_rows"], "non-terminal deferral rows %s" % p2["deferral_rows"])
     p3 = run_phase("p3", tmp, now)
     check("P3_CYCLE_OK", p3.get("cycle_ok"))
-    check("P3_PROVIDER_REOFFERED_THE_FILLS", p3["a_offered"] > 0, "provider returned %s wallet-A fills to the third process" % p3["a_offered"])
+    check("P3_PROVIDER_REOFFERED_THE_EXACT_IDS", p3["a_tids"] == [2000, 2001, 2002] and p3["a_offered"] >= 3, "returned tids %s (%s rows)" % (p3["a_tids"], p3["a_offered"]))
     strip = lambda rows: [x for x in rows if not x.startswith("BLOCKED_DUPLICATE_")]  # the engine's own named duplicate-skip marker is not an outcome
-    same = all(strip(p3["a_rows"][i]) == strip(p2["a_rows"][i]) and p3["ok_ids"].get(i) for i in ids_a)
+    same = all(p3["a_outcome_n"][i] == 1 == p2["a_outcome_n"][i] and strip(p3["a_rows"][i]) == strip(p2["a_rows"][i]) and p3["ok_ids"].get(i) for i in ids_a)
     check("P3_DEDUPE_GUARD_FIRED_ON_REOFFER", any(x.startswith("BLOCKED_DUPLICATE_") for i in ids_a for x in p3["a_rows"][i]), "rows=%s" % {i[-4:]: p3["a_rows"][i] for i in ids_a})
     check("P3_NO_NEW_OR_DUPLICATE_OUTCOME_PER_ID", same and p3["sends"] == p2["sends"], "p2=%s p3=%s sends %s->%s" % ({i[-4:]: p2["a_rows"][i] for i in ids_a}, {i[-4:]: p3["a_rows"][i] for i in ids_a}, p2["sends"], p3["sends"]))
     check("P3_OUT_OF_RETENTION_STILL_UNRESOLVED", all(not p3["ok_ids"].get(i) for i in ids_b) and ids_b[0] in p3["deferral_rows"], "ok=%s" % {i[-4:]: p3["ok_ids"].get(i) for i in ids_b})
