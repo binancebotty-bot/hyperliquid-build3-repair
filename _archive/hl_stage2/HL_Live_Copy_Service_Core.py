@@ -5170,7 +5170,7 @@ _RECON_TERMINAL_STATES = frozenset({
     "SPOT_MARKET_SKIPPED", "UNSUPPORTED_SYMBOL_OR_METADATA", "LIQUIDATION_APPLIED", "LIQUIDATION_NOT_APPLIED",
     # send_attempts: the exchange accepted the order, or the engine named why it did not send
     "OK", "ORDER_FILLED", "DUST_BELOW_MIN_NOTIONAL", "BELOW_SYMBOL_MIN_EXCEEDS_COPY_NOTIONAL", "BELOW_SYMBOL_MIN_EXCEEDS_MAX_ORDER"})
-_RECON_TERMINAL_PREFIXES = ("SEND_NOT_ATTEMPTED_", "CLOSE_OUTSIDE_TOLERANCE_", "MISSED_ENTRY_LEADER_ALREADY_", "MISSED_ADD_LEADER_ALREADY_", "BLOCKED_DUPLICATE_")
+_RECON_TERMINAL_PREFIXES = ("SEND_NOT_ATTEMPTED_", "CLOSE_OUTSIDE_TOLERANCE_", "MISSED_ENTRY_LEADER_ALREADY_", "MISSED_ADD_LEADER_ALREADY_")  # BLOCKED_DUPLICATE_* only says the id was seen before, never proof of a decision
 
 
 def _strict_terminal(state: str, recon: bool = True) -> bool:  # one allowlist covers reconciliation AND send_attempts rows
