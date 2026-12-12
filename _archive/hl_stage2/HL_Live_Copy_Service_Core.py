@@ -1596,18 +1596,18 @@ def atomic_write_json(path: Path, payload: Any, durable: bool = False) -> None:
 
 
 def baseline_skip_proof_ids() -> set:
-    """Exact fill ids a completed baseline proved skipped (final checkpoint file). Absent id = not proven, stays held."""
+    """Exact fill ids a completed baseline proved skipped (final checkpoint file). Absent id = not proven, stays held.
+    Fails closed: needs the completed-generation marker, a complete generation, and all three custody containers well formed."""
     st = load_json(COPY_POLL_STATE_FILE, {})
-    if not isinstance(st, dict) or st.get("cutover_baseline_incomplete"):  # incomplete generation proves nothing
+    if not isinstance(st, dict) or st.get("cutover_baseline_incomplete") or st.get("copy_baseline_receipt_v") != 1:
         return set()
     raw = st.get("copy_baseline_skipped_fill_ids")
-    if not isinstance(raw, list):
+    held_ids, rows_a, rows_b = st.get("pending_cutover_fill_ids"), st.get("pending_copy_fills"), st.get("pending_nonhot_ordinary_fills")
+    if not (isinstance(raw, list) and isinstance(held_ids, list) and isinstance(rows_a, list) and isinstance(rows_b, list)):
         return set()
-    held = {str(i) for i in (st.get("pending_cutover_fill_ids") or []) if isinstance(i, str)} if isinstance(st.get("pending_cutover_fill_ids"), list) else set()
-    for key in ("pending_copy_fills", "pending_nonhot_ordinary_fills"):
-        for row in (st.get(key) if isinstance(st.get(key), list) else []):
-            if isinstance(row, dict):
-                held.add(CopyAccountIngestor.copy_fill_id(row))
+    if any(not isinstance(r, dict) for r in rows_a + rows_b) or any(not isinstance(i, str) for i in held_ids):
+        return set()
+    held = set(held_ids) | {CopyAccountIngestor.copy_fill_id(r) for r in rows_a + rows_b}
     return {i for i in raw if isinstance(i, str) and i and i not in held}
 
 
@@ -15852,6 +15852,9 @@ class LiveCopyCore:
         # INVARIANT: hermes-gpt-control docs/invariants line 21 (review of 8b1f1177: partial read holds, baseline checkpoints first).
         baseline_just_set = False
         baseline_skipped_ids: set = set()
+        _intent = copy_state.get("copy_baseline_skip_intent_ids") if copy_state.get("cutover_baseline_incomplete") else None
+        baseline_promoted_ids = ({i for i in _intent if isinstance(i, str) and i in self.dedupe.processed_copy}
+                                 if isinstance(_intent, list) else set())  # intent written ahead + journal fsynced = completed skip
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
             is_baseline = needs_baseline
@@ -15873,15 +15876,16 @@ class LiveCopyCore:
         elif copy_status == "COPY_ACCOUNT_POLLED" and needs_baseline:
             baseline_just_set = True
             # Capture input before toggling the in-memory flag. Retain even the historical IDs until the flush commits.
+            # D4: the baseline admits only ids not held in any custody; a held id is never put into dedupe nor proven skipped
+            _admitted = [raw for raw in historical
+                         if CopyAccountIngestor.copy_fill_id(raw) not in cutover_ids and CopyAccountIngestor.copy_fill_id(raw) not in ordinary_custody_ids]
             custody = dict(copy_state, cutover_baseline_incomplete=True, pending_copy_fills=cutover_pending_rows + historical,
-                           pending_cutover_fill_ids=sorted(cutover_ids))
+                           pending_cutover_fill_ids=sorted(cutover_ids),
+                           copy_baseline_skip_intent_ids=sorted({CopyAccountIngestor.copy_fill_id(raw) for raw in _admitted}))  # write-ahead intent
             self._cutover_retry_custody = custody
             atomic_write_json(COPY_POLL_STATE_FILE, custody)
             self._cutover_retry_custody = None
             # Only pre-cutover history is baselined; the rest is booked or kept in durable custody.
-            # D4: the baseline admits only ids not held in any custody; a held id is never put into dedupe nor proven skipped
-            _admitted = [raw for raw in historical
-                         if CopyAccountIngestor.copy_fill_id(raw) not in cutover_ids and CopyAccountIngestor.copy_fill_id(raw) not in ordinary_custody_ids]
             summary.copy_fills_baselined = self.dedupe.baseline_copy_account(_admitted)
             baseline_skipped_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in _admitted}
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
@@ -16005,7 +16009,8 @@ class LiveCopyCore:
                      "pending_copy_fills": retry_copy_fills,
                      "pending_cutover_fill_ids": sorted(cutover_ids),
                      "pending_nonhot_ordinary_fills": ordinary_custody,
-                     "copy_baseline_skipped_fill_ids": sorted((set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids)
+                     "copy_baseline_receipt_v": 1,  # completed-generation marker the reader requires
+                     "copy_baseline_skipped_fill_ids": sorted((set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids | baseline_promoted_ids)
                                                               - set(cutover_ids) - ordinary_custody_ids
                                                               - {CopyAccountIngestor.copy_fill_id(r) for r in retry_copy_fills}),
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
@@ -16037,7 +16042,7 @@ class LiveCopyCore:
                     state_update.update(self.dedupe.export())
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             with prof("copy_state_write"):
-                atomic_write_json(COPY_POLL_STATE_FILE, small, durable=bool(baseline_skipped_ids))
+                atomic_write_json(COPY_POLL_STATE_FILE, small, durable=bool(baseline_skipped_ids or baseline_promoted_ids))
             if not hot and baseline_just_set:  # existing mirror order for the first baseline only
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})

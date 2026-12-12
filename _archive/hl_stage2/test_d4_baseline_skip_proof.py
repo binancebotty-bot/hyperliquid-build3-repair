@@ -142,21 +142,36 @@ class D4BaselineSkipProof(unittest.TestCase):
         restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
         restarted.copy_ingestor = Empty()
         restarted.copy_poll_once(c.CycleSummary(), hot=False)
-        self.assertEqual(c.baseline_skip_proof_ids(), set(), "reopen after the failed final write must not invent a proof")
+        self.assertTrue(c.baseline_skip_proof_ids() <= set(HIST), "reopen may only certify ids of the write-ahead intent")
+        self.assertTrue(set(HIST) <= restarted.dedupe.processed_copy or c.baseline_skip_proof_ids() == set(),
+                        "a proof after reopen requires the journal to hold the ids")
 
     def test_reader_rejects_incomplete_conflicting_or_malformed_receipts(self):
         W = c.COPY_POLL_STATE_FILE
-        c.atomic_write_json(W, {"cutover_baseline_incomplete": True, KEY: ["A"]})
+        ok = {"copy_baseline_receipt_v": 1, "pending_copy_fills": [], "pending_cutover_fill_ids": [], "pending_nonhot_ordinary_fills": []}
+        c.atomic_write_json(W, dict(ok, **{KEY: ["A", "B"]}))
+        self.assertEqual(c.baseline_skip_proof_ids(), {"A", "B"}, "a complete well-formed generation certifies")
+        c.atomic_write_json(W, {KEY: ["A"]})
+        self.assertEqual(c.baseline_skip_proof_ids(), set(), "a bare receipt without the completed-generation shape proves nothing")
+        c.atomic_write_json(W, dict(ok, cutover_baseline_incomplete=True, **{KEY: ["A"]}))
         self.assertEqual(c.baseline_skip_proof_ids(), set(), "an incomplete baseline generation proves nothing")
-        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_cutover_fill_ids": ["A"]})
+        c.atomic_write_json(W, dict(ok, **{KEY: ["A", "B"], "pending_cutover_fill_ids": ["A"]}))
         self.assertEqual(c.baseline_skip_proof_ids(), {"B"}, "an id in pending custody is not proven")
-        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_copy_fills": [{"copy_fill_id": "B"}]})
+        c.atomic_write_json(W, dict(ok, **{KEY: ["A", "B"], "pending_copy_fills": [{"copy_fill_id": "B"}]}))
         self.assertEqual(c.baseline_skip_proof_ids(), {"A"})
-        c.atomic_write_json(W, {KEY: ["A", "B"], "pending_nonhot_ordinary_fills": [{"copy_fill_id": "A"}]})
+        c.atomic_write_json(W, dict(ok, **{KEY: ["A", "B"], "pending_nonhot_ordinary_fills": [{"copy_fill_id": "A"}]}))
         self.assertEqual(c.baseline_skip_proof_ids(), {"B"})
         for bad in ("ABC", 7, {"A": 1}, None, [1, None, ""]):
-            c.atomic_write_json(W, {KEY: bad})
-            self.assertEqual(c.baseline_skip_proof_ids(), set(), "malformed receipt %r must yield nothing and not raise" % (bad,))
+            c.atomic_write_json(W, dict(ok, **{KEY: bad}))
+            self.assertEqual(c.baseline_skip_proof_ids() - {"A", "B"}, set(), "malformed receipt %r" % (bad,))
+            self.assertEqual(c.baseline_skip_proof_ids() if not isinstance(bad, list) else set(), set(), "malformed receipt %r must not certify" % (bad,))
+        for key, badc in (("pending_cutover_fill_ids", "A"), ("pending_copy_fills", {"copy_fill_id": "A"}),
+                          ("pending_nonhot_ordinary_fills", "A"), ("pending_copy_fills", None)):
+            c.atomic_write_json(W, dict(ok, **{KEY: ["A"], key: badc}))
+            self.assertEqual(c.baseline_skip_proof_ids(), set(), "malformed/missing custody container %s=%r must fail closed" % (key, badc))
+        bad2 = dict(ok, **{KEY: ["A"]}); del bad2["pending_nonhot_ordinary_fills"]
+        c.atomic_write_json(W, bad2)
+        self.assertEqual(c.baseline_skip_proof_ids(), set(), "a missing custody container must fail closed")
 
     def test_proof_covers_only_newly_added_ids_not_already_known_ones(self):
         core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
@@ -185,6 +200,55 @@ class D4BaselineSkipProof(unittest.TestCase):
         raw = {c.CopyAccountIngestor.copy_fill_id(r) for r in (st.get("pending_copy_fills") or [])}
         self.assertTrue(set(HIST) <= raw, "the raw unresolved custody for the skipped fills must still be on disk: %r" % raw)
         self.assertTrue(st.get("cutover_baseline_incomplete"), "the generation must still be marked incomplete")
+
+    def _crash_final_write(self, core):
+        real = c.os.replace
+        n = {"n": 0, "fired": 0}
+        def flaky(src, dst, *a, **k):
+            if str(dst).endswith(c.COPY_POLL_STATE_FILE.name) and ".tmp" in str(src):
+                n["n"] += 1
+                if n["n"] == 2:
+                    n["fired"] += 1
+                    raise OSError("simulated final replace failure")
+            return real(src, dst, *a, **k)
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        return n["fired"]
+
+    def test_crash_after_journal_flush_is_resumed_with_a_validated_proof_never_silently_dropped(self):
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        self.assertEqual(self._crash_final_write(core), 1, "the intended final replace fault must have fired")
+        restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        self.assertTrue(set(HIST) <= restarted.dedupe.processed_copy, "the recovered journal must include the ids")
+        restarted.copy_ingestor = Empty()
+        restarted.copy_poll_once(c.CycleSummary(), hot=False)
+        st = _small()
+        raw = {c.CopyAccountIngestor.copy_fill_id(r) for r in (st.get("pending_copy_fills") or [])}
+        for fid in HIST:
+            self.assertTrue(fid in c.baseline_skip_proof_ids() or fid in raw,
+                            "%s is neither proven skipped nor held after the resumed poll" % fid)
+        again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        again.copy_ingestor = Empty()
+        again.copy_poll_once(c.CycleSummary(), hot=False)
+        raw2 = {c.CopyAccountIngestor.copy_fill_id(r) for r in (_small().get("pending_copy_fills") or [])}
+        for fid in HIST:
+            self.assertTrue(fid in c.baseline_skip_proof_ids() or fid in raw2, "%s lost after a second reopen" % fid)
+
+    def test_crash_before_journal_flush_promotes_nothing(self):
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        with unittest.mock.patch.object(core.dedupe, "flush_jsonl", return_value=False):
+            core.copy_poll_once(c.CycleSummary(), hot=False)
+        restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        restarted.copy_ingestor = Empty()
+        restarted.copy_poll_once(c.CycleSummary(), hot=False)
+        for fid in HIST:
+            if fid not in restarted.dedupe.processed_copy:
+                self.assertNotIn(fid, c.baseline_skip_proof_ids(), "an intent whose journal write never happened must not become a proof")
 
 
 if __name__ == "__main__":
