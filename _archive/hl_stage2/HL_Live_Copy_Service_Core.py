@@ -776,7 +776,7 @@ class TimedLock:
 LEADER_POLL_OVERLAP_MS = int(os.getenv("HL_LIVE_LEADER_POLL_OVERLAP_MS", "30000"))
 POLL_WINDOW_MS = int(os.getenv("HL_LIVE_POLL_WINDOW_MS", str(24 * 60 * 60 * 1000)))
 POLL_MAX_PAGES_PER_WALLET = int(os.getenv("HL_LIVE_POLL_MAX_PAGES_PER_WALLET", "40"))
-MAX_WALLETS = int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10"))
+MAX_WALLETS = max(0, min(10, int(os.getenv("HL_LIVE_WS_MAX_WALLETS", "10"))))
 POSITION_EPSILON = float(os.getenv("HL_LIVE_POSITION_EPSILON", "1e-9"))
 STALE_REPLAY_GRACE_MS = int(os.getenv("HL_LIVE_STALE_REPLAY_GRACE_MS", "5000"))
 
@@ -3868,7 +3868,7 @@ class ConfigManager:
 
     def stream_wallets(self) -> List[str]:
         """Wallets the leader stream follows: active ones first, so an OFF wallet never takes the
-        slot of a live one. More active wallets than slots is refused, never silently dropped.
+        slot of a live one. Active leaders beyond the slot count are polled over REST.
 
         With HL_LIVE_WS_RANK_CSV set the candidates are first ordered by 24 h fill volume, so the
         scarce WS slots go to the busiest leaders instead of to config-dict order (active-first
@@ -11730,7 +11730,13 @@ class WSManager:
         """The wallets to subscribe right now: the live provider if one was given, else the fixed list."""
         src = getattr(self, "_wallet_source", None)
         raw = src() if callable(src) else (src or [])
-        return list(raw)[:MAX_WALLETS]
+        requested = list(raw)
+        if len(requested) > MAX_WALLETS:
+            raise ValueError("MAX_WALLETS_EXCEEDED")
+        normalized = [normalise_wallet(w) for w in requested]
+        if not all(is_valid_wallet(w) for w in normalized) or len(set(normalized)) != len(normalized):
+            raise ValueError("INVALID_WS_WALLET_REQUEST")
+        return normalized
 
     def start(self) -> None:
         if not self.enabled or websocket is None or self._thread is not None:
@@ -11780,7 +11786,16 @@ class WSManager:
                 or now - self.__dict__.get("_last_resub_ms", 0) < every_ms):
             return
         app = self._app
-        missing = [w for w in self.wallets_now() if normalise_wallet(w) not in self._subscribed]
+        try:
+            requested = self.wallets_now()
+        except ValueError as exc:
+            self._last_socket_error = str(exc)
+            raise
+        on_socket = {normalise_wallet(w) for w in self.wallets}
+        if app is not None and {normalise_wallet(w) for w in requested} != on_socket:
+            app.close()  # reconnect before replacing the requested set
+            return
+        missing = [w for w in requested if normalise_wallet(w) not in self._subscribed]
         if app is None or not missing:
             self.__dict__["_resub_alerted"] = False
             return
@@ -11799,10 +11814,19 @@ class WSManager:
             self._socket_open = False
             try:
                 def on_open(ws: Any) -> None:
+                    if self._app is not ws:
+                        return
+                    try:
+                        requested = self.wallets_now()
+                    except ValueError as exc:
+                        self._last_socket_error = str(exc)
+                        log_error("ws_subscription_request", exc)
+                        ws.close()
+                        return
                     self._socket_open = True
                     self._socket_opened_at_ms = utc_now_ms()
                     self._subscribed = set()  # a fresh socket: any earlier subscription ack is void
-                    self.wallets = self.wallets_now()  # R0: subscribe the CURRENT enabled set
+                    self.wallets = requested  # R0: subscribe the CURRENT enabled set
                     for w in self.wallets:
                         self.last_msg_ms.setdefault(w, 0)
                     for wallet in self.wallets:
@@ -11813,13 +11837,18 @@ class WSManager:
                     self._last_subscribe_ms = utc_now_ms()
 
                 def on_message(_ws: Any, message: str) -> None:
-                    self._on_message(message)
+                    if self._app is _ws:
+                        self._on_message(message)
 
                 def on_error(_ws: Any, err: Any) -> None:
+                    if self._app is not _ws:
+                        return
                     self._last_socket_error = str(err)
                     self._socket_open = False
 
                 def on_close(_ws: Any, *_args: Any) -> None:
+                    if self._app is not _ws:
+                        return
                     self._socket_open = False
                     self._reconnect_count += 1
 
@@ -11860,7 +11889,8 @@ class WSManager:
                 _d = payload.get("data")
                 _sub = _d.get("subscription") if isinstance(_d, dict) else None
                 _acked = normalise_wallet((_sub or {}).get("user") or "") if isinstance(_sub, dict) else ""
-                if _acked:  # R0: a subscription HL accepted - proof the feed is actually live
+                if (self._socket_open and _acked and _sub.get("type") == "userFills"
+                        and _acked in {normalise_wallet(w) for w in self.wallets}):
                     self._subscribed.add(_acked)
                     self.last_msg_ms.setdefault(_acked, utc_now_ms())
                 return
@@ -15999,13 +16029,17 @@ class LiveCopyCore:
     def poll_wallets(self) -> List[str]:
         """Leaders the REST backstop reads this cycle. Default (HL_LIVE_POLL_ALL_ACTIVE, on) is every
         active leader whether or not it holds one of the MAX_WALLETS WS slots, so no leader fill is
-        lost when the feed follows only the busiest wallets. Set to 0 to poll only self.wallets.
+        lost when the feed follows only the busiest wallets. Set to 0 to retain the selected
+        wallets plus any active REST-only overflow.
         This never widens what is copied: LEADER_POLL_OVERLAP_MS plus the per-wallet cursor and the
         _already_handled dedupe make a fill seen by both the feed and the poll run exactly once, and
         leader_poll_interval_sec() already relaxes the cadence when every leader is feed-acked."""
-        return ([w for w in self.cfg.active_wallets() if self.cfg.wallet_mode(w) != "OFF"]
-                if bval(os.getenv("HL_LIVE_POLL_ALL_ACTIVE"), True)
-                else list(self.wallets))
+        active = [w for w in self.cfg.active_wallets() if self.cfg.wallet_mode(w) != "OFF"]
+        if bval(os.getenv("HL_LIVE_POLL_ALL_ACTIVE"), True):
+            return active
+        selected = list(self.wallets)
+        selected_set = set(selected)
+        return selected + [w for w in active if w not in selected_set]
 
     def run_cycle(self, use_source_csv: bool = True, poll_live: bool = False, poll_copy: bool = False, reconcile_exchange: bool = False) -> CycleSummary:
         # HOT_CONFIG_RELOAD_WINAGENT: reload live_config/wallet_gate each cycle so UI/control changes affect a running core.
@@ -16085,9 +16119,6 @@ class LiveCopyCore:
                     _prev_counts = _prev_integrity.get("counts") or {}
                     if int(fnum(_prev_counts.get("filled_without_live_fill_beyond_grace"), 0)) > 0:
                         _block = "UNRECONCILED_FILLED_SENDS"
-            # Gate 4: more active wallets than the leader stream can follow (refused, never dropped)
-            if not _block and not set(self.cfg.active_wallets()) <= set(self.cfg.stream_wallets()):
-                _block = "TOO_MANY_ACTIVE_WALLETS"
             # Gate 5: Global Controls daily loss limit (rolling 24 h follower PnL; unreadable fails closed)
             if not _block:
                 _block = self._daily_loss_block()
@@ -18351,10 +18382,6 @@ def main() -> None:
             raise SystemExit(f"SENDER_KEY_NOT_VALID_ON_FOLLOWER_NETWORK: {_key['detail']}")
         if _key["ok"] is None:
             print(f"WARNING: {_key['detail']}; a rejection on the first order will stop all sending", file=sys.stderr)
-        _active = ConfigManager().active_wallets()
-        if len(_active) > MAX_WALLETS:
-            raise SystemExit(f"TOO_MANY_ACTIVE_WALLETS: {len(_active)} wallets are LIVE/CLO but the leader stream "
-                             f"follows at most {MAX_WALLETS}; set the extra wallets to OFF")
         source_path = Path(args.source_file) if args.source_file else None
         core = LiveCopyCore(source_csv=source_path or RAW_LEADER_FILLS_CSV)
         core.async_dispatch = bool(args.loop)  # loop mode: sends never hold up the polls and the ledger

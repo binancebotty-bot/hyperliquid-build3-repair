@@ -1086,11 +1086,6 @@ def _live_config_error(error: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"ok": False, "error": error}, status_code=status_code)
 
 
-def _enforce_live_copy_cap(config: Dict[str, Any]) -> None:
-    if _active_live_copy_wallet_count(config) > 10:
-        raise ValueError("MAX_WALLETS_EXCEEDED")
-
-
 _SENDER_ALIAS_MAX_LEN = 32
 
 
@@ -3478,9 +3473,10 @@ def _build_live_wallet_rows(
     wallets = live_config.get("wallets", {})
     if not isinstance(wallets, dict):
         wallets = {}
-    health_wallets = ws_health.get("wallets", {}) if isinstance(ws_health.get("wallets"), dict) else {}
+    has_wallet_health = isinstance(ws_health.get("wallets"), dict)
+    health_wallets = ws_health["wallets"] if has_wallet_health else {}
     exposure_by_coin = manual_summary.get("exposure_by_coin", {}) if isinstance(manual_summary.get("exposure_by_coin"), dict) else {}
-    # Detect shared HOT10 WS health from ws_summary (per-wallet rows absent under shared socket)
+    # Shared socket health cannot establish wallet-level subscription.
     _ws_summary = ws_health.get("ws_summary", {}) if isinstance(ws_health.get("ws_summary"), dict) else {}
     _shared_ws_ok = (
         str(_ws_summary.get("ws_status", "")).upper() == "WS_OK"
@@ -3538,15 +3534,26 @@ def _build_live_wallet_rows(
         perf = (live_leader_performance or {}).get(w, {})
 
         # Per-wallet manual ledger: open sleeves + exposure
-        _w_sleeves = _by_wallet_pos.get(wallet) or _by_wallet_pos.get(w) or {}
+        _w_sleeves = _by_wallet_pos[w] if w in _by_wallet_pos else _by_wallet_pos.get(wallet)
+        _wallet_flat = isinstance(_by_wallet_pos.get(w), dict)
         _w_open_coins: List[str] = []
         _w_exposure = 0.0
         for _coin_k, _pos_v in (_w_sleeves.items() if isinstance(_w_sleeves, dict) else []):
-            _sz_v = float((_pos_v or {}).get("signed_size", 0) or 0)
+            try:
+                _size = _pos_v.get("signed_size") if isinstance(_pos_v, dict) else None
+                _sz_v = float(_size) if not isinstance(_size, bool) else float("nan")
+                if not math.isfinite(_sz_v):
+                    raise ValueError("invalid sleeve size")
+            except (TypeError, ValueError, OverflowError):
+                _wallet_flat = False
+                continue
             if abs(_sz_v) <= 1e-12:
                 continue
+            _wallet_flat = False
             _w_open_coins.append(str(_coin_k).upper())
-            _w_exposure += abs(_sz_v) * float((_pos_v or {}).get("avg_entry_px", 0) or 0)
+            _w_exposure += abs(_sz_v) * fnum(_pos_v.get("avg_entry_px"))
+        if retired and _wallet_flat:
+            continue
         _w_filled_count = _filled_cnt_by_wallet.get(w, 0)
         _w_last_fill: Dict[str, Any] = _last_lf_by_wallet.get(w, {})
 
@@ -3578,23 +3585,26 @@ def _build_live_wallet_rows(
         effective_wallet_action = "COPYING" if mode == "LIVE" and service_eligible else ("CLOSE_ONLY" if mode == "CLO" and service_eligible else "WALLET_OFF")
 
         # Connection: OFF wallets get "copy disabled"; LIVE/CLO use real ws health.
+        ws_selected = service_eligible and mode in {"LIVE", "CLO"} and not _engine_polls and in_health_file
+        socket_opened_ms = inum(_ws_summary.get("socket_opened_at_ms"))
+        ws_confirmed = (ws_selected and bool(_ws_summary.get("socket_open"))
+                        and bool(_ws_summary.get("thread_alive")) and socket_opened_ms > 0
+                        and inum(wh.get("last_message_ms")) > socket_opened_ms)
         if mode == "OFF" or not service_eligible:
             conn_status = "COPY DISABLED"
             conn_detail = service_reason if service_reason != "MODE_OFF" else ""
-        elif _engine_polls:
+        elif _engine_polls or (has_wallet_health and not in_health_file):
             conn_status = "POLLING"
             conn_detail = "engine polls this leader (normal)"
         elif not in_health_file:
-            # Shared HOT10 socket: per-wallet rows absent but socket is OK
-            if _shared_ws_ok and mode in {"LIVE", "CLO"}:
-                conn_status = "SHARED_WS_OK"
-                conn_detail = "HOT10 shared socket active"
-            else:
-                conn_status = "NO WS HEALTH"
-                conn_detail = "service not reporting this wallet"
+            conn_status = "NO WS HEALTH"
+            conn_detail = "service not reporting this wallet"
         else:
             raw_status = str(wh.get("current_status") or wh.get("effective_status") or wh.get("status") or "UNKNOWN").upper()
-            if _shared_ws_ok and mode in {"LIVE", "CLO"} and raw_status in {"UNKNOWN", ""}:
+            if not ws_confirmed and raw_status in {"UNKNOWN", "", "WS_OK", "SHARED_WS_OK"}:
+                conn_status = "WS SELECTED"
+                conn_detail = "no wallet feed evidence on this socket yet"
+            elif _shared_ws_ok and ws_confirmed and raw_status in {"UNKNOWN", ""}:
                 conn_status = "SHARED_WS_OK"
                 conn_detail = "HOT10 shared socket active"
             elif raw_status in {"OFFLINE", "DISCONNECTED", "CLOSED"}:
@@ -3638,7 +3648,7 @@ def _build_live_wallet_rows(
             "rejected_count": _reject_cnt_by_wallet.get(w, perf.get("exchange_rejected_count", 0)),
             "last_send": _last_send_by_wallet.get(w, {}),
             "last_terminal_state": _last_terminal_by_wallet.get(w, ""),
-            "ws_subscription": "SUBSCRIBED" if (in_health_file or (_shared_ws_ok and mode in {"LIVE", "CLO"})) else "NOT_SUBSCRIBED",
+            "ws_subscription": "SUBSCRIBED" if ws_confirmed else ("SELECTED" if ws_selected else "NOT_SUBSCRIBED"),
             "exits_count": perf.get("exits_count", 0),
             "exchange_rejected_count": perf.get("exchange_rejected_count", 0),
             "local_blocked_count": perf.get("local_blocked_count", 0),
@@ -8659,7 +8669,6 @@ async def add_live_config_wallet(req: Request):
             prior, _normalise_live_wallet_payload(body, existing), _wallet_now_ms())
         repair_live_config_consistency(config)
         _enforce_sender_alias_uniqueness(config)
-        _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
     except ValueError as exc:
@@ -8690,7 +8699,6 @@ async def set_live_config_wallet(req: Request):
             raise ValueError("WALLET_NOT_FOUND")
         repair_live_config_consistency(config)
         _enforce_sender_alias_uniqueness(config)
-        _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
     except ValueError as exc:
@@ -8748,7 +8756,6 @@ async def set_live_config_mode(req: Request):
         wallets[wallet] = _stamp_enable_transition(
             prior, _normalise_live_wallet_payload({"mode": mode, "enabled": mode != "OFF"}, existing), _wallet_now_ms())
         repair_live_config_consistency(config)
-        _enforce_live_copy_cap(config)
         _save_live_copy_config(config)
         return JSONResponse(_live_copy_config_response(config))
     except ValueError as exc:
