@@ -15860,8 +15860,11 @@ class LiveCopyCore:
         # Recovered dedupe membership is NOT proof of a committed baseline skip (it may be visible bytes of a failed fsync): never promote it.
         baseline_promoted_ids: set = set()
         _pcf = copy_state.get("pending_copy_fills")
+        _intent_ids = {i for i in (copy_state.get("copy_baseline_skip_intent_ids") or []) if isinstance(i, str)} if isinstance(copy_state.get("copy_baseline_skip_intent_ids"), list) else set()
         _prior_inc_rows = ([dict(r, _baseline_unproven=True) for r in _pcf if isinstance(r, dict)
-                            and (copy_state.get("cutover_baseline_incomplete") or r.get("_baseline_unproven"))]
+                            and (r.get("_baseline_unproven")
+                                 or (copy_state.get("cutover_baseline_incomplete")
+                                     and (CopyAccountIngestor.copy_fill_id(r) in _intent_ids or CopyAccountIngestor.copy_fill_id(r) in self.dedupe.processed_copy)))]
                            if isinstance(_pcf, list) else [])  # unproven raws stay held until a validated receipt or an explicit decision
         self._d4_held_ids = {CopyAccountIngestor.copy_fill_id(r) for r in _prior_inc_rows}  # explicit hold: never re-baselined or replayed here
         cutover_pending_rows: List[Dict[str, Any]] = []
