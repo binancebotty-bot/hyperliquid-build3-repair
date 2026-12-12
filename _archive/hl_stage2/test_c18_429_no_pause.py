@@ -83,7 +83,7 @@ class LaterEntryAfter429(unittest.TestCase):
 class RecoveryMidFreshness(unittest.TestCase):
     def run_recovery_case(self, *, age=6000, cooldown=0, refresh=None, lifecycle="ENTRY",
                           paced_delay=None, direct_close=False, cache_ttl=2.0, mid_max_age=5.0,
-                          mode_after_wait="ON"):
+                          mode_after_wait="ON", postwire_429=False):
         gw = object.__new__(core.SenderGateway)
         now = [20_000]
         gw._exchange_rate_limit_cooldown_until_ms = now[0] + cooldown if cooldown else 0
@@ -96,7 +96,8 @@ class RecoveryMidFreshness(unittest.TestCase):
         gw._already_resting_block = mock.Mock(return_value=None)
         if paced_delay is None:
             gw._place_order = mock.Mock(return_value={})
-        gw._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))
+        if paced_delay is None:
+            gw._parse_hl_response = mock.Mock(return_value=(True, "ORDER_FILLED", "1", ""))
         modes = ["ON"]
         gw.cfg = SimpleNamespace(send_mode_now=lambda: modes[0])
         gw.ledger = None
@@ -108,7 +109,11 @@ class RecoveryMidFreshness(unittest.TestCase):
             now[0] += paced_delay or 0
             modes[0] = mode_after_wait
         gw._reserve_exchange_order_slot = mock.Mock(side_effect=reserve)
-        exchange = SimpleNamespace(order=mock.Mock(return_value={}))
+        exchange = SimpleNamespace(order=mock.Mock(return_value={
+            "status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": "1"}}]}}
+        }))
+        if postwire_429:
+            exchange.order.side_effect = RuntimeError("ClientError(429): Too Many Requests [synthetic post-wire]")
         gw.fixture_order = exchange.order
         fill = SimpleNamespace(timestamp_ms=10_000, leader_wallet="wallet", leader_fill_id="fill", coin="BTC", price=10.0)
         intent = SimpleNamespace(notes=f"lifecycle={lifecycle}", reason=lifecycle, wallet_position_before=0,
@@ -118,6 +123,25 @@ class RecoveryMidFreshness(unittest.TestCase):
         timing = {}
         gw.fixture_timing = timing
         observations = []
+        if postwire_429:
+            # Exercise the real parent caller, not a direct recovery invocation.
+            gw.cfg.marketable_bps = lambda: 0.0
+            gw.cfg.max_close_adverse_diff_pct = gw.cfg.min_notional = gw.cfg.max_order_notional = lambda: 0.0
+            gw.cfg.global_controls = {}
+            gw._resolve_coin = mock.Mock(return_value={
+                "ok": True, "sdk_coin": "BTC", "sz_decimals": 4, "price_max_decimals": 2,
+                "perp_dexs": None, "sdk_order_compatible": True, "min_order_value_usd": 0.0, "min_size": 0.0,
+            })
+            gw._symbol_reject_circuit_active = mock.Mock(return_value=False)
+            gw._floor_wire_size = mock.Mock(side_effect=lambda size, _dec: size)
+            gw._merge_pending_close = mock.Mock(side_effect=lambda _i, size, *_a: (size, 0.0))
+            gw._exit_min_notional_uplift = mock.Mock(side_effect=lambda _i, size, *_a: size)
+            gw._get_exchange_client = mock.Mock(return_value=exchange)
+            gw._exchange_client_has_symbol = mock.Mock(return_value=True)
+            gw._validate_final_wire_order = mock.Mock(return_value=(True, {}))
+            gw._ensure_margin_mode = mock.Mock(return_value=None)
+            gw._pending_close_settle_sent = mock.Mock()
+            gw._entry_add_rate_limit_recovery = mock.Mock(wraps=gw._entry_add_rate_limit_recovery)
 
         def fake_sleep(seconds):
             observations.append("sleep")
@@ -137,7 +161,15 @@ class RecoveryMidFreshness(unittest.TestCase):
                 mock.patch.object(core, "requests", SimpleNamespace(post=fake_post)), \
                 mock.patch.object(core, "_sdk_cloid", side_effect=lambda value: value), \
                 mock.patch.object(core, "_exchange_accepts_cloid", return_value=True):
-            if direct_close:
+            if postwire_429:
+                with mock.patch.dict(os.environ, {
+                        "HL_LIVE_HL_PRIVATE_KEY": "synthetic-placeholder-not-a-key",
+                        "HL_LIVE_MISSED_ENTRY_RULE": "0"}), \
+                        mock.patch.object(core, "follower_mid_snapshot", return_value=(10.0, (19999, 24999))), \
+                        mock.patch.object(core, "HLAccount", object), mock.patch.object(core, "HLExchange", object), \
+                        mock.patch.object(core, "log_error"):
+                    result = gw._send_real(intent, timing)
+            elif direct_close:
                 result = gw._place_order(exchange, "BTC", False, 1.0, 10.0, "Ioc", True,
                                          timing, "close_test_started_ms", cloid=core.generate_cloid(intent.intent_id),
                                          lifecycle="EXIT", intent=intent)
@@ -197,6 +229,91 @@ class RecoveryMidFreshness(unittest.TestCase):
         self.assertTrue(result[0])
         gw.fixture_order.assert_called_once()
         gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+
+    def assert_recovery_attempt(self, gw, terminal_status):
+        rows = [call.args[0] for call in gw.audit.append_send_attempt.call_args_list]
+        self.assertEqual([row["status"] for row in rows], ["pending_send", terminal_status])
+        cloid = core.generate_cloid("intent:add-recovery:1.0:10.0:Ioc")
+        attempt_id = core.stable_hash(["attempt", "intent", cloid])
+        for row in rows:
+            self.assertEqual(row["intent_id"], "intent")
+            self.assertEqual(row["leader_fill_id"], "fill")
+            self.assertEqual(row["attempt_id"], attempt_id)
+            self.assertEqual(row["cloid"], cloid)
+            self.assertEqual(row["side"], "BUY")
+            self.assertEqual(row["limit_price"], 10.0)
+            self.assertEqual(row["copy_size"], 1.0)
+        self.assertEqual(rows[0]["order_type"], "PHYSICAL_IOC")
+        self.assertEqual(rows[0]["exchange_order_id"], "")
+        self.assertEqual(rows[0]["exchange_call_started_ms"], "")
+        return rows[-1], cloid
+
+    def test_accepted_recovery_mid_allows_one_retry_after_5001ms_pacing(self):
+        gw, result, seen = self.run_recovery_case(age=6000, refresh=9.0, paced_delay=5001)
+        self.assertEqual(seen, ["fetch"])
+        self.assertTrue(result[0])
+        self.assertEqual(result[1], "ORDER_FILLED")
+        self.assertEqual(str(result[2]["oid"]), "1")
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+        terminal, cloid = self.assert_recovery_attempt(gw, "ORDER_FILLED")
+        gw.fixture_order.assert_called_once_with("BTC", True, 1.0, 10.0,
+                                                {"limit": {"tif": "Ioc"}}, reduce_only=False, cloid=cloid)
+        self.assertEqual(str(terminal["exchange_order_id"]), "1")
+        self.assertEqual(terminal["created_at_ms"], 25001)
+        self.assertEqual(terminal["exchange_call_started_ms"], 25001)
+        self.assertEqual(terminal["exchange_call_finished_ms"], 25001)
+        self.assertTrue(gw.fixture_timing["_terminal_row_written"])
+
+    def test_recovery_clock_rollback_still_refuses_before_wire(self):
+        gw, result, seen = self.run_recovery_case(age=6000, refresh=9.0, paced_delay=-1)
+        self.assertEqual(seen, ["fetch"])
+        self.assertIsNone(result)
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+        gw.fixture_order.assert_not_called()
+        self.assertFalse(gw.fixture_timing["_physical_order_called"])
+        terminal, _ = self.assert_recovery_attempt(gw, "SEND_NOT_ATTEMPTED_STALE_RECOVERY_MID")
+        self.assertEqual(terminal["exchange_order_id"], "")
+        self.assertEqual(terminal["exchange_call_started_ms"], "")
+        self.assertEqual(terminal["exchange_call_finished_ms"], "")
+        self.assertIn("fetched_ms=20000; wire_ms=19999; valid_through_ms=25000", terminal["error"])
+        row = gw.audit.append_reconciliation.call_args
+        self.assertEqual(row.args, ("ENTRY_ADD_RATE_LIMIT_RECOVERY", "NO_ACCURATE_MID_NO_SEND"))
+        self.assertFalse(row.kwargs["engine_can_send"])
+
+    def test_postwire_429_never_enters_recovery_or_sends_again(self):
+        gw, result, seen = self.run_recovery_case(age=0, paced_delay=0, postwire_429=True)
+        self.assertFalse(result[0])
+        self.assertEqual(result[1], "EXCHANGE_ERROR")
+        self.assertEqual(result[2]["reject_category"], "RATE_LIMIT_OR_TIMEOUT")
+        marker = "ClientError(429): Too Many Requests [synthetic post-wire]"
+        self.assertIn(marker, result[2]["error"])
+        self.assertTrue(result[2]["exchange_called"])
+        self.assertTrue(result[2]["timing"]["_physical_order_called"])
+        self.assertNotIn("exchange_call_finished_ms", result[2]["timing"])
+        self.assertEqual(seen, [])
+        gw._entry_add_rate_limit_recovery.assert_not_called()
+        gw._reserve_exchange_order_slot.assert_called_once_with(paced=True)
+        cloid = core.generate_cloid("intent")
+        gw.fixture_order.assert_called_once_with("BTC", True, 1.0, 10.0,
+                                                {"limit": {"tif": "Ioc"}}, reduce_only=False, cloid=cloid)
+        rows = [call.args[0] for call in gw.audit.append_send_attempt.call_args_list]
+        self.assertEqual([row["status"] for row in rows], ["pending_send", "ORDER_UNKNOWN"])
+        for row in rows:
+            self.assertEqual(row["intent_id"], "intent")
+            self.assertEqual(row["leader_fill_id"], "fill")
+            self.assertEqual(row["attempt_id"], core.generate_attempt_id("intent"))
+            self.assertEqual(row["cloid"], cloid)
+            self.assertEqual(row["side"], "BUY")
+            self.assertEqual(row["limit_price"], 10.0)
+            self.assertEqual(row["copy_size"], 1.0)
+            self.assertEqual(row["reduce_only_sent"], "False")
+            self.assertEqual(row["exchange_order_id"], "")
+            self.assertEqual(row["exchange_call_finished_ms"], "")
+        self.assertEqual(rows[0]["order_type"], "REAL_IOC")
+        self.assertIn("tif=Ioc", rows[0]["notes"])
+        self.assertEqual(rows[0]["exchange_call_started_ms"], "")
+        self.assertEqual(rows[-1]["exchange_call_started_ms"], 20000)
+        self.assertIn(marker, rows[-1]["error"])
 
     def test_lower_mid_max_age_is_honored_even_at_higher_cache_ttl(self):
         gw, result, seen = self.run_recovery_case(age=2001, cache_ttl=10, mid_max_age=2)
