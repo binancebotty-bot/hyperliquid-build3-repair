@@ -53,6 +53,13 @@ c.HLExchange = _SDKExchange
 c.follower_mid = lambda coin: 100.0
 
 
+def _fixed_mid_snapshot(coin):
+    fetched_ms = c.utc_now_ms()
+    return c.follower_mid(coin), (fetched_ms, fetched_ms + int(c.fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000))
+
+c.follower_mid_snapshot = _fixed_mid_snapshot
+
+
 def world(corrupt=True, send_mode="ON"):
     if corrupt:
         c.LIVE_CONFIG_FILE.write_text("{broken", encoding="utf-8")

@@ -252,32 +252,28 @@ def main() -> None:
     cm = c.ConfigManager()
     stream = cm.stream_wallets()
     check("W1_OFF_WALLETS_NEVER_TAKE_A_LIVE_SLOT", len(stream) == 10 and set(cm.active_wallets()) <= set(stream), str(len(stream)))
-    run_dir = Path(tempfile.mkdtemp(prefix="w2_"))
-    c.atomic_write_json(run_dir / "live_config.json", {"auto_send_enabled": False, "wallets": wallets(11)})
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HL_")}
-    env.update({"HL_LIVE_AUDIT_DIR": str(run_dir), "HL_LIVE_ENV_FILE": str(run_dir / "none.env"),
-                "HL_LIVE_CONFIG_FILE": str(run_dir / "live_config.json")})
-    # test-only: the child gets a temp machine-wide lock path so the live engine lock is never touched
-    child = ("import sys, tempfile; from pathlib import Path; sys.argv=['HL_Live_Copy_Service_Core.py','--once']; "
-             "import HL_Live_Copy_Service_Core as c; "
-             "c._global_instance_lock_path = lambda: Path(tempfile.mkdtemp(prefix='gl_')) / 'engine-global.lock'; c.main()")
-    r = subprocess.run([sys.executable, "-c", child], cwd=str(HERE), env=env,
-                       capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
-    w2_ok = r.returncode != 0 and "TOO_MANY_ACTIVE_WALLETS" in r.stderr
-    if not w2_ok and "INSTANCE_ALREADY_RUNNING_GLOBAL" in r.stderr:
-        # The machine-wide single-engine lock is held by a live engine: this check cannot run until it is stopped.
-        # Reported as ENV_BLOCKED, not PASS or FAIL, and not counted in the total.
-        ENV_BLOCKED.append("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START")
-        print("RESULT::W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START_ENV_BLOCKED | machine-wide engine lock held by a live engine; stop it to run this check")
-    else:
-        check("W2_ELEVEN_ACTIVE_WALLETS_REFUSED_AT_START", w2_ok, r.stderr[-300:])
-    config(all_wallets=wallets(11))
+    config(all_wallets=wallets(11, n_off=2))
+    cm = c.ConfigManager()
+    active = set(cm.active_wallets())
+    stream = cm.stream_wallets()
+    core_for_selection = c.LiveCopyCore.__new__(c.LiveCopyCore)
+    core_for_selection.cfg = cm
+    previous_poll_all_active = os.environ.get("HL_LIVE_POLL_ALL_ACTIVE")
+    os.environ["HL_LIVE_POLL_ALL_ACTIVE"] = "1"
+    try:
+        rest = set(core_for_selection.poll_wallets())
+    finally:
+        if previous_poll_all_active is None:
+            os.environ.pop("HL_LIVE_POLL_ALL_ACTIVE", None)
+        else:
+            os.environ["HL_LIVE_POLL_ALL_ACTIVE"] = previous_poll_all_active
+    check("W2_WS_STREAM_CAPS_AT_TEN",
+          len(active) == 11 and len(stream) == 10 and len(set(stream)) == 10 and set(stream) <= active,
+          f"active={len(active)} stream={len(stream)}")
+    check("W3_ACTIVE_EXTRAS_REMAIN_ON_REST",
+          rest == active and len(rest) == 11 and bool(active - set(stream)),
+          f"active={len(active)} rest={len(rest)}")
     core = c.LiveCopyCore(source_csv=tmp / "none.csv")
-    core.run_cycle(use_source_csv=False)
-    # TRIAGE 12-08: both gates block entries. BUILDER_DEX_LIST_UNAVAILABLE (fail-closed, 12-07 ruling) is checked first, so
-    # the reason can differ from TOO_MANY_ACTIVE_WALLETS. The behaviour is blocking entries; accept either reason.
-    check("W3_RELOAD_OVER_LIMIT_BLOCKS_ENTRIES", core._entry_sends_blocked_reason in {"TOO_MANY_ACTIVE_WALLETS", "BUILDER_DEX_LIST_UNAVAILABLE"},
-          core._entry_sends_blocked_reason)
     config(gc={"max_daily_loss_usd": 50}, all_wallets=wallets(1))
     pnl["rows"] = [[0, "0"], [1, "-60"]]
     core._daily_pnl = None

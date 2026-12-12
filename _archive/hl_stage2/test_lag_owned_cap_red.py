@@ -175,6 +175,51 @@ class LagOwnedCapTests(unittest.TestCase):
         finally:
             core.LIVE_FILLS_CSV = saved
 
+    def test_unreadable_existing_fills_file_never_clears_owed(self):
+        intent = make_exit_intent(1.0)
+        wallet, coin = intent.fill.leader_wallet, intent.fill.coin
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fills_path = root / "live_fills.csv"
+            fills_path.write_text(",".join(core.LIVE_FILL_FIELDS) + "\n",
+                                  encoding="utf-8")
+            self.assertTrue(fills_path.is_file())
+
+            owed_path = root / "owed.json"
+            owed = core.OwedCloseQueue(owed_path)
+            self.assertTrue(owed.add(wallet, coin, "SELL", 1.0,
+                                     intent.intent_id, core.utc_now_ms(),
+                                     held=True))
+            ledger = core.ManualLedger(root / "ledger.json")
+            audit = Mock()
+            exchange_net = Mock(return_value=0.0)
+            send_if_allowed = Mock()
+            g = SimpleNamespace(ledger=ledger, owed=owed, audit=audit,
+                                _fresh_exchange_net=exchange_net,
+                                send_if_allowed=send_if_allowed)
+
+            open_hits = []
+            original_open = Path.open
+
+            def fail_target_open(path, mode="r", *args, **kwargs):
+                if Path(path) == fills_path and mode == "rb":
+                    open_hits.append((Path(path), mode))
+                    raise OSError("simulated live_fills read failure")
+                return original_open(path, mode, *args, **kwargs)
+
+            with patch.object(core, "LIVE_FILLS_CSV", fills_path), \
+                    patch.object(Path, "open", new=fail_target_open):
+                self.assertIsNone(
+                    core.SenderGateway._fill_proven_owned_strict(g, intent)
+                )
+                core.SenderGateway._owed_stuck_check(g)
+
+            self.assertEqual(open_hits, [(fills_path, "rb"), (fills_path, "rb")])
+            self.assertIsNotNone(core.OwedCloseQueue(owed_path).get(wallet, coin))
+            audit.append_reconciliation.assert_not_called()
+            exchange_net.assert_not_called()
+            send_if_allowed.assert_not_called()
+
     def _stub(self):
         return SimpleNamespace(
             _sleeve_now=lambda _intent: 0.0,
