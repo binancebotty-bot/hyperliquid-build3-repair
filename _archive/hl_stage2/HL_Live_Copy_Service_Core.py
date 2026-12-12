@@ -1325,14 +1325,14 @@ def read_leader_poll_cursors(state: Any) -> Dict[str, int]:
 
 def persist_leader_poll_cursors(state_path: Path, cursor_updates: Dict[str, int], active_wallets: Iterable[str],
                                 poll_status: str, now_ms: int) -> None:
-    """Save the leader poll cursors (active wallets only) and the poll status, under the runtime state lock."""
+    """Save the leader poll cursors (every wallet seen; a wallet leaving the roster keeps its cursor) and the poll status, under the runtime state lock."""
     with RUNTIME_STATE_LOCK:
         _cs = load_json(state_path, {})
         if not isinstance(_cs, dict):
             _cs = {}
         _active = {str(w).lower() for w in active_wallets}
         _ec = _cs.get("last_leader_poll_cursor_ms")
-        _ec = {str(w).lower(): v for w, v in _ec.items() if str(w).lower() in _active} if isinstance(_ec, dict) else {}
+        _ec = {str(w).lower(): v for w, v in _ec.items()} if isinstance(_ec, dict) else {}  # L8: keep absent wallets' cursors
         if cursor_updates:
             _ec.update(cursor_updates)
         _cs["last_leader_poll_cursor_ms"] = _ec
