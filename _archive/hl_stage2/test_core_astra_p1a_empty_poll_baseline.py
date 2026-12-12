@@ -114,10 +114,15 @@ class AstraP1aRestartMatcher(unittest.TestCase):
                           wallet_mode="ON", copy_mode="fixed", decision="SEND_ALLOWED", reason="test", sleeve_id="s", position_id="p",
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
+        c.AuditLogWriter().append_send_attempt({"created_at_ms": now, "attempt_id": "attempt-astra-p1a-restart",
+                                                "intent_id": intent.intent_id, "leader_fill_id": leader.leader_fill_id,
+                                                "leader_wallet": W, "coin": "ETH", "side": "BUY", "copy_size": "0.01",
+                                                "sleeve_id": "s", "status": "SENT_ACCEPTED", "exchange_order_id": "555001",
+                                                "terminal_state": "ACCEPTED"})
 
         restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart: state from disk
         restarted.intents_by_id = {intent.intent_id: intent}
-        restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50)
+        restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid="555001")
         restarted.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertIn("astra-p1a-own-restart-1", restarted.matcher.matched_copy_fill_ids, "first own fill after restart must match")
         rows = _live_fill_rows_for("astra-p1a-own-restart-1")
@@ -131,7 +136,7 @@ class AstraP1aRestartMatcher(unittest.TestCase):
 
         again = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # second restart replays the same exchange fill
         again.intents_by_id = {intent.intent_id: intent}
-        again.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50)
+        again.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-restart-1", now + 50, oid="555001")
         again.copy_poll_once(c.CycleSummary(), hot=False)
         self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-restart-1")), 1, "replay after a second restart must not book it again")
 
@@ -261,6 +266,11 @@ class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
                           position_direction_before="", wallet_position_before=0.0, coin_net_before=0.0,
                           reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=now)
 
+        c.AuditLogWriter().append_send_attempt({"created_at_ms": now, "attempt_id": "attempt-astra-p1a-retry",
+                                                "intent_id": intent.intent_id, "leader_fill_id": leader.leader_fill_id,
+                                                "leader_wallet": W, "coin": "ETH", "side": "BUY", "copy_size": "0.01",
+                                                "sleeve_id": "s", "status": "SENT_ACCEPTED", "exchange_order_id": "555002",
+                                                "terminal_state": "ACCEPTED"})
         with mock.patch.object(c, "atomic_write_json", side_effect=flaky_write):
             core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
             core.copy_ingestor = EmptyPoll()
@@ -278,12 +288,12 @@ class AstraP1aFailedWriteRetryRestart(unittest.TestCase):
             self.assertTrue(persisted.get("copy_account_baseline_set"), "after the retry the baseline must be durable on disk")
 
             core.intents_by_id = {intent.intent_id: intent}  # the first own fill arrives after the retry
-            core.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50)
+            core.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid="555002")
             core.copy_poll_once(c.CycleSummary(), hot=False)
 
             restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)  # restart after the retry
             restarted.intents_by_id = {intent.intent_id: intent}
-            restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50)
+            restarted.copy_ingestor = _OwnFillAfterRestart("astra-p1a-own-retry-1", now + 50, oid="555002")
             restarted.copy_poll_once(c.CycleSummary(), hot=False)
 
         self.assertEqual(len(_live_fill_rows_for("astra-p1a-own-retry-1")), 1, "the first own fill is booked exactly once across failed write, retry and restart")
