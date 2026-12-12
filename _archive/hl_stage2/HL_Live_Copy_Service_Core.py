@@ -15729,6 +15729,8 @@ class LiveCopyCore:
                     pending_nonhot_ordinary_fills=list(staged.values())))
             booked = 0
             for fid, raw in list(staged.items()):
+                if fid in getattr(self, "_d4_held_ids", ()):
+                    continue  # D4 explicit hold: no booking path may act on it
                 owner = owners.get(fid)
                 oid = self._positive_cutover_oid(CopyFillMatcher._copy_fill_oid(raw))
                 if self.ledger.has_applied_copy_fill(fid):
@@ -15771,6 +15773,14 @@ class LiveCopyCore:
             atomic_write_json(COPY_POLL_STATE_FILE, retry_custody)
             self._cutover_retry_custody = None
             copy_state = retry_custody
+        _pcf = copy_state.get("pending_copy_fills")
+        _intent_ids = {i for i in (copy_state.get("copy_baseline_skip_intent_ids") or []) if isinstance(i, str)} if isinstance(copy_state.get("copy_baseline_skip_intent_ids"), list) else set()
+        _prior_inc_rows = ([dict(r, _baseline_unproven=True) for r in _pcf if isinstance(r, dict)
+                            and (r.get("_baseline_unproven")
+                                 or (copy_state.get("cutover_baseline_incomplete")
+                                     and (CopyAccountIngestor.copy_fill_id(r) in _intent_ids or CopyAccountIngestor.copy_fill_id(r) in self.dedupe.processed_copy)))]
+                           if isinstance(_pcf, list) else [])  # unproven raws stay held until a validated receipt or an explicit decision
+        self._d4_held_ids = {CopyAccountIngestor.copy_fill_id(r) for r in _prior_inc_rows}  # explicit hold: never re-baselined or replayed here
         needs_baseline = not self.dedupe.copy_account_baseline_set or bool(copy_state.get("cutover_baseline_incomplete"))
         last_poll_ms = copy_cursor_ms()
         sweep = (not hot) or time.monotonic() - self._last_copy_sweep >= COPY_POLL_SWEEP_SEC
@@ -15778,6 +15788,7 @@ class LiveCopyCore:
         poll_end_ms = utc_now_ms()
         copy_fills, copy_status = self.copy_ingestor.poll_copy_account_fills(USER_WALLET, start_ms, poll_end_ms,
                                                                              report_partial=True)
+        copy_fills = [raw for raw in copy_fills if not isinstance(raw, dict) or CopyAccountIngestor.copy_fill_id(raw) not in self._d4_held_ids]
         fetched_copy_fills = copy_fills
         ordinary_custody = copy_state.get("pending_nonhot_ordinary_fills", [])
         ordinary_custody = [raw for raw in ordinary_custody if isinstance(raw, dict)] if isinstance(ordinary_custody, list) else []
@@ -15859,14 +15870,6 @@ class LiveCopyCore:
         prior_receipt_ids = {i for i in _pr if isinstance(i, str)} if isinstance(_pr, list) and copy_state.get("copy_baseline_receipt_v") == 1 else set()
         # Recovered dedupe membership is NOT proof of a committed baseline skip (it may be visible bytes of a failed fsync): never promote it.
         baseline_promoted_ids: set = set()
-        _pcf = copy_state.get("pending_copy_fills")
-        _intent_ids = {i for i in (copy_state.get("copy_baseline_skip_intent_ids") or []) if isinstance(i, str)} if isinstance(copy_state.get("copy_baseline_skip_intent_ids"), list) else set()
-        _prior_inc_rows = ([dict(r, _baseline_unproven=True) for r in _pcf if isinstance(r, dict)
-                            and (r.get("_baseline_unproven")
-                                 or (copy_state.get("cutover_baseline_incomplete")
-                                     and (CopyAccountIngestor.copy_fill_id(r) in _intent_ids or CopyAccountIngestor.copy_fill_id(r) in self.dedupe.processed_copy)))]
-                           if isinstance(_pcf, list) else [])  # unproven raws stay held until a validated receipt or an explicit decision
-        self._d4_held_ids = {CopyAccountIngestor.copy_fill_id(r) for r in _prior_inc_rows}  # explicit hold: never re-baselined or replayed here
         cutover_pending_rows: List[Dict[str, Any]] = []
         if copy_status == "COPY_ACCOUNT_POLLED" and not partial_unbaselined:
             is_baseline = needs_baseline

@@ -407,6 +407,30 @@ class D4BaselineSkipProof(unittest.TestCase):
                 self.assertIn(fid, self._held_ids(), "%s lost" % fid)
             self.assertFalse(set(HIST) & again.dedupe.processed_copy, "held raws must not be silently re-baselined or replayed")
 
+    def test_held_raw_never_reaches_any_matcher_even_with_exact_owner_evidence_while_ordinary_control_does(self):
+        held = _raw("d4-held-0", 0)
+        ctrl = _raw("d4-ctrl-0", 1)
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"pending_copy_fills": [dict(held, _baseline_unproven=True)], "pending_cutover_fill_ids": [],
+                                                     "pending_nonhot_ordinary_fills": [], "last_copy_poll_ms": c.utc_now_ms() - 60000})
+        class Offer:
+            def poll_copy_account_fills(self_, user_wallet, start_ms, end_ms=None, **_k):
+                return [dict(held), dict(ctrl, timestamp_ms=c.utc_now_ms() - 1000, time=c.utc_now_ms() - 1000)], "COPY_ACCOUNT_POLLED"
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.dedupe.copy_account_baseline_set = True
+        core.copy_ingestor = Offer()
+        seen = []
+        def rec_a(raw, *a, **k):
+            seen.append(c.CopyAccountIngestor.copy_fill_id(raw)); return True
+        def rec_b(raw, owner, oid, *a, **k):
+            seen.append(c.CopyAccountIngestor.copy_fill_id(raw)); return True
+        with unittest.mock.patch.object(core.matcher, "match_and_apply", rec_a), \
+             unittest.mock.patch.object(core.matcher, "match_cutover_and_apply", rec_b), \
+             unittest.mock.patch.object(core, "_cutover_send_owner", lambda raw, rows: {"owner": "synthetic-exact"}):
+            for hot in (False, True, False):
+                core.copy_poll_once(c.CycleSummary(), hot=hot)
+        self.assertNotIn("d4-held-0", seen, "the held raw reached a booking path with exact owner evidence: %r" % seen)
+        self.assertIn("d4-ctrl-0", seen, "positive control: an ordinary fill with the same evidence must still be booked")
+
 
 if __name__ == "__main__":
     unittest.main()
