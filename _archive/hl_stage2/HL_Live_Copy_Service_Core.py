@@ -1323,7 +1323,10 @@ def rewind_leader_poll_cursor(state_path: Path, wallet: str, ts_ms: int) -> bool
         _ec = _cs.get("last_leader_poll_cursor_ms") if isinstance(_cs, dict) else None
         if not isinstance(_ec, dict) or wallet not in _ec:
             return False
-        if int(fnum(_ec.get(wallet), 0)) <= int(ts_ms):
+        _raw = _ec.get(wallet)
+        if isinstance(_raw, bool) or not (isinstance(_raw, (int, float)) or (isinstance(_raw, str) and _raw.strip().lstrip("-").isdigit())):
+            return False  # a present but malformed cursor is not a verified one
+        if int(fnum(_raw, 0)) <= int(ts_ms):
             return True
         _ec[wallet] = int(ts_ms)
         atomic_write_json(state_path, _cs, durable=True)
@@ -5135,6 +5138,8 @@ class _ReconGuard:
 
 # a "waiting" or stale-deferral row is never proof a leader fill was decided (the poll must still decide it)
 NON_TERMINAL_STATE_PREFIXES = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAPSHOT")
+# strict proof of a decision: a merge LINK row only says another order carries the fill, never that the head was decided
+STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO_HEAD_COPY", "LEADER_FILL_MERGED")
 
 
 class AuditLogWriter:
@@ -5185,20 +5190,21 @@ class AuditLogWriter:
         """Has this process written any send-attempt or reconciliation row for the leader fill id (the final-row invariant)."""
         return str(fid or "").strip() in self.__dict__.get("_rowed", ())
 
-    def has_durable_fill_row(self, fid: Any) -> bool:
+    def has_durable_fill_row(self, fid: Any, strict: bool = False) -> bool:
         """Has any durable send-attempt or reconciliation row been written for this leader fill id?"""
         fid = str(fid or "").strip()
         if not fid:
             return False
         with _DURABLE_FILL_CACHE_LOCK:
-            caches = [self._durable_fill_ids(path, fields) for path, fields in (
+            caches = [self._durable_fill_ids(path, fields, strict) for path, fields in (
                 (SEND_ATTEMPTS_CSV, SEND_ATTEMPT_FIELDS),
                 (RECONCILIATION_CSV, RECONCILIATION_FIELDS),
             )]
             return any(fid in fill_ids for fill_ids in caches)
 
-    def _durable_fill_ids(self, path: Path, fields: List[str]) -> set:
-        key = str(path)
+    def _durable_fill_ids(self, path: Path, fields: List[str], strict: bool = False) -> set:
+        key = str(path) + ("#strict" if strict else "")
+        excl = STRICT_NON_TERMINAL_STATE_PREFIXES if strict else NON_TERMINAL_STATE_PREFIXES
         size = path.stat().st_size if path.exists() else 0
         cached = _DURABLE_FILL_CACHE.get(key)
         if cached is None or size < cached["size"]:
@@ -5207,7 +5213,7 @@ class AuditLogWriter:
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
-                if row_fid and state and not state.startswith(NON_TERMINAL_STATE_PREFIXES):
+                if row_fid and state and not state.startswith(excl):
                     fill_ids.add(row_fid)
             cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids}
         elif size > cached["size"]:
@@ -5224,7 +5230,7 @@ class AuditLogWriter:
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
-                if row_fid and state and not state.startswith(NON_TERMINAL_STATE_PREFIXES):
+                if row_fid and state and not state.startswith(excl):
                     cached["ids"].add(row_fid)
             cached["size"] = size
         return cached["ids"]
@@ -13828,12 +13834,17 @@ class LiveCopyCore:
             floor = min([floor, *held]) if floor else min(held)
         stale = self.__dict__.get("_stale_floor")
         if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
-            # released only when EVERY member (head and merged siblings) has a durable decision row, not on head admission
-            done = [k for k, (_w, _t, _ids) in list(stale.items()) if all(self.audit.has_durable_fill_row(i) for i in _ids)]
+            # released only when the HEAD has typed terminal proof and every sibling has its own terminal row or a merge link to that head
+            def _decided(_ids, _head):
+                _h = self.audit.has_durable_fill_row(_head, strict=True)
+                return _h and all(self.audit.has_durable_fill_row(i, strict=True)
+                                  or (i != _head and self.audit.has_durable_fill_row(i)) for i in _ids)
+            done = [(k, v) for k, v in list(stale.items()) if _decided(v[2], v[3])]
             with self._queued_lock:
-                for k in done:
-                    stale.pop(k, None)
-            sts = [t for (pw, t, _ids) in list(stale.values()) if pw == w and t > 0]
+                for k, v in done:
+                    if stale.get(k) == v:  # revalidate: a re-registered entry for the same key is not released by an old verdict
+                        stale.pop(k, None)
+            sts = [v[1] for v in list(stale.values()) if v[0] == w and v[1] > 0]
             if sts:
                 floor = min([floor, *sts]) if floor else min(sts)
         return min(int(proposed_ms), floor) if floor and proposed_ms else int(proposed_ms)
@@ -13850,18 +13861,11 @@ class LiveCopyCore:
         ids |= {str((m or {}).get("leader_fill_id")) for m in (getattr(fill, "enable_members", ()) or ()) if (m or {}).get("leader_fill_id")}
         w = str(fill.leader_wallet).lower()
         with self._queued_lock:
-            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (w, ts, tuple(sorted(ids)))
-            _low = self.__dict__.setdefault("_stale_rewound", {})
-            if ts >= _low.get(w, ts + 1):
-                return
+            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
         try:
-            _ok = rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
+            rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
         except Exception as _re:
-            log_error("stale_cursor_rewind", _re)
-            _ok = False
-        if _ok:  # remembered only after the cursor is verified on disk; a failed write is retried on the next stale fill
-            with self._queued_lock:
-                self.__dict__.setdefault("_stale_rewound", {})[w] = min(ts, self.__dict__["_stale_rewound"].get(w, ts))
+            log_error("stale_cursor_rewind", _re)  # not remembered: the next stale fill re-checks the SAVED cursor and retries
 
     def hot_backlog(self) -> int:
         return sum(q.qsize() for q in self._hot_queues) + sum(q.qsize() for q in getattr(self, "_prio_queues", []))

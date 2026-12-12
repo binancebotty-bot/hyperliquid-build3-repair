@@ -25,7 +25,7 @@ def _engine():
     e = SimpleNamespace(_deferred_lock=threading.RLock(), _queued_lock=threading.RLock(), _idem_lock=threading.Lock(),
                         _pending_ts={}, _deferred={}, _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()),
                         durable=set())
-    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, _e=e: str(i) in _e.durable)
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: str(i) in _e.durable)
     e._guard_key = lambda f: "%s:%s" % (f.leader_wallet, f.leader_fill_id)
     for n in ("leader_cursor_next", "_hold_cursor_for_stale", "_process_leader_fill_stale_hold"):
         if hasattr(core.LiveCopyCore, n):
@@ -120,6 +120,62 @@ def test_failed_rewind_is_retried_not_memoized():
         assert json.loads(good.read_text())["last_leader_poll_cursor_ms"][W] == T_FILL, "memoized a rewind that never happened"
     finally:
         core.CORE_RUNTIME_STATE_FILE = old
+
+
+def test_merged_link_rows_are_not_terminal_proof_until_the_head_is_terminal():
+    d = Path(tempfile.mkdtemp(prefix="stale_mrg_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        a.append_reconciliation("FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", leader_wallet=W, leader_fill_id="m1", action="COPIED_WITH_MERGED_ORDER")
+        a.append_reconciliation("MERGED_FILL", "MERGED_INTO_HEAD_COPY", leader_wallet=W, leader_fill_id="m2", terminal_state="MERGED_INTO_HEAD_COPY")
+        assert not a.has_durable_fill_row("m1", strict=True) and not a.has_durable_fill_row("m2", strict=True), "a merge link counted as terminal"
+        assert a.has_durable_fill_row("m1"), "the non-strict meaning must be unchanged"
+        a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="head9", terminal_state="CATCHUP_NET_ZERO")
+        assert a.has_durable_fill_row("head9", strict=True)
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
+def test_siblings_release_only_with_a_terminal_head():
+    e = _engine()
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: (str(i) in _e.durable) if not strict else (str(i) in _e.strict))
+    e.strict = set()
+    head = SimpleNamespace(leader_wallet=W, leader_fill_id="h8", timestamp_ms=T_FILL + 600_000, raw={"merged_fill_ids": ["s8"]},
+                           enable_members=({"leader_fill_id": "h8", "timestamp_ms": T_FILL}, {"leader_fill_id": "s8", "timestamp_ms": T_FILL + 600_000}))
+    _hold(e, head)
+    e.durable.update({"h8", "s8"})  # link rows only
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "link rows must not release"
+    e.strict.add("s8")
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "sibling terminal but head not: hold"
+    e.strict.add("h8")
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL + 9_000_000
+
+
+def test_a_later_distinct_stale_batch_is_rewound_after_the_cursor_advanced():
+    import json
+    state = Path(tempfile.mkdtemp(prefix="stale_adv_")) / "s.json"
+    state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: T_FILL + 9_000_000}}))
+    old = core.CORE_RUNTIME_STATE_FILE
+    core.CORE_RUNTIME_STATE_FILE = state
+    try:
+        e = _engine()
+        _hold(e, SimpleNamespace(leader_wallet=W, leader_fill_id="b1", timestamp_ms=T_FILL))
+        state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: T_FILL + 9_000_000}}))  # cursor moved on after b1 was handled
+        _hold(e, SimpleNamespace(leader_wallet=W, leader_fill_id="b2", timestamp_ms=T_FILL + 2_000_000))
+        assert json.loads(state.read_text())["last_leader_poll_cursor_ms"][W] <= T_FILL + 2_000_000, "later stale batch skipped its rewind"
+    finally:
+        core.CORE_RUNTIME_STATE_FILE = old
+
+
+def test_a_malformed_saved_cursor_is_not_verified():
+    import json
+    state = Path(tempfile.mkdtemp(prefix="stale_mal_")) / "s.json"
+    state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: "garbage"}}))
+    assert core.rewind_leader_poll_cursor(state, W, T_FILL) is False, "a malformed cursor was treated as verified zero"
 
 
 def _hold(e, f):
