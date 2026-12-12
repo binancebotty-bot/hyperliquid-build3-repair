@@ -23,7 +23,9 @@ T_FILL = 1_000_000
 
 def _engine():
     e = SimpleNamespace(_deferred_lock=threading.RLock(), _queued_lock=threading.RLock(), _idem_lock=threading.Lock(),
-                        _pending_ts={}, _deferred={}, _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()))
+                        _pending_ts={}, _deferred={}, _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()),
+                        durable=set())
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, _e=e: str(i) in _e.durable)
     e._guard_key = lambda f: "%s:%s" % (f.leader_wallet, f.leader_fill_id)
     for n in ("leader_cursor_next", "_hold_cursor_for_stale", "_process_leader_fill_stale_hold"):
         if hasattr(core.LiveCopyCore, n):
@@ -43,6 +45,40 @@ def test_merged_head_floor_is_its_earliest_sibling_not_the_head_time():
     assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "siblings older than the head time would be skipped"
 
 
+def test_floor_is_released_only_when_every_sibling_has_a_durable_row():
+    e = _engine()
+    head = SimpleNamespace(leader_wallet=W, leader_fill_id="h6", timestamp_ms=T_FILL + 600_000, raw={"merged_fill_ids": ["s6a", "s6b"]},
+                           enable_members=({"leader_fill_id": "h6", "timestamp_ms": T_FILL}, {"leader_fill_id": "s6a", "timestamp_ms": T_FILL + 1},
+                                           {"leader_fill_id": "s6b", "timestamp_ms": T_FILL + 600_000}))
+    _hold(e, head)
+    e.durable.add("h6"); e.dedupe.processed.update({"h6", "s6a", "s6b"}); e._idem_accepted.update({e._guard_key(head)})
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "head admitted/processed but siblings undecided: floor must hold"
+    e.durable.update({"s6a"})
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "one sibling still undecided"
+    e.durable.update({"s6b"})
+    assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL + 9_000_000
+
+
+def test_persisted_cursor_is_rewound_durably_before_a_restart():
+    import json
+    state = Path(tempfile.mkdtemp(prefix="stale_state_")) / "core_state.json"
+    state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: T_FILL + 9_000_000, "0x" + "11" * 20: 77}}))
+    old = core.CORE_RUNTIME_STATE_FILE
+    core.CORE_RUNTIME_STATE_FILE = state
+    try:
+        e = _engine()
+        head = SimpleNamespace(leader_wallet=W, leader_fill_id="head-4", timestamp_ms=T_FILL + 600_000,
+                               enable_members=({"timestamp_ms": T_FILL}, {"timestamp_ms": T_FILL + 600_000}))
+        _hold(e, head)
+        saved = json.loads(state.read_text())["last_leader_poll_cursor_ms"]  # a fresh process reads exactly this
+        assert saved[W] == T_FILL, "persisted cursor still beyond the undecided stale batch: %r" % saved
+        assert saved["0x" + "11" * 20] == 77, "another leader's cursor must be untouched"
+        _hold(e, _fill("head-5"))  # a later stale fill at/after the floor must not move the cursor again
+        assert json.loads(state.read_text())["last_leader_poll_cursor_ms"][W] == T_FILL
+    finally:
+        core.CORE_RUNTIME_STATE_FILE = old
+
+
 def _hold(e, f):
     core.LiveCopyCore._hold_cursor_for_stale(e, f)
 
@@ -51,7 +87,7 @@ def test_cursor_stays_at_stale_deferred_fill_until_handled():
     e, f = _engine(), _fill("head-1")
     _hold(e, f)
     assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 3_600_000) == T_FILL, "cursor passed an undecided stale fill"
-    e._idem_accepted.add(e._guard_key(f))  # the poll re-read it and decided it
+    e.durable.add("head-1")  # the poll re-read it and wrote its decision row
     assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 3_600_000) == T_FILL + 3_600_000, "floor must release once handled"
 
 
@@ -60,7 +96,7 @@ def test_floor_is_per_wallet_and_released_by_dedupe_processed():
     _hold(e, f)
     other = "0x" + "11" * 20
     assert core.LiveCopyCore.leader_cursor_next(e, other, 5_000_000) == 5_000_000, "another leader's cursor must not be held"
-    e.dedupe.processed.add("head-2")
+    e.durable.add("head-2")
     assert core.LiveCopyCore.leader_cursor_next(e, W, 5_000_000) == 5_000_000
 
 

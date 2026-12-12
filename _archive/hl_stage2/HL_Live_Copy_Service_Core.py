@@ -1315,6 +1315,18 @@ def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms
     return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
 
 
+def rewind_leader_poll_cursor(state_path: Path, wallet: str, ts_ms: int) -> bool:
+    """Move a wallet's SAVED cursor back to ts_ms when it is beyond it (never forward). True if it wrote."""
+    with RUNTIME_STATE_LOCK:
+        _cs = load_json(state_path, {})
+        _ec = _cs.get("last_leader_poll_cursor_ms") if isinstance(_cs, dict) else None
+        if not isinstance(_ec, dict) or int(fnum(_ec.get(wallet), 0)) <= int(ts_ms):
+            return False
+        _ec[wallet] = int(ts_ms)
+        atomic_write_json(state_path, _cs, durable=True)
+        return True
+
+
 def read_leader_poll_cursors(state: Any) -> Dict[str, int]:
     """Per-wallet leader poll cursors from the runtime state. They are saved, so they survive a restart."""
     raw = state.get("last_leader_poll_cursor_ms") if isinstance(state, dict) else None
@@ -13809,12 +13821,12 @@ class LiveCopyCore:
             floor = min([floor, *held]) if floor else min(held)
         stale = self.__dict__.get("_stale_floor")
         if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
-            with self._idem_lock:
-                done = [k for k, (_w, _t, _fid) in list(stale.items()) if k in self._idem_accepted or _fid in self.dedupe.processed]
+            # released only when EVERY member (head and merged siblings) has a durable decision row, not on head admission
+            done = [k for k, (_w, _t, _ids) in list(stale.items()) if all(self.audit.has_durable_fill_row(i) for i in _ids)]
             with self._queued_lock:
                 for k in done:
                     stale.pop(k, None)
-            sts = [t for (pw, t, _fid) in list(stale.values()) if pw == w and t > 0]
+            sts = [t for (pw, t, _ids) in list(stale.values()) if pw == w and t > 0]
             if sts:
                 floor = min([floor, *sts]) if floor else min(sts)
         return min(int(proposed_ms), floor) if floor and proposed_ms else int(proposed_ms)
@@ -13827,8 +13839,16 @@ class LiveCopyCore:
         if not times:
             return
         ts = min(times)
+        ids = {str(fill.leader_fill_id)} | {str(i) for i in ((getattr(fill, "raw", None) or {}).get("merged_fill_ids") or []) if i}
+        ids |= {str((m or {}).get("leader_fill_id")) for m in (getattr(fill, "enable_members", ()) or ()) if (m or {}).get("leader_fill_id")}
+        w = str(fill.leader_wallet).lower()
         with self._queued_lock:
-            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (str(fill.leader_wallet).lower(), ts, str(fill.leader_fill_id))
+            self.__dict__.setdefault("_stale_floor", {})[self._guard_key(fill)] = (w, ts, tuple(sorted(ids)))
+            _low = self.__dict__.setdefault("_stale_rewound", {})
+            if ts >= _low.get(w, ts + 1):
+                return
+            _low[w] = ts
+        rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
 
     def hot_backlog(self) -> int:
         return sum(q.qsize() for q in self._hot_queues) + sum(q.qsize() for q in getattr(self, "_prio_queues", []))
@@ -16420,12 +16440,13 @@ class LiveCopyCore:
                 # Persist the cursor only after this cycle's fills are queued or handled.
                 # Recheck after dispatch: this cycle's WS and poll fills were not in _pending_ts when
                 # the proposed cursor was first calculated above.
-                for _w, _cursor in list(_cursor_updates.items()):
-                    _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
-                try:
-                    persist_leader_poll_cursors(CORE_RUNTIME_STATE_FILE, _cursor_updates, self.poll_wallets(), poll_status, now)
-                except Exception as _ce:
-                    log_error("leader_poll_cursor", _ce)
+                with RUNTIME_STATE_LOCK:  # compute and save as one step: a stale floor registered between them cannot be overwritten
+                    for _w, _cursor in list(_cursor_updates.items()):
+                        _cursor_updates[_w] = self.leader_cursor_next(_w, _cursor)
+                    try:
+                        persist_leader_poll_cursors(CORE_RUNTIME_STATE_FILE, _cursor_updates, self.poll_wallets(), poll_status, now)
+                    except Exception as _ce:
+                        log_error("leader_poll_cursor", _ce)
                 summary.poll_loop_status = poll_status
             summary.send_backlog = self.hot_backlog()
             if poll_copy:
