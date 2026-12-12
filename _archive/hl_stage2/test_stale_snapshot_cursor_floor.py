@@ -25,7 +25,7 @@ def _engine():
     e = SimpleNamespace(_deferred_lock=threading.RLock(), _queued_lock=threading.RLock(), _idem_lock=threading.Lock(),
                         _pending_ts={}, _deferred={}, _idem_accepted=set(), dedupe=SimpleNamespace(processed=set()),
                         durable=set())
-    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: str(i) in _e.durable)
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: str(i) in _e.durable, merge_link_heads=lambda i, w: set())
     e._guard_key = lambda f: "%s:%s" % (f.leader_wallet, f.leader_fill_id)
     for n in ("leader_cursor_next", "_hold_cursor_for_stale", "_process_leader_fill_stale_hold"):
         if hasattr(core.LiveCopyCore, n):
@@ -142,7 +142,8 @@ def test_merged_link_rows_are_not_terminal_proof_until_the_head_is_terminal():
 
 def test_siblings_release_only_with_a_terminal_head():
     e = _engine()
-    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: (str(i) in _e.durable) if not strict else (str(i) in _e.strict))
+    e.audit = SimpleNamespace(has_durable_fill_row=lambda i, strict=False, _e=e: (str(i) in _e.durable) if not strict else (str(i) in _e.strict),
+                           merge_link_heads=lambda i, w: {"h8"} if str(i) == "s8" else set())
     e.strict = set()
     head = SimpleNamespace(leader_wallet=W, leader_fill_id="h8", timestamp_ms=T_FILL + 600_000, raw={"merged_fill_ids": ["s8"]},
                            enable_members=({"leader_fill_id": "h8", "timestamp_ms": T_FILL}, {"leader_fill_id": "s8", "timestamp_ms": T_FILL + 600_000}))
@@ -176,6 +177,47 @@ def test_a_malformed_saved_cursor_is_not_verified():
     state = Path(tempfile.mkdtemp(prefix="stale_mal_")) / "s.json"
     state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: "garbage"}}))
     assert core.rewind_leader_poll_cursor(state, W, T_FILL) is False, "a malformed cursor was treated as verified zero"
+
+
+def test_a_link_to_a_different_head_does_not_release_this_head():
+    d = Path(tempfile.mkdtemp(prefix="stale_lnk_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        a.append_reconciliation("FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", leader_wallet=W, leader_fill_id="s8",
+                                notes="merged with leader fill h9 into one copy order (intent i9)")
+        a.append_reconciliation("MERGED_FILL", "MERGED_INTO_HEAD_COPY", leader_wallet=W, leader_fill_id="s7", terminal_state="MERGED_INTO_HEAD_COPY",
+                                notes="merged_into=h8; head_outcome=DEDUPED; carried by the head fill's one copy order")
+        assert a.merge_link_heads("s8", W) == {"h9"}, a.merge_link_heads("s8", W)
+        assert a.merge_link_heads("s7", W) == {"h8"}
+        assert a.merge_link_heads("s7", "0x" + "22" * 20) == set(), "another wallet's link must not count"
+        e = _engine()
+        e.audit = a
+        head = SimpleNamespace(leader_wallet=W, leader_fill_id="h8", timestamp_ms=T_FILL + 600_000, raw={"merged_fill_ids": ["s8"]},
+                               enable_members=({"leader_fill_id": "h8", "timestamp_ms": T_FILL}, {"leader_fill_id": "s8", "timestamp_ms": T_FILL + 1}))
+        _hold(e, head)
+        a.append_reconciliation("SEND_TERMINAL", "CATCHUP_NET_ZERO", leader_wallet=W, leader_fill_id="h8", terminal_state="CATCHUP_NET_ZERO")
+        assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL, "s8 is linked to h9, not h8: must hold"
+        a.append_reconciliation("FILL_MERGED", "LEADER_FILL_MERGED_INTO_ORDER", leader_wallet=W, leader_fill_id="s8",
+                                notes="merged with leader fill h8 into one copy order (intent i8)")
+        assert core.LiveCopyCore.leader_cursor_next(e, W, T_FILL + 9_000_000) == T_FILL + 9_000_000, "exact link to the terminal head releases"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
+def test_only_a_canonical_finite_nonnegative_integer_cursor_is_verified():
+    import json
+    for bad in ("garbage", True, None, float("nan"), float("inf"), 1.5, -5, "--1", "-1", "1e9", [], {}):
+        state = Path(tempfile.mkdtemp(prefix="stale_cur_")) / "s.json"
+        state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: bad}}, allow_nan=True))
+        assert core.rewind_leader_poll_cursor(state, W, T_FILL) is False, "accepted a non-canonical cursor %r" % (bad,)
+    state = Path(tempfile.mkdtemp(prefix="stale_cur_")) / "s.json"
+    for good, expect in ((T_FILL - 1, True), (str(T_FILL), True), (float(T_FILL), True)):
+        state.write_text(json.dumps({"last_leader_poll_cursor_ms": {W: good}}))
+        assert core.rewind_leader_poll_cursor(state, W, T_FILL) is expect, good
 
 
 def _hold(e, f):

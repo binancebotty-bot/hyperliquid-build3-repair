@@ -1315,6 +1315,19 @@ def leader_poll_start_ms(cursor_ms: int, now_ms: int, overlap_ms: int, window_ms
     return max(0, int(now_ms) - int(window_ms) - int(first_overlap_ms))
 
 
+def canonical_cursor_ms(raw: Any) -> Optional[int]:
+    """A saved cursor is a finite, non-negative, whole number of ms (int, integral float or digit string); anything else is None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) and raw >= 0 and raw == int(raw) else None
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw.strip()):
+        return int(raw.strip())
+    return None
+
+
 def rewind_leader_poll_cursor(state_path: Path, wallet: str, ts_ms: int) -> bool:
     """Move a wallet's SAVED cursor back to ts_ms when it is beyond it (never forward). True only when the saved cursor is
     VERIFIED at or before ts_ms (already there, or the durable write just succeeded); False when it could not be verified."""
@@ -1323,10 +1336,10 @@ def rewind_leader_poll_cursor(state_path: Path, wallet: str, ts_ms: int) -> bool
         _ec = _cs.get("last_leader_poll_cursor_ms") if isinstance(_cs, dict) else None
         if not isinstance(_ec, dict) or wallet not in _ec:
             return False
-        _raw = _ec.get(wallet)
-        if isinstance(_raw, bool) or not (isinstance(_raw, (int, float)) or (isinstance(_raw, str) and _raw.strip().lstrip("-").isdigit())):
-            return False  # a present but malformed cursor is not a verified one
-        if int(fnum(_raw, 0)) <= int(ts_ms):
+        _cur = canonical_cursor_ms(_ec.get(wallet))
+        if _cur is None:
+            return False  # a present but non-canonical cursor is not a verified one
+        if _cur <= int(ts_ms):
             return True
         _ec[wallet] = int(ts_ms)
         atomic_write_json(state_path, _cs, durable=True)
@@ -5142,6 +5155,19 @@ NON_TERMINAL_STATE_PREFIXES = ("FILL_PENDING", "REPLAY_DEFERRED", "STALE_WS_SNAP
 STRICT_NON_TERMINAL_STATE_PREFIXES = NON_TERMINAL_STATE_PREFIXES + ("MERGED_INTO_HEAD_COPY", "LEADER_FILL_MERGED")
 
 
+_LINK_NOTE_RE = re.compile(r"(?:merged_into=|merged with leader fill )([^\s;]+)")
+
+
+def _collect_link(links: Dict[Any, set], row: Dict[str, Any], state: str) -> None:
+    """A merge-link row names the head that carries the fill in its notes; remember (wallet, sibling) -> heads."""
+    if not str(state).startswith(("MERGED_INTO_HEAD_COPY", "LEADER_FILL_MERGED")):
+        return
+    m = _LINK_NOTE_RE.search(str(row.get("notes") or ""))
+    sib = str(row.get("leader_fill_id") or "").strip()
+    if m and sib:
+        links.setdefault((str(row.get("leader_wallet") or "").lower(), sib), set()).add(m.group(1))
+
+
 class AuditLogWriter:
     def append_order_intent(self, intent: Intent) -> None:
         append_csv(ORDER_INTENTS_CSV, ORDER_INTENT_FIELDS, {
@@ -5202,6 +5228,13 @@ class AuditLogWriter:
             )]
             return any(fid in fill_ids for fill_ids in caches)
 
+    def merge_link_heads(self, fid: Any, wallet: Any) -> set:
+        """The head fill ids this leader's merge-link rows say carry fid (exact wallet + sibling id)."""
+        with _DURABLE_FILL_CACHE_LOCK:
+            self._durable_fill_ids(RECONCILIATION_CSV, RECONCILIATION_FIELDS, True)
+            links = (_DURABLE_FILL_CACHE.get(str(RECONCILIATION_CSV) + "#strict") or {}).get("links") or {}
+            return set(links.get((str(wallet).lower(), str(fid or "").strip()), ()))
+
     def _durable_fill_ids(self, path: Path, fields: List[str], strict: bool = False) -> set:
         key = str(path) + ("#strict" if strict else "")
         excl = STRICT_NON_TERMINAL_STATE_PREFIXES if strict else NON_TERMINAL_STATE_PREFIXES
@@ -5210,12 +5243,15 @@ class AuditLogWriter:
         if cached is None or size < cached["size"]:
             rows = read_csv_rows(path)
             fill_ids = set()
+            links: Dict[Any, set] = {}
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
+                if strict and row_fid:
+                    _collect_link(links, row, state)
                 if row_fid and state and not state.startswith(excl):
                     fill_ids.add(row_fid)
-            cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids}
+            cached = _DURABLE_FILL_CACHE[key] = {"size": size, "ids": fill_ids, "links": links}
         elif size > cached["size"]:
             with _lock_for(path):
                 with path.open("rb") as f:
@@ -5230,6 +5266,8 @@ class AuditLogWriter:
             for row in rows:
                 row_fid = str(row.get("leader_fill_id") or "").strip()
                 state = str(row.get("terminal_state") or row.get("status") or "")
+                if strict and row_fid:
+                    _collect_link(cached.setdefault("links", {}), row, state)
                 if row_fid and state and not state.startswith(excl):
                     cached["ids"].add(row_fid)
             cached["size"] = size
@@ -13835,11 +13873,11 @@ class LiveCopyCore:
         stale = self.__dict__.get("_stale_floor")
         if stale:  # a stale snapshot copy deferred to this poll: the poll can re-read it only while the cursor stays before it
             # released only when the HEAD has typed terminal proof and every sibling has its own terminal row or a merge link to that head
-            def _decided(_ids, _head):
+            def _decided(_w, _ids, _head):
                 _h = self.audit.has_durable_fill_row(_head, strict=True)
                 return _h and all(self.audit.has_durable_fill_row(i, strict=True)
-                                  or (i != _head and self.audit.has_durable_fill_row(i)) for i in _ids)
-            done = [(k, v) for k, v in list(stale.items()) if _decided(v[2], v[3])]
+                                  or (i != _head and _head in self.audit.merge_link_heads(i, _w)) for i in _ids)
+            done = [(k, v) for k, v in list(stale.items()) if _decided(v[0], v[2], v[3])]
             with self._queued_lock:
                 for k, v in done:
                     if stale.get(k) == v:  # revalidate: a re-registered entry for the same key is not released by an old verdict
