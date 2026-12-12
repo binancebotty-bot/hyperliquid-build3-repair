@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import HL_Live_Copy_Service_Core as core
@@ -116,9 +117,41 @@ class LagOwnedCapTests(unittest.TestCase):
             core.SenderGateway._fill_proven_owned_strict, core.SenderGateway._fill_proven_owned = saved
 
     def test_confirmed_zero_ownership_clears_flat_sleeve_owed_after_check(self):
-        cleared = []
-        self._run_lag_plan(0.0, cleared)
-        self.assertEqual(cleared, [("leader", "PNUT")])
+        intent = make_exit_intent(1.0)
+        wallet, coin = intent.fill.leader_wallet, intent.fill.coin
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fills_path = root / "live_fills.csv"
+            owed_path = root / "owed.json"
+            ledger = core.ManualLedger(root / "ledger.json")
+            owed = core.OwedCloseQueue(owed_path)
+            self.assertTrue(owed.add(wallet, coin, "SELL", 1.0, intent.intent_id,
+                                     core.utc_now_ms(), held=True))
+            with fills_path.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=core.LIVE_FILL_FIELDS)
+                writer.writeheader()
+                for side in ("BUY", "SELL"):
+                    writer.writerow({"leader_wallet": wallet, "coin": coin,
+                                     "side": side, "fill_size": "1.0"})
+            audit = Mock()
+            exchange_net = Mock(return_value=0.0)
+            g = SimpleNamespace(ledger=ledger, owed=owed, audit=audit,
+                                _fresh_exchange_net=exchange_net)
+            with patch.object(core, "LIVE_FILLS_CSV", fills_path):
+                self.assertEqual(core.SenderGateway._fill_proven_owned_strict(g, intent), 0.0)
+                self.assertEqual(ledger.wallet_coin_position(wallet, coin), 0.0)
+                self.assertEqual(ledger.coin_net(coin), 0.0)
+                core.SenderGateway._owed_stuck_check(g)
+                core.SenderGateway._owed_stuck_check(g)
+            exchange_net.assert_called_once_with(coin)
+            self.assertIsNone(core.OwedCloseQueue(owed_path).get(wallet, coin))
+            audit.append_reconciliation.assert_called_once()
+            event, status = audit.append_reconciliation.call_args.args
+            data = audit.append_reconciliation.call_args.kwargs
+            self.assertEqual((event, status), ("OWED_HELD_CLEARED_SLEEVE_FLAT", "CLEARED"))
+            self.assertEqual((data["leader_wallet"], data["coin"], data["intent_ids"]),
+                             (wallet, coin, intent.intent_id))
+            self.assertEqual(data["engine_can_send"], "False")
 
     def test_unknown_ownership_never_clears_owed(self):
         cleared = []
