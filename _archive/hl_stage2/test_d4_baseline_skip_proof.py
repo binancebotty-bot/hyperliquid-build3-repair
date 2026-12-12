@@ -2,7 +2,7 @@
 # write as the final authoritative checkpoint (COPY_POLL_STATE_FILE) that also lists pending custody, only after the journal
 # flush succeeded, carried forward on every later poll and across restart. Retained/pending custody ids never get a proof.
 # Run: python test_d4_baseline_skip_proof.py   (exit 0 pass; no network, no orders, no key)
-import os, tempfile, unittest
+import os, tempfile, unittest, unittest.mock
 os.environ.update({"HL_LIVE_AUDIT_DIR": tempfile.mkdtemp(), "HL_LIVE_ENV_FILE": "missing.env", "HL_LIVE_SCOPE_SWEEP_THREAD": "0",
                    "HL_LIVE_DISABLE_NETWORK_REFRESH": "1", "HL_LIVE_PREWARM_SYMBOL_META": "0", "HL_LIVE_PREWARM_SDK_CLIENT": "0"})
 import HL_Live_Copy_Service_Core as c
@@ -93,6 +93,56 @@ class D4BaselineSkipProof(unittest.TestCase):
         proof = set(st.get(KEY) or [])
         self.assertFalse(held & proof, "an id can not be both held custody and proven skipped: %r vs %r" % (held, proof))
         self.assertNotIn(HIST[0], proof, "the retained id must not be proven skipped")
+
+    def test_held_ordinary_id_is_not_put_into_dedupe_by_the_baseline(self):
+        # V2 review: the baseline must only mutate dedupe for the ids it actually admits, never for held custody
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {"pending_nonhot_ordinary_fills": [_raw(HIST[0], 0)]})
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertNotIn(HIST[0], core.dedupe.processed_copy, "a held id was swallowed into processed_copy by the baseline")
+        self.assertIn(HIST[1], core.dedupe.processed_copy, "the admitted id must still be baselined")
+
+    def test_prior_proof_does_not_coexist_with_a_later_hold(self):
+        c.atomic_write_json(c.COPY_POLL_STATE_FILE, {KEY: [HIST[0]], "pending_nonhot_ordinary_fills": [_raw(HIST[0], 0)]})
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = Empty()
+        core.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertNotIn(HIST[0], _small().get(KEY) or [], "an id now held must lose its earlier proof")
+
+    def test_new_proof_is_written_durably_and_a_reader_returns_it(self):
+        seen = []
+        real = c.atomic_write_json
+        def spy(path, payload, *a, **k):
+            if path == c.COPY_POLL_STATE_FILE and isinstance(payload, dict) and payload.get(KEY):
+                seen.append(bool(k.get("durable")))
+            return real(path, payload, *a, **k)
+        with unittest.mock.patch.object(c, "atomic_write_json", spy):
+            self._baseline(hot=False)
+        self.assertTrue(seen and all(seen), "the write that publishes a new proof must be durable (fsync): %r" % seen)
+        self.assertEqual(c.baseline_skip_proof_ids(), set(HIST))
+
+    def test_failed_final_replace_leaves_no_proof_and_reopen_makes_no_false_proof(self):
+        real = c.os.replace
+        state = {"n": 0}
+        def flaky(src, dst, *a, **k):
+            if str(dst).endswith(c.COPY_POLL_STATE_FILE.name) and ".tmp" in str(src):
+                state["n"] += 1
+                if state["n"] == 2:  # the FINAL checkpoint replace (the first is the pre-baseline custody write)
+                    raise OSError("simulated final replace failure")  # PermissionError would be retried by the writer
+            return real(src, dst, *a, **k)
+        core = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        core.copy_ingestor = HistPoll()
+        with unittest.mock.patch.object(c.os, "replace", flaky):
+            try:
+                core.copy_poll_once(c.CycleSummary(), hot=False)
+            except Exception:
+                pass
+        self.assertEqual(c.baseline_skip_proof_ids(), set(), "a failed final checkpoint replace must leave no visible proof")
+        restarted = c.LiveCopyCore(source_csv=c.RAW_LEADER_FILLS_CSV)
+        restarted.copy_ingestor = Empty()
+        restarted.copy_poll_once(c.CycleSummary(), hot=False)
+        self.assertEqual(c.baseline_skip_proof_ids(), set(), "reopen after the failed final write must not invent a proof")
 
 
 if __name__ == "__main__":

@@ -1545,13 +1545,16 @@ def install_core_attribution_hooks() -> None:
             pass
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
+def atomic_write_json(path: Path, payload: Any, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}_{threading.get_ident()}_{time.time_ns()}.tmp")
     text = json.dumps(payload, indent=2, sort_keys=True)
     try:
         with prof(f"write:{path.name}"):
             written = tmp.write_text(text, encoding="utf-8")  # a unique temp file: no lock needed until the replace
+            if durable:  # only a write that publishes a new D4 skip proof: fsync the data before the replace
+                with tmp.open("r+b") as _f:
+                    os.fsync(_f.fileno())
         if written != len(text):  # a short write stores fewer bytes and does NOT raise
             raise OSError(f"short audit json write: {written} of {len(text)} chars")
         with prof("file_lock_wait"):
@@ -1590,6 +1593,12 @@ def atomic_write_json(path: Path, payload: Any) -> None:
 
 # start/shutdown records are installed by main() when the engine itself runs (--once/--loop), never on import:
 # a test, the self-test or a repair command importing this module must not write into a live state folder (run 5)
+
+
+def baseline_skip_proof_ids() -> set:
+    """Exact fill ids a completed baseline proved skipped (final checkpoint file). Absent id = not proven, stays held."""
+    st = load_json(COPY_POLL_STATE_FILE, {})
+    return set(str(i) for i in (st.get("copy_baseline_skipped_fill_ids") or [])) if isinstance(st, dict) else set()
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -15860,9 +15869,11 @@ class LiveCopyCore:
             atomic_write_json(COPY_POLL_STATE_FILE, custody)
             self._cutover_retry_custody = None
             # Only pre-cutover history is baselined; the rest is booked or kept in durable custody.
-            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(historical)
-            # D4: exactly the newly skipped ids; an id held in any custody is never proven skipped
-            baseline_skipped_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in historical} - set(cutover_ids) - ordinary_custody_ids
+            # D4: the baseline admits only ids not held in any custody; a held id is never put into dedupe nor proven skipped
+            _admitted = [raw for raw in historical
+                         if CopyAccountIngestor.copy_fill_id(raw) not in cutover_ids and CopyAccountIngestor.copy_fill_id(raw) not in ordinary_custody_ids]
+            summary.copy_fills_baselined = self.dedupe.baseline_copy_account(_admitted)
+            baseline_skipped_ids = {CopyAccountIngestor.copy_fill_id(raw) for raw in _admitted}
             summary.copy_account_status = "COPY_ACCOUNT_BASELINED"
             self.audit.append_reconciliation("COPY_ACCOUNT_BASELINE", "COPY_ACCOUNT_BASELINED", notes=f"baseline historical copy fills count={summary.copy_fills_baselined}; no ledger mutation")
         elif copy_status == "COPY_ACCOUNT_POLLED" and not hot:
@@ -15984,7 +15995,9 @@ class LiveCopyCore:
                      "pending_copy_fills": retry_copy_fills,
                      "pending_cutover_fill_ids": sorted(cutover_ids),
                      "pending_nonhot_ordinary_fills": ordinary_custody,
-                     "copy_baseline_skipped_fill_ids": sorted(set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids),
+                     "copy_baseline_skipped_fill_ids": sorted((set(copy_state.get("copy_baseline_skipped_fill_ids") or []) | baseline_skipped_ids)
+                                                              - set(cutover_ids) - ordinary_custody_ids
+                                                              - {CopyAccountIngestor.copy_fill_id(r) for r in retry_copy_fills}),
                      "last_exchange_snapshot_refresh_ms": snapshot_ms or int(fnum(copy_state.get("last_exchange_snapshot_refresh_ms"), 0)),
                      "last_exchange_snapshot_id": snapshot_id or str(copy_state.get("last_exchange_snapshot_id") or ""),
                      "copy_poll_stats": [s for s in (copy_state.get("copy_poll_stats") or []) if isinstance(s, dict)][-59:] + [stats]}
@@ -16014,7 +16027,7 @@ class LiveCopyCore:
                     state_update.update(self.dedupe.export())
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             with prof("copy_state_write"):
-                atomic_write_json(COPY_POLL_STATE_FILE, small)
+                atomic_write_json(COPY_POLL_STATE_FILE, small, durable=bool(baseline_skipped_ids))
             if not hot and baseline_just_set:  # existing mirror order for the first baseline only
                 with RUNTIME_STATE_LOCK:
                     state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
