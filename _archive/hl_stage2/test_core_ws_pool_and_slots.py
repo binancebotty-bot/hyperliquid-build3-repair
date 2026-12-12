@@ -6,8 +6,8 @@ Proves the four patch properties with no network, no engine run and no keys:
      leaders (fill-rank order), NOT the active-then-padding order; with the env unset, or the file
      absent/unreadable/rowless, the returned order is byte-identical to the previous behaviour;
   2. the REST backstop set == every active leader while the WS feed still holds only MAX_WALLETS
-     (the busiest-on-WS / rest-on-poll split exists), and HL_LIVE_POLL_ALL_ACTIVE=0 falls back to
-     exactly self.wallets;
+     (the busiest-on-WS / rest-on-poll split exists), and HL_LIVE_POLL_ALL_ACTIVE=0 preserves
+     selected wallet order and appends active REST-only overflow;
   3. WSManager.start() called twice still runs ONE socket thread (no second connection);
   4. the shared HTTP session's adapter pool maxsize == HL_LIVE_HTTP_POOL_MAX (default 6, 0 = unlimited).
 
@@ -196,18 +196,40 @@ def main() -> None:
     check("H_NO_ACTIVE_WALLET_MISSING_FROM_POLL", not (set(active) - set(polled)),
           "active but unpolled: %s" % (sorted(set(active) - set(polled)),))
     check("H_SPLIT_EXISTS", len(core.wallets) == 10 and len(polled) == 7, "ws=%d poll=%d" % (len(core.wallets), len(polled)))
-    os.environ["HL_LIVE_POLL_ALL_ACTIVE"] = "0"
-    # Fix for Finding 5: use a DIFFERENT wallets list so the assertion is not tautological.
-    # poll_wallets() must return exactly self.wallets when HL_LIVE_POLL_ALL_ACTIVE=0,
-    # not just "whatever happens to be in self.wallets".
-    core_diff = FakeCore(cfg, list(core.wallets)[:3])
-    check("H_POLL_ALL_ACTIVE_ZERO_FALLS_BACK",
-          c.LiveCopyCore.poll_wallets(core_diff) == list(core_diff.wallets),
-          "did not fall back to self.wallets: got %s" % (c.LiveCopyCore.poll_wallets(core_diff),))
-    check("H_POLL_ALL_ACTIVE_ZERO_NOT_ALL_ACTIVE",
-          c.LiveCopyCore.poll_wallets(core_diff) != cfg.active_wallets(),
-          "poll_wallets returned all active wallets instead of self.wallets")
-    os.environ.pop("HL_LIVE_POLL_ALL_ACTIVE", None)
+    # Flag 0 changes ordering, not active coverage. Use real 10-slot selection
+    # with 12 active wallets and distinct ranked/config orders.
+    overflow_tmp = tmp / "poll_overflow"
+    overflow_tmp.mkdir()
+    overflow_modes = {w: ("CLO" if i < 12 else "OFF") for i, w in enumerate(modes)}
+    overflow_path, overflow_rank = build_cfg(overflow_tmp, overflow_modes, rank_rows)
+    overflow_cfg = c.ConfigManager(overflow_path)
+    os.environ["HL_LIVE_WS_RANK_CSV"] = str(overflow_rank)
+    try:
+        active_expected = [w for w, m in overflow_modes.items() if m != "OFF"]
+        selected_expected = [w for w in busiest_first if w in active_expected][:10]
+        core_diff = FakeCore(overflow_cfg, overflow_cfg.stream_wallets())
+        overflow = [w for w in active_expected if w not in selected_expected]
+        check("H_POLL_OVERFLOW_FIXTURE",
+              overflow_cfg.active_wallets() == active_expected and len(active_expected) == 12
+              and core_diff.wallets == selected_expected and len(selected_expected) == 10
+              and len(overflow) == 2 and selected_expected + overflow != active_expected,
+              "active=%s selected=%s overflow=%s" % (active_expected, core_diff.wallets, overflow))
+        os.environ["HL_LIVE_POLL_ALL_ACTIVE"] = "0"
+        selected_plus_overflow = c.LiveCopyCore.poll_wallets(core_diff)
+        check("H_POLL_ALL_ACTIVE_ZERO_SELECTED_PLUS_OVERFLOW",
+              selected_plus_overflow == selected_expected + overflow,
+              "got %s expected %s" % (selected_plus_overflow, selected_expected + overflow))
+        # Selected OFF padding is retained by the selector; run_cycle skips OFF.
+        check("H_POLL_ALL_ACTIVE_ZERO_PRESERVES_SELECTED_PADDING",
+              c.LiveCopyCore.poll_wallets(core) == list(core.wallets),
+              "selected padding/order changed")
+        os.environ["HL_LIVE_POLL_ALL_ACTIVE"] = "1"
+        check("H_POLL_ALL_ACTIVE_ONE_CONFIG_ORDER",
+              c.LiveCopyCore.poll_wallets(core_diff) == active_expected,
+              "flag 1 did not return active wallets in config order")
+    finally:
+        os.environ.pop("HL_LIVE_POLL_ALL_ACTIVE", None)
+        os.environ.pop("HL_LIVE_WS_RANK_CSV", None)
 
     # ---------------------------------------------------------------- 3. one WS thread
     mgr = c.WSManager(lambda: list(cfg.stream_wallets()), c.LeaderFillIngestor(), lambda f: True)
