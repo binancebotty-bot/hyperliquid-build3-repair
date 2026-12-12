@@ -394,8 +394,8 @@ def day_notional_usd(coin: str) -> Optional[float]:
         return None
 
 
-def follower_mid(coin: str) -> float:
-    """Fresh follower-network mid for `coin` over the follower DEX scope (allMids per DEX, read
+def _refresh_follower_mid_cache() -> Dict[str, Any]:
+    """Fresh follower-network mids over the follower DEX scope (allMids per DEX, read
     concurrently). Cached HL_LIVE_MIDS_CACHE_TTL_SEC (2 s); a refresh is timed from its start, and
     older than HL_LIVE_MIDS_MAX_AGE_SEC (5 s) counts as none."""
     now, m, dexes = utc_now_ms(), _FOLLOWER_MIDS, follower_dex_scope()
@@ -417,6 +417,23 @@ def follower_mid(coin: str) -> float:
                 if out:
                     m["px"], m["ms"], m["scope"] = out, now, dexes
                     m["refresh_ms"] = utc_now_ms() - now
+    return m
+
+
+def follower_mid_snapshot(coin: str) -> Tuple[float, Optional[Tuple[int, int]]]:
+    """Read the price and its own acquisition/expiry together, only for ordinary entry/add."""
+    m = _refresh_follower_mid_cache()
+    with _FOLLOWER_MIDS_REFRESH_LOCK:
+        fetched_ms = int(m["ms"])
+        mid = fnum(m["px"].get(str(coin or "").upper()), 0.0)
+        valid_through_ms = fetched_ms + int(fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000)
+        if not fetched_ms or utc_now_ms() > valid_through_ms:
+            return 0.0, None
+        return mid, (fetched_ms, valid_through_ms)
+
+
+def follower_mid(coin: str) -> float:
+    m = _refresh_follower_mid_cache()
     now = utc_now_ms()
     if not m["ms"] or now - m["ms"] > int(fnum(os.getenv("HL_LIVE_MIDS_MAX_AGE_SEC"), 5.0) * 1000):
         return 0.0
@@ -6044,6 +6061,10 @@ class RecoveryMidExpiredBeforeWire(RuntimeError):
     """Entry/add 429 recovery lost accurate-price evidence while waiting to send."""
 
 
+class FirstAttemptMidExpiredBeforeWire(RuntimeError):
+    """The ordinary entry/add's pricing snapshot expired before any send."""
+
+
 class SenderGateway:
     def __init__(self, cfg: ConfigManager, audit: AuditLogWriter, ledger: Optional[ManualLedger] = None):
         self.cfg = cfg
@@ -6097,7 +6118,8 @@ class SenderGateway:
                      tif: str, reduce_only: bool, timing: Optional[Dict[str, Any]] = None, started_key: str = "",
                      cloid: Optional[str] = None, lifecycle: str = "ENTRY",
                      intent: Optional[Intent] = None,
-                     recovery_mid_valid_ms: Optional[Tuple[int, int]] = None) -> Any:
+                     recovery_mid_valid_ms: Optional[Tuple[int, int]] = None,
+                     first_attempt_mid_valid_ms: Optional[Tuple[int, int]] = None) -> Any:
         """The ONE physical exchange order call. Admission is paced at the wire boundary."""
         if FOLLOWER_NETWORK == "mainnet" and not MAINNET_ORDERS_CONFIRMED:
             raise RuntimeError("MAINNET_FOLLOWER_NOT_CONFIRMED: mainnet order refused without --confirm-mainnet-follower")
@@ -6135,13 +6157,13 @@ class SenderGateway:
             raise RuntimeError("MASTER_REAL_ORDERS_OFF")
         if send_mode == "CLOSE" and lifecycle not in {"EXIT", "REDUCE"}:
             raise RuntimeError("ENTRY_BLOCKED_GLOBAL_CLOSE_ONLY")
-        if recovery_mid_valid_ms is not None and not is_close:
-            fetched_ms, valid_through_ms = recovery_mid_valid_ms
+        mid_valid_ms = first_attempt_mid_valid_ms or recovery_mid_valid_ms
+        if mid_valid_ms is not None and not is_close:
+            fetched_ms, valid_through_ms = mid_valid_ms
             wire_ms = utc_now_ms()
             if not fetched_ms <= wire_ms <= valid_through_ms:
-                raise RecoveryMidExpiredBeforeWire(
-                    f"fetched_ms={fetched_ms}; wire_ms={wire_ms}; valid_through_ms={valid_through_ms}"
-                )
+                error = FirstAttemptMidExpiredBeforeWire if first_attempt_mid_valid_ms is not None else RecoveryMidExpiredBeforeWire
+                raise error(f"fetched_ms={fetched_ms}; wire_ms={wire_ms}; valid_through_ms={valid_through_ms}")
             if started_key:
                 timing[started_key] = wire_ms
         elif started_key:
@@ -9556,9 +9578,13 @@ class SenderGateway:
         # OD-01 (Boss ruling 2026-10-09): an entry/add is priced from a FRESH follower-market mid, never the
         # leader's fill price; a stale or missing mid means no order. Cross-network, every order is.
         fresh_required = LEADER_NETWORK != FOLLOWER_NETWORK or lifecycle in {"ENTRY", "ADD"}
+        first_attempt_mid_valid_ms = None
         if fresh_required or close_adv_limit > 0 or closing_now:
-            # fresh follower mid (age-bounded, every DEX); a close falls back to its own position's mark
-            follower_px = follower_mid(sdk_coin)
+            # Keep the same price and age evidence across pacing; a close retains its existing fallback.
+            if lifecycle in {"ENTRY", "ADD"}:
+                follower_px, first_attempt_mid_valid_ms = follower_mid_snapshot(sdk_coin)
+            else:
+                follower_px = follower_mid(sdk_coin)
             if follower_px <= 0 and lifecycle in {"EXIT", "REDUCE"}:
                 follower_px = follower_position_mark(sdk_coin)
         if fresh_required:
@@ -9890,7 +9916,9 @@ class SenderGateway:
         try:
             response = self._place_order(exchange, sdk_coin, intent.copy_side == "BUY", wire_size, limit_px,
                                          "Gtc" if rest_now else "Ioc", use_reduce_only, timing, "exchange_call_started_ms",
-                                         cloid=cloid, lifecycle=lifecycle, intent=intent)
+                                         cloid=cloid, lifecycle=lifecycle, intent=intent,
+                                         **({"first_attempt_mid_valid_ms": first_attempt_mid_valid_ms}
+                                            if first_attempt_mid_valid_ms is not None else {}))
             timing["exchange_call_finished_ms"] = utc_now_ms()
             self._pending_close_settle_sent(intent, timing, response)
             if rest_now:
@@ -10107,6 +10135,26 @@ class SenderGateway:
                 "reduce_only_sent": use_reduce_only,
                 **({"notes": netting_note} if netting_note else {}),
             }
+        except FirstAttemptMidExpiredBeforeWire as exc:
+            timing["exchange_call_finished_ms"] = utc_now_ms()
+            timing.pop("_prepared_physical_cloid", None)
+            status = "SEND_NOT_ATTEMPTED_FOLLOWER_PRICE_STALE"
+            result = {
+                "exchange_response": {}, "oid": "", "limit_px": limit_px, "wire_size": wire_size,
+                "exchange_called": False, "cloid": cloid, "error": str(exc), "timing": timing,
+                "order_type": "REAL_GTC" if rest_now else "REAL_IOC",
+                "reject_category": "PRICE_OR_TICK_REJECTED", "terminal_state": "FOLLOWER_PRICE_STALE_BEFORE_WIRE",
+                "operator_action": "NO_SEND_FOLLOWER_PRICE_UNAVAILABLE", "write_reconciliation": True,
+                "_prepared_no_wire_terminal": True, "notes": f"{exc}; no order sent",
+            }
+            try:
+                self._append_real_attempt(intent, status, result)
+                timing["_terminal_row_written"] = True
+            except Exception as audit_exc:
+                # Never claim the prepared attempt was resolved, or replace it with a synthetic attempt.
+                log_error("first_attempt_stale_terminal", audit_exc)
+                result["notes"] += f"; pending attempt terminal write not confirmed: {audit_exc!r}"
+            return False, status, result
         except Exception as exc:
             timing["exchange_call_finished_ms"] = utc_now_ms()
             log_error("send_real", exc)
@@ -11426,6 +11474,8 @@ class SenderGateway:
             "cloid": cloid,
         }
         self.audit.append_send_attempt(row)  # same attempt_id as the pending_send row: the newest row is the state
+        if result.get("_prepared_no_wire_terminal"):
+            return  # first-attempt stale refusal: caller emits the one explicit no-wire reconciliation
         if status != "ORDER_FILLED":
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", terminal_state,
