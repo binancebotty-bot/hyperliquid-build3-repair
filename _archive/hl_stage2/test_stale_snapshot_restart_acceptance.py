@@ -155,6 +155,13 @@ def phase(name, tmp):
                 good = bool(core.audit.has_durable_fill_row(i))
             ok_ids[i] = bool(good)
     out["ok_ids"] = ok_ids
+    try:
+        out["head_direct"] = bool(core.audit.has_durable_fill_row(out["ids_" + LEADER_A][0], strict=True))
+    except TypeError:
+        out["head_direct"] = None
+    out["dup_n"] = {i: sum(1 for r in c.read_csv_rows(c.RECONCILIATION_CSV) if str(r.get("leader_fill_id")) == i
+                           and str(r.get("terminal_state") or r.get("status") or "").startswith("BLOCKED_DUPLICATE_")) for i in out["ids_" + LEADER_A]}
+    out["head_rows_raw"] = [{k: str(r.get(k))[:60] for k in ("terminal_state", "status", "action", "intent_id")} for r in c.read_csv_rows(c.RECONCILIATION_CSV) if str(r.get("leader_fill_id")) == out["ids_" + LEADER_A][0]]
     out["cursor"] = (c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("last_leader_poll_cursor_ms", {})
     per = decided(c)
     out["decided"] = dict(per)
@@ -214,12 +221,15 @@ def main():
     check("P2_EVERY_EXACT_ID_DECIDED_PROVIDER_RETAINED", not missing, "undecided=%s rows=%s" % (missing, {k[-4:]: v for k, v in p2["a_rows"].items()}))
     head = ids_a[0]
     check("P2_EXACTLY_ONE_OUTCOME_RECORD_PER_ID_NO_HEAD_BYPASS", all(p2["a_outcome_n"][i] == 1 for i in ids_a), str({i[-4:]: p2["a_outcome_n"][i] for i in ids_a}))
+    check("P2_HEAD_DIRECT_STRICT_TERMINAL_NO_LINK_FALLBACK", p2["head_direct"] is True, "head audit rows=%s" % p2["head_rows_raw"])
+    check("P2_NO_DUPLICATE_MARKER_YET", all(p2["dup_n"][i] == 0 for i in ids_a), str({i[-4:]: p2["dup_n"][i] for i in ids_a}))
     check("P2_EXACT_OWNING_HEAD_LINKAGE", p2["ok_ids"].get(head) and all(p2["a_link_heads"][i] == [head] for i in ids_a[1:]), str({i[-4:]: p2["a_link_heads"][i] for i in ids_a}))
     ids_b = p2["ids_" + LEADER_B]
     check("P2_OUT_OF_RETENTION_STAYS_UNRESOLVED", all(not p2["ok_ids"].get(i) for i in ids_b), "ok=%s" % {i[-4:]: p2["ok_ids"].get(i) for i in ids_b})
     check("P2_OUT_OF_RETENTION_VISIBLE_AS_UNRESOLVED", ids_b[0] in p2["deferral_rows"], "non-terminal deferral rows %s" % p2["deferral_rows"])
     p3 = run_phase("p3", tmp, now)
     check("P3_CYCLE_OK", p3.get("cycle_ok"))
+    check("P3_DUPLICATE_MARKER_DELTA_EXACTLY_ONE_ON_HEAD_ONLY", [p3["dup_n"][i] - p2["dup_n"][i] for i in ids_a] == [1, 0, 0], str({i[-4:]: (p2["dup_n"][i], p3["dup_n"][i]) for i in ids_a}))
     check("P3_PROVIDER_REOFFERED_THE_EXACT_IDS", p3["a_tids"] == [2000, 2001, 2002] and p3["a_offered"] >= 3, "returned tids %s (%s rows)" % (p3["a_tids"], p3["a_offered"]))
     strip = lambda rows: [x for x in rows if not x.startswith("BLOCKED_DUPLICATE_")]  # the engine's own named duplicate-skip marker is not an outcome
     same = all(p3["a_outcome_n"][i] == 1 == p2["a_outcome_n"][i] and strip(p3["a_rows"][i]) == strip(p2["a_rows"][i]) and p3["ok_ids"].get(i) for i in ids_a)
