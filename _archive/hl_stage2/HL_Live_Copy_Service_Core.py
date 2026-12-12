@@ -14149,15 +14149,18 @@ class LiveCopyCore:
                 return
             lifecycle = classify_send_lifecycle(intent)
             decision = str(intent.decision or "UNKNOWN")
-            terminal_state = f"SEND_NOT_ATTEMPTED_{decision}"
+            illiquid = (decision == "SYMBOL_UNAVAILABLE" and lifecycle in {"ENTRY", "ADD"}
+                        and str(intent.reason or "").startswith("ILLIQUID_BELOW_24H_NOTIONAL "))
+            category = "ILLIQUID_SKIP" if illiquid else decision
+            terminal_state = category if illiquid else f"SEND_NOT_ATTEMPTED_{decision}"
             self.audit.append_reconciliation(
                 "SEND_TERMINAL", terminal_state,
                 leader_wallet=fill.leader_wallet,
                 leader_fill_id=fill.leader_fill_id,
                 intent_id=intent.intent_id,
                 coin=fill.coin,
-                action=f"NO_SEND_{decision}",
-                reject_category=decision,
+                action=f"NO_SEND_{category}",
+                reject_category=category,
                 terminal_state=terminal_state,
                 engine_can_close=False,
                 engine_can_send=False,
