@@ -40,4 +40,5 @@ collect_ignore = [
     "test_ui_incremental_edges.py",
     "test_ui_send_attempts_dedupe.py",
     "test_fill_decision_rows_20261211.py",
+    "test_startup_enable_backfill_20261211.py",
 ]

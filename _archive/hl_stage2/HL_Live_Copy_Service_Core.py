@@ -3663,6 +3663,29 @@ class ConfigManager:
         except OSError:
             return 0
 
+    def backfill_enable_times_at_startup(self, run_start_ms: Optional[int] = None) -> bool:
+        """ITEM 5: fill enabled_at_ms for every wallet record that has none, at startup, and persist it.
+
+        An enabled wallet with no enabled_at_ms has every fill before live_start treated as pre-enable history
+        (silent, cursor only), and its pre-enable cutover depends on live_start moving on every restart. The
+        engine start time is the documented fallback; existing values are never rewritten.
+        """
+        wallets = self.config.get("wallets")
+        if not isinstance(wallets, dict) or not wallets:
+            return False
+        missing = [w for w, c in wallets.items()
+                   if isinstance(c, dict) and not int(fnum(c.get("enabled_at_ms"), 0))]
+        if not missing:
+            return False
+        evidence = earliest_audit_enable_ms(missing)
+        updated = backfill_enable_times(wallets, evidence, int(run_start_ms or utc_now_ms()))
+        if updated == wallets:
+            return False
+        self.config = dict(self.config)
+        self.config["wallets"] = updated
+        atomic_write_json(self.config_path, self.config)
+        return True
+
     def master_switch_now(self) -> bool:
         """The master switch as it is on disk NOW (re-read only when the file changed). Run 4: turning sending
         off let 33 already-queued orders out over ~35 s, because each worker used the switch as read at the
@@ -4160,6 +4183,53 @@ def backfill_enable_times(wallet_cfgs: dict, earliest_audit_ms: dict, run_start_
             updated["enabled_at_ms"] = int(fnum(earliest_audit_ms.get(wallet), run_start_ms) or run_start_ms)
         result[wallet] = updated
     return result
+
+
+ENABLE_BACKFILL_AUDIT_FILES = ("reconciliation.csv", "order_intents.csv", "send_attempts.csv", "live_fills.csv")
+ENABLE_BACKFILL_MAX_ROWS = int(os.getenv("HL_LIVE_ENABLE_BACKFILL_MAX_ROWS", "200000"))
+
+
+def earliest_audit_enable_ms(wallets: Any) -> Dict[str, int]:
+    """Earliest audit row that names each wallet, for the startup enabled_at_ms backfill.
+
+    Audit files are append-only and chronological, so the first matching row is the earliest evidence. The scan
+    is bounded (ENABLE_BACKFILL_MAX_ROWS per file): a wallet with no row inside the bound falls back to the
+    engine start time, never to "no enable time".
+    """
+    want: Dict[str, str] = {}
+    for wallet in wallets:
+        w = normalise_wallet(wallet)
+        if w:
+            want[w.lower()] = wallet
+    earliest: Dict[str, int] = {}
+    if not want:
+        return earliest
+    for filename in ENABLE_BACKFILL_AUDIT_FILES:
+        path = APPEND_ONLY_DIR / filename
+        if not path.is_file():
+            continue
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                if "created_at_ms" not in (reader.fieldnames or []):
+                    continue
+                for idx, row in enumerate(reader):
+                    if idx >= ENABLE_BACKFILL_MAX_ROWS:
+                        break
+                    row_ms = int(fnum(row.get("created_at_ms"), 0))
+                    if row_ms <= 0:
+                        continue
+                    cells = [str(value or "").lower() for value in row.values()]
+                    for key, wallet in want.items():
+                        if wallet in earliest:
+                            continue
+                        if any(key in cell for cell in cells):
+                            earliest[wallet] = row_ms
+                    if len(earliest) == len(want):
+                        break
+        except Exception as exc:
+            log_error("earliest_audit_enable", exc)
+    return earliest
 
 
 _CAP_TLS = threading.local()  # exposure-cap size-down fraction handed from _decision to build() on the same thread
@@ -13102,6 +13172,10 @@ class LiveCopyCore:
     def __init__(self, source_csv: Optional[Path] = None):
         ensure_dirs()
         self.cfg = ConfigManager()
+        try:
+            self.cfg.backfill_enable_times_at_startup(PROCESS_STARTED_AT_MS)
+        except Exception as exc:
+            log_error("startup_enable_backfill", exc)
         self.ledger = ManualLedger()
         self.audit = AuditLogWriter()
         self.ingestor = LeaderFillIngestor()
