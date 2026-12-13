@@ -163,6 +163,10 @@ def phase(name, tmp):
                            and str(r.get("terminal_state") or r.get("status") or "").startswith("BLOCKED_DUPLICATE_")) for i in out["ids_" + LEADER_A]}
     out["head_rows_raw"] = [{k: str(r.get(k))[:60] for k in ("terminal_state", "status", "action", "intent_id")} for r in c.read_csv_rows(c.RECONCILIATION_CSV) if str(r.get("leader_fill_id")) == out["ids_" + LEADER_A][0]]
     out["floors"] = [[r[0][-12:], r[1][-4:], r[2], len(r[3]), r[5], r[6]] for r in ((c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors") or [])]
+    try:
+        core.dedupe.flush_jsonl()  # a clean stop: the idempotency store is on disk before this process ends (a crash is a separate case)
+    except Exception:
+        pass
     out["cursor"] = (c.load_json(c.CORE_RUNTIME_STATE_FILE, {}) or {}).get("last_leader_poll_cursor_ms", {})
     per = decided(c)
     out["decided"] = dict(per)

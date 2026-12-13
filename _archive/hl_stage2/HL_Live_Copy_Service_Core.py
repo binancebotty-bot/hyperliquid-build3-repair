@@ -13950,33 +13950,36 @@ class LiveCopyCore:
         """Once per process: put back the stale floors saved by an earlier run so a restart cannot run the cursor past a held fill."""
         if self.__dict__.get("_stale_loaded"):
             return
-        self.__dict__["_stale_loaded"] = True
-        try:
-            with RUNTIME_STATE_LOCK:
-                _recs = (load_json(CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors")
-            for _r in (_recs if isinstance(_recs, list) else []):
+        with RUNTIME_STATE_LOCK:  # one lock order everywhere: state write lock -> load barrier -> queue lock
+            with self.__dict__.setdefault("_stale_load_lock", threading.Lock()):
+                if self.__dict__.get("_stale_loaded"):
+                    return  # another caller finished the restore while this one waited
                 try:
-                    _k, _w, _ts, _ids, _head, _first, _al = _r
-                    _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
-                    if not (isinstance(_k, str) and isinstance(_w, str) and isinstance(_head, str) and isinstance(_ids, list)) or not _ts:
-                        log_error("stale_floor_load", "skipped a malformed saved floor")
-                        continue
-                    with self._queued_lock:
-                        self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
-                        self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [_first or utc_now_ms(), bool(_al)])
-                except Exception as _e1:
-                    log_error("stale_floor_load", _e1)
-        except Exception as _e:
-            log_error("stale_floor_load", _e)
+                    _recs = (load_json(CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors")
+                    for _r in (_recs if isinstance(_recs, list) else []):
+                        try:
+                            _k, _w, _ts, _ids, _head, _first, _al = _r
+                            _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
+                            if not (isinstance(_k, str) and isinstance(_w, str) and isinstance(_head, str) and isinstance(_ids, list)) or not _ts:
+                                log_error("stale_floor_load", "skipped a malformed saved floor")
+                                continue
+                            with self._queued_lock:
+                                self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
+                                self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [_first or utc_now_ms(), bool(_al)])
+                        except Exception as _e1:
+                            log_error("stale_floor_load", _e1)
+                    self.__dict__["_stale_loaded"] = True  # published only after the restore is complete; a read failure is retried
+                except Exception as _e:
+                    log_error("stale_floor_load", _e)
 
     def _persist_stale_floors(self) -> None:
         try:
-            with self._queued_lock:
-                _fl = dict(self.__dict__.get("_stale_floor") or {})
-                _meta = dict(self.__dict__.get("_stale_meta") or {})
-            _recs = [[k, v[0], v[1], list(v[2]), v[3], int((_meta.get(k) or [utc_now_ms(), False])[0]), bool((_meta.get(k) or [0, False])[1])]
-                     for k, v in _fl.items()]
-            with RUNTIME_STATE_LOCK:
+            with RUNTIME_STATE_LOCK:  # the snapshot is taken INSIDE the write lock, so the last writer always saves the newest map
+                with self._queued_lock:
+                    _fl = dict(self.__dict__.get("_stale_floor") or {})
+                    _meta = dict(self.__dict__.get("_stale_meta") or {})
+                _recs = [[k, v[0], v[1], list(v[2]), v[3], int((_meta.get(k) or [utc_now_ms(), False])[0]), bool((_meta.get(k) or [0, False])[1])]
+                         for k, v in _fl.items()]
                 _st = load_json(CORE_RUNTIME_STATE_FILE, {})
                 if isinstance(_st, dict):
                     _st["stale_cursor_floors"] = _recs

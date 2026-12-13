@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -351,6 +352,47 @@ def test_unresolved_hold_raises_one_named_alert_row_and_it_is_not_proof():
         assert core.LiveCopyCore.leader_cursor_next(e2, W, T_FILL + 9_000_000) == T_FILL
     finally:
         core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_two_writers_cannot_lose_a_published_floor_to_a_stale_snapshot():
+    e = _engine()
+    _hold(e, _fill("tw1"))  # floor A is published and saved
+    done = threading.Event()
+    core.RUNTIME_STATE_LOCK.acquire()  # the state write lock is busy: writer A parks here
+    try:
+        t = threading.Thread(target=lambda: (core.LiveCopyCore._persist_stale_floors(e), done.set()))
+        t.start()
+        time.sleep(0.4)  # writer A is now waiting at the write lock
+        with e._queued_lock:  # floor B is published meanwhile (its own save is not under test here)
+            e._stale_floor["%s:tw2" % W] = (W.lower(), T_FILL + 5, ("tw2",), "tw2")
+            e.__dict__.setdefault("_stale_meta", {})["%s:tw2" % W] = [1, False]
+    finally:
+        core.RUNTIME_STATE_LOCK.release()
+    assert done.wait(5), "writer A never finished"
+    saved = (core.load_json(core.CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors") or []
+    assert {r[0] for r in saved} == {"%s:tw1" % W, "%s:tw2" % W}, "a writer saved a snapshot taken BEFORE it held the write lock and dropped floor B: %s" % [r[0][-6:] for r in saved]
+
+
+def test_concurrent_first_load_is_one_barrier_and_never_exposes_an_empty_map():
+    e = _engine()
+    _hold(e, _fill("ld1"))
+    e2 = _engine(reset=False)
+    real = core.load_json
+    def slow(path, default=None, _real=real):
+        time.sleep(0.5)
+        return _real(path, default)
+    core.load_json = slow
+    seen = {}
+    try:
+        t1 = threading.Thread(target=lambda: core.LiveCopyCore._load_stale_floors(e2))
+        t1.start()
+        time.sleep(0.1)  # loader 1 is inside the restore
+        core.LiveCopyCore._load_stale_floors(e2)  # a second caller must wait for the restore, not skip it
+        seen["after_second_caller"] = len(e2.__dict__.get("_stale_floor") or {})
+        t1.join(5)
+    finally:
+        core.load_json = real
+    assert seen["after_second_caller"] == 1, "the second caller returned before the saved floor was installed (empty map exposed)"
 
 
 def test_stale_rows_never_suppress_a_later_named_terminal_in_the_same_process():
