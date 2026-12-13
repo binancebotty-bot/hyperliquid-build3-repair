@@ -13827,14 +13827,21 @@ class LiveCopyCore:
     @staticmethod
     def _distinct_execution_fills(fills: Iterable[LeaderFill]) -> List[LeaderFill]:
         # Dedup observations before size aggregation; competing feeds can appear in the same cycle.
-        seen = set()
+        seen: Dict[str, int] = {}
         out = []
         for fill in fills:
             key = LeaderFillIngestor.execution_key(fill.leader_wallet, fill.raw or {})
             if key and key == fill.leader_fill_id:
                 if key in seen:
+                    _kept = out[seen[key]]
+                    # fault 3: a stale WS snapshot copy is deferred to the poll, so when its EXACT POLL twin is in hand the twin is the one
+                    # that is processed; a twin that differs in any field never replaces it (the stale copy then stays deferred)
+                    if (stale_snapshot_replay_reason(_kept) and not stale_snapshot_replay_reason(fill)
+                            and (_kept.leader_wallet, _kept.coin, _kept.side, _kept.size, _kept.price, _kept.timestamp_ms)
+                            == (fill.leader_wallet, fill.coin, fill.side, fill.size, fill.price, fill.timestamp_ms)):
+                        out[seen[key]] = fill
                     continue
-                seen.add(key)
+                seen[key] = len(out)
             out.append(fill)
         return out
 
@@ -13857,6 +13864,7 @@ class LiveCopyCore:
             same_enable_side = bool(runs) and (pre_enable(runs[-1][-1].leader_wallet, runs[-1][-1].timestamp_ms)
                                                == pre_enable(f.leader_wallet, f.timestamp_ms))
             if (runs and same_enable_side and mergeable_fills(runs[-1][-1], f, proportional)
+                    and bool(stale_snapshot_replay_reason(runs[-1][-1])) == bool(stale_snapshot_replay_reason(f))  # a stale WS-only member never rides inside a healthy run (the merged head's source decides the whole run)
                     and (room <= 0 or run_notional.get(id(runs[-1]), 0.0) + add <= room)):
                 runs[-1].append(f)
                 run_notional[id(runs[-1])] = run_notional.get(id(runs[-1]), 0.0) + add
