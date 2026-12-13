@@ -581,7 +581,7 @@ def test_no_shared_state_writer_replaces_an_unreadable_custody_file():
         e2 = _engine(reset=False)
         e2.dedupe = SimpleNamespace(export=lambda: {"x": 1})
         try:
-            core.LiveCopyCore._write_core_state(e2, {}, e2.dedupe, {})
+            core.ServiceStateWriter._write_core_state(SimpleNamespace(), {}, SimpleNamespace(export=lambda: {}, flush_jsonl=lambda: True), {})
         except Exception:
             pass
         assert path.read_text(encoding="utf-8") == "{ not json", "_write_core_state rebuilt the unreadable custody file"
@@ -589,6 +589,32 @@ def test_no_shared_state_writer_replaces_an_unreadable_custody_file():
         path.write_text(good, encoding="utf-8")
     e3 = _engine(reset=False)
     assert core.LiveCopyCore.leader_cursor_next(e3, W, T_FILL + 9_000_000) == T_FILL, "exact custody restored: the capped resume did not hold"
+
+
+def test_parseable_invalid_custody_blocks_every_writer_and_a_valid_one_is_written():
+    e = _engine()
+    _hold(e, _fill("pi1"))
+    path = core.CORE_RUNTIME_STATE_FILE
+    st = core.load_json(path, {})
+    good = path.read_text(encoding="utf-8")
+    dedupe = SimpleNamespace(export=lambda: {"processed_ids": []}, flush_jsonl=lambda: True)
+    def attempt(text):
+        path.write_text(text, encoding="utf-8")
+        for fn in (lambda: core.persist_leader_poll_cursors(path, {W.lower(): T_FILL + 9_000_000}, [W], "POLL_OK", T_FILL + 9_000_000),
+                   lambda: core.ServiceStateWriter._write_core_state(SimpleNamespace(), {}, dedupe, {}),
+                   lambda: core.LiveCopyCore._persist_stale_floors(_engine(reset=False))):
+            try:
+                fn()
+            except Exception as ex:
+                assert "SETTINGS_UNREADABLE" in str(ex) or "custody" in str(ex).lower() or "malformed" in str(ex).lower() or "floor" in str(ex).lower(), "unrelated failure: %r" % ex
+        return path.read_text(encoding="utf-8")
+    for bad in ({"a": 1}, None, [["k", W.lower(), T_FILL, ["h"], "h", T_FILL, False], ["k", W.lower(), T_FILL, ["h"], "h", T_FILL, False]]):
+        bad_text = json.dumps(dict(st, stale_cursor_floors=bad))
+        assert attempt(bad_text) == bad_text, "a writer replaced parseable-but-invalid custody: %r" % (bad,)
+    legacy = json.dumps({k: v for k, v in st.items() if k != "stale_cursor_floors"})  # a valid legacy object: the absent field is empty, writers proceed
+    out = attempt(legacy)
+    assert "last_leader_poll_cursor_ms" in json.loads(out), "a valid legacy object was not written (positive control)"
+    path.write_text(good, encoding="utf-8")
 
 
 def test_a_malformed_saved_floor_entry_is_unverified_custody_not_an_empty_floor():

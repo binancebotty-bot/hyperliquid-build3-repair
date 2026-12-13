@@ -1659,12 +1659,35 @@ def load_json_strict(path: Path, default: Any) -> Any:
         raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: {exc}") from exc
 
 
+def validate_stale_floor_records(state: Dict[str, Any]) -> List[Tuple[Any, ...]]:
+    """The saved stale floors, fully validated: an ABSENT field (a legacy file) is empty; a present null/object, any malformed entry or a
+    duplicate key raises, so partly valid custody is never taken for an empty floor. Shared by the restore and by every writer."""
+    _recs = state.get("stale_cursor_floors")
+    if "stale_cursor_floors" in state and not isinstance(_recs, list):
+        raise RuntimeError("stale_cursor_floors is present but not a list")
+    _valid: List[Tuple[Any, ...]] = []
+    _seen = set()
+    for _r in (_recs or []):
+        _k, _w, _ts, _ids, _head, _first, _al = _r
+        _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
+        if (not (isinstance(_k, str) and _k and isinstance(_w, str) and _w == _w.lower() and _w and isinstance(_head, str) and _head
+                 and isinstance(_ids, list) and _ids and all(isinstance(i, (str, int)) for i in _ids) and isinstance(_al, bool))
+                or not _ts or str(_head) not in {str(i) for i in _ids}):
+            raise RuntimeError("malformed saved stale floor")
+        if _k in _seen:
+            raise RuntimeError("duplicate saved stale floor key")
+        _seen.add(_k)
+        _valid.append((_k, _w, _ts, _ids, _head, _first, _al))
+    return _valid
+
+
 def load_state_for_rewrite(path: Path) -> Dict[str, Any]:
     """Every read-modify-write of the runtime state file starts here: a MISSING file is empty, but an unreadable or non-object
     file raises, so no writer ever replaces custody it could not read with a rebuilt file that has lost the stale floors."""
     _st = load_json_strict(path, {})
     if not isinstance(_st, dict):
         raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: not an object")
+    validate_stale_floor_records(_st)  # custody that does not validate is never rewritten
     return _st
 
 
@@ -13998,20 +14021,7 @@ class LiveCopyCore:
                     _st0 = load_json_strict(CORE_RUNTIME_STATE_FILE, {})  # only a MISSING file is an empty restore; unreadable/malformed raises
                     if not isinstance(_st0, dict):
                         raise RuntimeError("runtime state is not an object")
-                    _recs = _st0.get("stale_cursor_floors")
-                    if "stale_cursor_floors" in _st0 and not isinstance(_recs, list):
-                        raise RuntimeError("stale_cursor_floors is present but not a list")  # an ABSENT field (legacy file) is empty; a present null/object is not
-                    _valid = []
-                    for _r in (_recs or []):  # validate EVERY saved entry before installing any: partly valid custody is unverified, never an empty floor
-                        _k, _w, _ts, _ids, _head, _first, _al = _r
-                        _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
-                        if (not (isinstance(_k, str) and _k and isinstance(_w, str) and _w == _w.lower() and _w and isinstance(_head, str) and _head
-                                 and isinstance(_ids, list) and _ids and all(isinstance(i, (str, int)) for i in _ids) and isinstance(_al, bool))
-                                or not _ts or str(_head) not in {str(i) for i in _ids}):
-                            raise RuntimeError("malformed saved stale floor")
-                        if any(_v[0] == _k for _v in _valid):
-                            raise RuntimeError("duplicate saved stale floor key")
-                        _valid.append((_k, _w, _ts, _ids, _head, _first, _al))
+                    _valid = validate_stale_floor_records(_st0)
                     for _k, _w, _ts, _ids, _head, _first, _al in _valid:
                         with self._queued_lock:
                             self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
@@ -14035,7 +14045,7 @@ class LiveCopyCore:
                     _meta = dict(self.__dict__.get("_stale_meta") or {})
                 _recs = [[k, v[0], v[1], list(v[2]), v[3], int((_meta.get(k) or [utc_now_ms(), False])[0]), bool((_meta.get(k) or [0, False])[1])]
                          for k, v in _fl.items()]
-                _st = load_json_strict(CORE_RUNTIME_STATE_FILE, {})  # unreadable state raises: never overwrite what cannot be read
+                _st = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)  # unreadable or invalid custody raises: never overwrite what cannot be verified
                 if isinstance(_st, dict):
                     _st["stale_cursor_floors"] = _recs
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, _st, durable=True)
