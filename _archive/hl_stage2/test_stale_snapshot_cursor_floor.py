@@ -598,7 +598,8 @@ def test_a_malformed_saved_floor_entry_is_unverified_custody_not_an_empty_floor(
     st = core.load_json(path, {})
     good = path.read_text(encoding="utf-8")
     for bad in ({"not": "a list"}, [["k", W.lower(), T_FILL, [], "h", T_FILL, False]], [["k", W.lower(), T_FILL, ["h"], "h", T_FILL, "yes"]],
-                [["k", W.upper() + "X", T_FILL, ["h"], "h", T_FILL, False]], [["k", W.lower(), 0, ["h"], "h", T_FILL, False]], ["junk"]):
+                [["k", W.upper() + "X", T_FILL, ["h"], "h", T_FILL, False]], [["k", W.lower(), 0, ["h"], "h", T_FILL, False]], ["junk"], None,
+                [["k", W.lower(), T_FILL, ["h"], "h", T_FILL, False], ["k", W.lower(), T_FILL, ["h"], "h", T_FILL, False]]):
         st["stale_cursor_floors"] = bad
         path.write_text(json.dumps(st), encoding="utf-8")
         e2 = _engine(reset=False)

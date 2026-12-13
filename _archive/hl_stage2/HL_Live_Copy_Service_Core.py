@@ -13842,22 +13842,38 @@ class LiveCopyCore:
     @staticmethod
     def _distinct_execution_fills(fills: Iterable[LeaderFill]) -> List[LeaderFill]:
         # Dedup observations before size aggregation; competing feeds can appear in the same cycle.
-        seen: Dict[str, int] = {}
+        seen = set()
         out = []
         for fill in fills:
             key = LeaderFillIngestor.execution_key(fill.leader_wallet, fill.raw or {})
             if key and key == fill.leader_fill_id:
                 if key in seen:
-                    _kept = out[seen[key]]
-                    # fault 3: a stale WS snapshot copy is deferred to the poll, so when its EXACT POLL twin is in hand the twin is the one
-                    # that is processed; a twin that differs in any field never replaces it (the stale copy then stays deferred)
-                    if (stale_snapshot_replay_reason(_kept) and not stale_snapshot_replay_reason(fill)
-                            and (_kept.leader_wallet, _kept.coin, _kept.side, _kept.size, _kept.price, _kept.timestamp_ms)
-                            == (fill.leader_wallet, fill.coin, fill.side, fill.size, fill.price, fill.timestamp_ms)):
-                        out[seen[key]] = fill
                     continue
-                seen[key] = len(out)
+                seen.add(key)
             out.append(fill)
+        return out
+
+    @staticmethod
+    def _promote_exact_poll_twins(kept: List[LeaderFill], observed: Iterable[LeaderFill]) -> List[LeaderFill]:
+        """Fault 3. The selector keeps the FIRST observation of an execution, so a stale WS snapshot copy (deferred to the poll) can hide its own
+        POLL twin for a cycle. Run AFTER the stale-run collapse and late-close decisions (their inputs are untouched): a stale kept copy is replaced
+        only when every observation of that execution is economically and action-wise identical and the rival is a genuine, non-stale POLL copy."""
+        _observed = list(observed)
+        _facts = ("dir", "oid", "hash", "startPosition", "crossed")
+        def _same(a: LeaderFill, c: LeaderFill) -> bool:
+            if (a.leader_wallet, a.coin, a.side, a.size, a.price, a.timestamp_ms) != (c.leader_wallet, c.coin, c.side, c.size, c.price, c.timestamp_ms):
+                return False
+            ra, rc = a.raw or {}, c.raw or {}
+            return bool(ra.get("dir")) and ra.get("dir") == rc.get("dir") and all(ra[k] == rc[k] for k in _facts if k in ra and k in rc)
+        out = []
+        for f in kept:
+            _alts = [o for o in _observed if o is not f and o.leader_fill_id == f.leader_fill_id]
+            _poll = [o for o in _alts if str(getattr(o, "source", "") or "").upper() == "POLL" and not stale_snapshot_replay_reason(o)]
+            if (stale_snapshot_replay_reason(f) and _poll and all(_same(f, o) for o in _alts) and all(_same(_poll[0], o) for o in _poll)
+                    and LeaderFillIngestor.execution_key(f.leader_wallet, f.raw or {}) == f.leader_fill_id):
+                out.append(_poll[0])
+            else:
+                out.append(f)
         return out
 
     def _plan_batch(self, batch: List[LeaderFill]) -> List[LeaderFill]:
@@ -13879,7 +13895,7 @@ class LiveCopyCore:
             same_enable_side = bool(runs) and (pre_enable(runs[-1][-1].leader_wallet, runs[-1][-1].timestamp_ms)
                                                == pre_enable(f.leader_wallet, f.timestamp_ms))
             if (runs and same_enable_side and mergeable_fills(runs[-1][-1], f, proportional)
-                    and bool(stale_snapshot_replay_reason(runs[-1][-1])) == bool(stale_snapshot_replay_reason(f))  # a stale WS-only member never rides inside a healthy run (the merged head's source decides the whole run)
+                    and not stale_snapshot_replay_reason(runs[-1][-1]) and not stale_snapshot_replay_reason(f)  # a stale WS snapshot member never merges: each is judged and deferred on its own facts (the merged head's raw would decide for all)
                     and (room <= 0 or run_notional.get(id(runs[-1]), 0.0) + add <= room)):
                 runs[-1].append(f)
                 run_notional[id(runs[-1])] = run_notional.get(id(runs[-1]), 0.0) + add
@@ -13983,8 +13999,8 @@ class LiveCopyCore:
                     if not isinstance(_st0, dict):
                         raise RuntimeError("runtime state is not an object")
                     _recs = _st0.get("stale_cursor_floors")
-                    if _recs is not None and not isinstance(_recs, list):
-                        raise RuntimeError("stale_cursor_floors is not a list")
+                    if "stale_cursor_floors" in _st0 and not isinstance(_recs, list):
+                        raise RuntimeError("stale_cursor_floors is present but not a list")  # an ABSENT field (legacy file) is empty; a present null/object is not
                     _valid = []
                     for _r in (_recs or []):  # validate EVERY saved entry before installing any: partly valid custody is unverified, never an empty floor
                         _k, _w, _ts, _ids, _head, _first, _al = _r
@@ -13993,6 +14009,8 @@ class LiveCopyCore:
                                  and isinstance(_ids, list) and _ids and all(isinstance(i, (str, int)) for i in _ids) and isinstance(_al, bool))
                                 or not _ts or str(_head) not in {str(i) for i in _ids}):
                             raise RuntimeError("malformed saved stale floor")
+                        if any(_v[0] == _k for _v in _valid):
+                            raise RuntimeError("duplicate saved stale floor key")
                         _valid.append((_k, _w, _ts, _ids, _head, _first, _al))
                     for _k, _w, _ts, _ids, _head, _first, _al in _valid:
                         with self._queued_lock:
@@ -16636,7 +16654,8 @@ class LiveCopyCore:
             fills.sort(key=lambda f: (f.timestamp_ms, f.leader_fill_id))
             summary.leader_fills_seen = len(fills)
             # A quarantined fill is durably recoverable by exact identity; it cannot pin subsequent pages.
-            fills = self._distinct_execution_fills(f for f in fills if not self._hold_legacy_identity(f))
+            _observed = [f for f in fills if not self._hold_legacy_identity(f)]
+            fills = self._distinct_execution_fills(_observed)
             fills, _net_zero = collapse_stale_runs(fills, utc_now_ms(), self._already_handled, self.dedupe.snapshot_pre_enable())
             for _zf, _why in _net_zero:  # a stale run that netted to zero: enabled ids get rows and are marked handled
                 if self.dedupe.pre_enable(_zf.leader_wallet, _zf.timestamp_ms):
@@ -16651,6 +16670,7 @@ class LiveCopyCore:
                     coin=_zf.coin, action="NO_ACTION_CATCHUP_NET_ZERO", terminal_state="CATCHUP_NET_ZERO", engine_can_send="False",
                     notes=f"stale leader {_zf.side} {_zf.size} @ {_zf.price} at {_zf.timestamp_ms}: {_why}")
             closed_late = already_closed_late_entries(fills, utc_now_ms())
+            fills = self._promote_exact_poll_twins(fills, _observed)  # fault 3: after collapse and late-close, which keep their original inputs
             sync_fills: List[LeaderFill] = []
             for fill in fills:
                 why = closed_late.get(fill.leader_fill_id)

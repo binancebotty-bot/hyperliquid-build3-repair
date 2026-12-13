@@ -1,26 +1,34 @@
-"""Fault 3: a stale WS snapshot copy and its exact POLL twin: the POLL copy is the one that is processed, and a stale WS-only member never rides inside a POLL-headed merged run."""
+"""Fault 3: a stale WS snapshot copy whose EXACT POLL twin was observed is processed from the POLL twin AFTER the stale-run collapse and late-close
+decisions (their inputs are unchanged); the shared selector is untouched (first wins); stale members never merge into any run."""
 import os, sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("R16_OFFLINE_SANDBOX", "1")
-_d = tempfile.mkdtemp(prefix="fault3_")
-os.environ["HL_LIVE_COPY_AUDIT_DIR"] = _d
+os.environ["HL_LIVE_COPY_AUDIT_DIR"] = tempfile.mkdtemp(prefix="fault3_")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import HL_Live_Copy_Service_Core as core
 
 W = "0x" + "ab" * 20
-T = 1_700_000_000_000
+CUT = core.PROCESS_STARTED_AT_MS - core.STALE_REPLAY_GRACE_MS  # a stale test is: exchange or raw created_at time strictly before this
+OLD, NEW = CUT - 5_000, CUT + 5_000
 
 
-def mk(tid, source, ts, size=1.0, px=100.0):
-    raw = {"tid": tid, "dir": "Open Long"}
+def mk(tid, source, ts, size=1.0, px=100.0, dirn="Open Long", created=None, extra=None):
+    raw = {"tid": tid, "dir": dirn, "oid": 900 + tid, "startPosition": "0.0"}
+    raw.update(extra or {})
+    if created is not None:
+        raw["created_at_ms"] = created
     return core.LeaderFill(leader_fill_id=core.LeaderFillIngestor.execution_key(W, raw), leader_wallet=W, coin="BTC", side="BUY",
                            price=px, size=size, timestamp_ms=ts, source=source, raw=raw)
 
 
-def distinct(fills):
-    return core.LiveCopyCore._distinct_execution_fills(fills)
+def stale(f):
+    return bool(core.stale_snapshot_replay_reason(f))
+
+
+def promote(kept, observed):
+    return core.LiveCopyCore._promote_exact_poll_twins(kept, observed)
 
 
 def engine():
@@ -42,39 +50,62 @@ def ids(f):
     return [f.leader_fill_id] + list((f.raw or {}).get("merged_fill_ids") or [])
 
 
-def test_stale_snapshot_copy_yields_to_its_exact_poll_twin():
-    a_ws, a_poll = mk(1, "WS_SNAPSHOT", T), mk(1, "POLL", T)
-    assert core.stale_snapshot_replay_reason(a_ws) and not core.stale_snapshot_replay_reason(a_poll)
-    out = distinct([a_ws, a_poll])
-    assert len(out) == 1 and out[0].source == "POLL", "the stale WS copy won over its exact POLL twin: %s" % [f.source for f in out]
+def test_the_shared_selector_is_untouched_and_first_wins():
+    a_ws, a_poll = mk(1, "WS_SNAPSHOT", OLD), mk(1, "POLL", OLD)
+    assert stale(a_ws) and not stale(a_poll)  # fixture: the POLL copy is judged by its source, not its age
+    out = core.LiveCopyCore._distinct_execution_fills([a_ws, a_poll])
+    assert len(out) == 1 and out[0].source == "WS_SNAPSHOT"
 
 
-def test_a_conflicting_twin_never_promotes():
-    out = distinct([mk(2, "WS_SNAPSHOT", T, size=1.0), mk(2, "POLL", T, size=2.0)])
-    assert len(out) == 1 and out[0].source == "WS_SNAPSHOT", "a POLL copy that differs from the WS copy was promoted"
+def test_exact_poll_twin_replaces_the_stale_ws_copy_after_selection():
+    a_ws, a_poll = mk(2, "WS_SNAPSHOT", OLD), mk(2, "POLL", OLD)
+    kept = core.LiveCopyCore._distinct_execution_fills([a_ws, a_poll])
+    out = promote(kept, [a_ws, a_poll])
+    assert [f.source for f in out] == ["POLL"] and out[0].leader_fill_id == a_ws.leader_fill_id
 
 
-def test_a_non_stale_first_copy_keeps_first_wins():
-    out = distinct([mk(3, "WS_CAPTURED", T), mk(3, "POLL", T)])
-    assert len(out) == 1 and out[0].source == "WS_CAPTURED"
+def test_nothing_else_may_promote():
+    base = mk(3, "WS_SNAPSHOT", OLD)
+    cases = {
+        "WS_CAPTURED rival is not POLL": [base, mk(3, "WS_CAPTURED", OLD)],
+        "size differs": [base, mk(3, "POLL", OLD, size=2.0)],
+        "price differs": [base, mk(3, "POLL", OLD, px=101.0)],
+        "action differs (BUY can be Close Short)": [base, mk(3, "POLL", OLD, dirn="Close Short")],
+        "oid differs": [base, mk(3, "POLL", OLD, extra={"oid": 1})],
+        "startPosition differs": [base, mk(3, "POLL", OLD, extra={"startPosition": "5.0"})],
+        "an earlier conflicting rival": [mk(3, "WS_SNAPSHOT", OLD, size=9.0), base, mk(3, "POLL", OLD)],
+        "two POLL rivals that disagree": [base, mk(3, "POLL", OLD), mk(3, "POLL", OLD, size=3.0)],
+        "the dir field missing on the twin": [base, core.LeaderFill(leader_fill_id=base.leader_fill_id, leader_wallet=W, coin="BTC", side="BUY", price=100.0, size=1.0,
+                                                                    timestamp_ms=OLD, source="POLL", raw={"tid": 3})],
+    }
+    for name, obs in cases.items():
+        kept = core.LiveCopyCore._distinct_execution_fills(obs)
+        out = promote(kept, obs)
+        assert [f.source for f in out] == [kept[0].source], "promoted although: %s -> %s" % (name, [f.source for f in out])
 
 
-def test_promoted_a_and_healthy_h_merge_but_stale_only_b_never_joins_them():
-    a, h = mk(10, "POLL", T), mk(11, "POLL", T + 1)
-    b = mk(12, "WS_SNAPSHOT", T + 2)
-    assert core.stale_snapshot_replay_reason(b) and not core.stale_snapshot_replay_reason(h)
-    out = plan([a, h, b])
-    runs = [ids(f) for f in out]
-    assert [a.leader_fill_id, h.leader_fill_id] in [sorted(r, key=[a.leader_fill_id, h.leader_fill_id].index) for r in runs if len(r) == 2], "A+H no longer merge: %s" % runs
-    assert all(b.leader_fill_id not in r or r == [b.leader_fill_id] for r in runs), "stale-only B rode inside a merged POLL-headed run: %s" % runs
+def test_a_stale_member_never_merges_and_healthy_members_still_do():
+    a, h = mk(10, "POLL", NEW), mk(11, "POLL", NEW + 1)
+    b = mk(12, "WS_SNAPSHOT", OLD + 2)
+    assert stale(b) and not stale(a) and not stale(h)
+    for order in ((a, h, b), (b, a, h), (a, b, h)):
+        out = plan(list(order))
+        runs = [ids(f) for f in out]
+        flat = sorted(i for r in runs for i in r)
+        assert flat == sorted([a.leader_fill_id, h.leader_fill_id, b.leader_fill_id]), "an id disappeared or doubled: %s" % runs
+        assert [b.leader_fill_id] in runs, "B is not standalone: %s" % runs
+        if order == (a, h, b):
+            assert sorted([a.leader_fill_id, h.leader_fill_id]) in [sorted(r) for r in runs], "A+H no longer merge: %s" % runs
+        assert stale(next(f for f in out if f.leader_fill_id == b.leader_fill_id)), "B lost its stale status"
 
 
-def test_stale_only_b_before_a_and_after_h_is_isolated_in_every_order():
-    for order in ((12, 10, 11), (10, 12, 11), (10, 11, 12)):
-        base = {10: mk(10, "POLL", T + 1), 11: mk(11, "POLL", T + 3), 12: mk(12, "WS_SNAPSHOT", T + (0 if order[0] == 12 else 2 if order[1] == 12 else 4))}
-        out = plan([base[i] for i in order])
-        bid = base[12].leader_fill_id
-        assert all(bid not in ids(f) or ids(f) == [bid] for f in out), "B merged with healthy fills in order %s: %s" % (order, [ids(f) for f in out])
+def test_two_stale_members_by_different_clocks_are_never_merged():
+    a = mk(20, "WS_SNAPSHOT", CUT - 1)  # stale by the exchange timestamp only
+    b = mk(21, "WS_SNAPSHOT", CUT + 1, created=CUT - 1)  # fresh exchange time, stale by raw created_at_ms
+    assert stale(a) and stale(b)
+    out = plan([a, b])
+    assert sorted(ids(f)[0] for f in out) == sorted([a.leader_fill_id, b.leader_fill_id]) and all(len(ids(f)) == 1 for f in out), "stale members merged: %s" % [ids(f) for f in out]
+    assert all(stale(f) for f in out), "a merged aggregate lost its stale disposition"
 
 
 if __name__ == "__main__":
