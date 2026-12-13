@@ -395,6 +395,29 @@ def test_concurrent_first_load_is_one_barrier_and_never_exposes_an_empty_map():
     assert seen["after_second_caller"] == 1, "the second caller returned before the saved floor was installed (empty map exposed)"
 
 
+def test_an_alert_claimed_but_not_yet_written_is_never_saved_as_alerted():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _fill("ac1"))
+        seen = {}
+        def append(*a, _e=e, **k):  # at the moment the row is being written, another writer persists the floors
+            core.LiveCopyCore._persist_stale_floors(_e)
+            seen["saved"] = [r[6] for r in (core.load_json(core.CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors") or []]
+            raise RuntimeError("crash before the row is durable")
+        e.audit.append_reconciliation = append
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert seen.get("saved") == [False], "a claimed-but-unwritten alert was saved as done: a crash here would lose the alert forever: %s" % seen
+        e2 = _engine(reset=False)  # restart after the failed write: the alert is still owed
+        e2.audit.append_reconciliation = lambda *a, **k: e2.rows.append((a, k))
+        core.LiveCopyCore._load_stale_floors(e2)
+        core.LiveCopyCore._alert_stale_holds(e2)
+        assert len(e2.rows) == 1, "the owed alert was not raised after the restart"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
 def test_stale_rows_never_suppress_a_later_named_terminal_in_the_same_process():
     d = Path(tempfile.mkdtemp(prefix="stale_rowed_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
