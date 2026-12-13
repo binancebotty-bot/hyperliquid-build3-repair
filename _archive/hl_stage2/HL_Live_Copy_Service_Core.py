@@ -13955,7 +13955,10 @@ class LiveCopyCore:
                 if self.__dict__.get("_stale_loaded"):
                     return  # another caller finished the restore while this one waited
                 try:
-                    _recs = (load_json(CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors")
+                    _st0 = load_json_strict(CORE_RUNTIME_STATE_FILE, {})  # only a MISSING file is an empty restore; unreadable/malformed raises
+                    if not isinstance(_st0, dict):
+                        raise RuntimeError("runtime state is not an object")
+                    _recs = _st0.get("stale_cursor_floors")
                     for _r in (_recs if isinstance(_recs, list) else []):
                         try:
                             _k, _w, _ts, _ids, _head, _first, _al = _r
@@ -13973,6 +13976,10 @@ class LiveCopyCore:
                     log_error("stale_floor_load", _e)
 
     def _persist_stale_floors(self) -> None:
+        self._load_stale_floors()
+        if not self.__dict__.get("_stale_loaded"):
+            log_error("stale_floor_persist", "saved custody unverified (state unreadable): not writing; floors stay in memory")
+            return
         try:
             with RUNTIME_STATE_LOCK:  # the snapshot is taken INSIDE the write lock, so the last writer always saves the newest map
                 with self._queued_lock:
@@ -13980,7 +13987,7 @@ class LiveCopyCore:
                     _meta = dict(self.__dict__.get("_stale_meta") or {})
                 _recs = [[k, v[0], v[1], list(v[2]), v[3], int((_meta.get(k) or [utc_now_ms(), False])[0]), bool((_meta.get(k) or [0, False])[1])]
                          for k, v in _fl.items()]
-                _st = load_json(CORE_RUNTIME_STATE_FILE, {})
+                _st = load_json_strict(CORE_RUNTIME_STATE_FILE, {})  # unreadable state raises: never overwrite what cannot be read
                 if isinstance(_st, dict):
                     _st["stale_cursor_floors"] = _recs
                     atomic_write_json(CORE_RUNTIME_STATE_FILE, _st, durable=True)

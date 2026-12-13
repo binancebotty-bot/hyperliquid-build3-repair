@@ -354,45 +354,101 @@ def test_unresolved_hold_raises_one_named_alert_row_and_it_is_not_proof():
         core.STALE_HOLD_ALERT_SEC = saved
 
 
+class _ObservedLock:
+    """RLock stand-in that records when a second thread is blocked on it (observed barrier state, no sleeps)."""
+    def __init__(self):
+        self._l = threading.RLock()
+        self.waiting = threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self._l.acquire(False):
+            return True
+        self.waiting.set()
+        return self._l.acquire(blocking, timeout) if blocking else False
+
+    def release(self):
+        self._l.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *a):
+        self.release()
+
+
 def test_two_writers_cannot_lose_a_published_floor_to_a_stale_snapshot():
     e = _engine()
-    _hold(e, _fill("tw1"))  # floor A is published and saved
-    done = threading.Event()
-    core.RUNTIME_STATE_LOCK.acquire()  # the state write lock is busy: writer A parks here
+    _hold(e, _fill("tw1"))  # floor X is published and saved
+    lock = _ObservedLock()
+    real, core.RUNTIME_STATE_LOCK = core.RUNTIME_STATE_LOCK, lock
     try:
+        lock.acquire()  # the state write lock is busy
+        done = threading.Event()
         t = threading.Thread(target=lambda: (core.LiveCopyCore._persist_stale_floors(e), done.set()))
         t.start()
-        time.sleep(0.4)  # writer A is now waiting at the write lock
-        with e._queued_lock:  # floor B is published meanwhile (its own save is not under test here)
+        assert lock.waiting.wait(5), "writer never reached the write-lock barrier"  # observed: the older writer is parked at the lock
+        with e._queued_lock:  # floor Y is published meanwhile
             e._stale_floor["%s:tw2" % W] = (W.lower(), T_FILL + 5, ("tw2",), "tw2")
             e.__dict__.setdefault("_stale_meta", {})["%s:tw2" % W] = [1, False]
+        lock.release()
+        assert done.wait(5), "older writer never finished"
+        t.join(5)
     finally:
-        core.RUNTIME_STATE_LOCK.release()
-    assert done.wait(5), "writer A never finished"
+        core.RUNTIME_STATE_LOCK = real
     saved = (core.load_json(core.CORE_RUNTIME_STATE_FILE, {}) or {}).get("stale_cursor_floors") or []
-    assert {r[0] for r in saved} == {"%s:tw1" % W, "%s:tw2" % W}, "a writer saved a snapshot taken BEFORE it held the write lock and dropped floor B: %s" % [r[0][-6:] for r in saved]
+    assert {r[0] for r in saved} == {"%s:tw1" % W, "%s:tw2" % W}, "the older writer saved a snapshot taken before it held the write lock and dropped Y: %s" % [r[0][-6:] for r in saved]
 
 
 def test_concurrent_first_load_is_one_barrier_and_never_exposes_an_empty_map():
     e = _engine()
     _hold(e, _fill("ld1"))
     e2 = _engine(reset=False)
-    real = core.load_json
-    def slow(path, default=None, _real=real):
-        time.sleep(0.5)
-        return _real(path, default)
-    core.load_json = slow
+    lock = _ObservedLock()
+    real_lock, real_load = core.RUNTIME_STATE_LOCK, core.load_json_strict
+    in_restore, go = threading.Event(), threading.Event()
+    def slow(path, default=None):
+        in_restore.set()
+        assert go.wait(5)
+        return real_load(path, default)
+    core.RUNTIME_STATE_LOCK, core.load_json_strict = lock, slow
     seen = {}
     try:
         t1 = threading.Thread(target=lambda: core.LiveCopyCore._load_stale_floors(e2))
         t1.start()
-        time.sleep(0.1)  # loader 1 is inside the restore
-        core.LiveCopyCore._load_stale_floors(e2)  # a second caller must wait for the restore, not skip it
-        seen["after_second_caller"] = len(e2.__dict__.get("_stale_floor") or {})
-        t1.join(5)
+        assert in_restore.wait(5), "first loader never entered the restore"
+        def second():
+            core.LiveCopyCore._load_stale_floors(e2)
+            seen["floors_when_second_returned"] = len(e2.__dict__.get("_stale_floor") or {})
+        t2 = threading.Thread(target=second)
+        t2.start()
+        assert lock.waiting.wait(5), "second caller was not blocked behind the restore"  # observed barrier
+        go.set()
+        t1.join(5); t2.join(5)
     finally:
-        core.load_json = real
-    assert seen["after_second_caller"] == 1, "the second caller returned before the saved floor was installed (empty map exposed)"
+        core.RUNTIME_STATE_LOCK, core.load_json_strict = real_lock, real_load
+    assert seen.get("floors_when_second_returned") == 1, "the second caller returned before the saved floor was installed: %s" % seen
+
+
+def test_unreadable_saved_state_is_not_an_empty_restore_and_is_never_overwritten():
+    e = _engine()
+    _hold(e, _fill("ur1"))  # X saved
+    path = core.CORE_RUNTIME_STATE_FILE
+    good = path.read_text(encoding="utf-8")
+    e2 = _engine(reset=False)
+    path.write_text("{ not json", encoding="utf-8")  # the state file is unreadable at restart
+    try:
+        core.LiveCopyCore._load_stale_floors(e2)
+        assert not e2.__dict__.get("_stale_loaded"), "an unreadable state was accepted as a successful empty restore"
+        _hold(e2, _fill("ur2"))  # Y registered while custody is unverified
+        assert path.read_text(encoding="utf-8") == "{ not json", "a write replaced the unreadable state (last known custody destroyed)"
+    finally:
+        path.write_text(good, encoding="utf-8")  # the state becomes readable again
+    core.LiveCopyCore._load_stale_floors(e2)
+    core.LiveCopyCore._persist_stale_floors(e2)
+    saved = {r[0] for r in (core.load_json(path, {}) or {}).get("stale_cursor_floors") or []}
+    assert saved == {"%s:ur1" % W, "%s:ur2" % W}, "after recovery the saved custody lost X or Y: %s" % sorted(x[-6:] for x in saved)
+    assert core.LiveCopyCore.leader_cursor_next(e2, W, T_FILL + 9_000_000) == T_FILL
 
 
 def test_an_alert_claimed_but_not_yet_written_is_never_saved_as_alerted():
