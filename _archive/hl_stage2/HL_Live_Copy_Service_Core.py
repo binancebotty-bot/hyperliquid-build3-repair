@@ -1358,9 +1358,7 @@ def persist_leader_poll_cursors(state_path: Path, cursor_updates: Dict[str, int]
                                 poll_status: str, now_ms: int) -> None:
     """Save the leader poll cursors (every wallet seen; a wallet leaving the roster keeps its cursor) and the poll status, under the runtime state lock."""
     with RUNTIME_STATE_LOCK:
-        _cs = load_json(state_path, {})
-        if not isinstance(_cs, dict):
-            _cs = {}
+        _cs = load_state_for_rewrite(state_path)  # unreadable custody raises: the caller logs it and no cursor is committed
         _active = {str(w).lower() for w in active_wallets}
         _ec = _cs.get("last_leader_poll_cursor_ms")
         _ec = {str(w).lower(): v for w, v in _ec.items()} if isinstance(_ec, dict) else {}  # L8: keep absent wallets' cursors
@@ -1659,6 +1657,15 @@ def load_json_strict(path: Path, default: Any) -> Any:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: {exc}") from exc
+
+
+def load_state_for_rewrite(path: Path) -> Dict[str, Any]:
+    """Every read-modify-write of the runtime state file starts here: a MISSING file is empty, but an unreadable or non-object
+    file raises, so no writer ever replaces custody it could not read with a rebuilt file that has lost the stale floors."""
+    _st = load_json_strict(path, {})
+    if not isinstance(_st, dict):
+        raise RuntimeError(f"SETTINGS_UNREADABLE: {path}: not an object")
+    return _st
 
 
 _HEADER_OK: Dict[str, Tuple[Tuple[str, ...], int, int, int]] = {}  # path -> (columns checked, st_dev, st_ino, size after OUR last append): the header is read once per file, not per append
@@ -13495,7 +13502,11 @@ class ServiceStateWriter:
             RUNTIME_STATE_LOCK.release()
 
     def _write_core_state(self, payload: Dict[str, Any], dedupe: "DedupeStore", _eff_gc: Dict[str, Any]) -> None:
-        _existing_rt = load_json(CORE_RUNTIME_STATE_FILE, {})
+        try:
+            _existing_rt = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)
+        except Exception as _ue:
+            log_error("core_state_unreadable", _ue)  # never rebuild a file that cannot be read: its stale floors would be lost
+            return
         _last_copy_poll_ms = copy_cursor_ms()  # mirrored here for older readers; the copy thread owns it
         _last_leader_poll_status = ""
         _last_leader_poll_status_ms = 0
@@ -13564,10 +13575,14 @@ class LiveCopyCore:
         if not self.dedupe.live_start_ms:
             self.dedupe.live_start_ms = utc_now_ms()
             with RUNTIME_STATE_LOCK:  # persist now: a restart before any cycle write must keep this cutover
-                _rt = load_json(CORE_RUNTIME_STATE_FILE, {})
-                _rt = _rt if isinstance(_rt, dict) else {}
-                _rt["live_start_ms"] = self.dedupe.live_start_ms
-                atomic_write_json(CORE_RUNTIME_STATE_FILE, _rt)
+                try:
+                    _rt = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)
+                except Exception as _ue:
+                    log_error("core_state_unreadable", _ue)
+                    _rt = None
+                if _rt is not None:
+                    _rt["live_start_ms"] = self.dedupe.live_start_ms
+                    atomic_write_json(CORE_RUNTIME_STATE_FILE, _rt)
         self.wallets = self.cfg.stream_wallets()
         self._send_lock = TimedLock()  # held for local ledger/intent work only: no network call under it (run 5)
         # PRE-SEND IDEMPOTENCY GUARD â€" plain Lock (not RLock), so re-entrancy from the
@@ -13968,18 +13983,24 @@ class LiveCopyCore:
                     if not isinstance(_st0, dict):
                         raise RuntimeError("runtime state is not an object")
                     _recs = _st0.get("stale_cursor_floors")
-                    for _r in (_recs if isinstance(_recs, list) else []):
-                        try:
-                            _k, _w, _ts, _ids, _head, _first, _al = _r
-                            _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
-                            if not (isinstance(_k, str) and isinstance(_w, str) and isinstance(_head, str) and isinstance(_ids, list)) or not _ts:
-                                log_error("stale_floor_load", "skipped a malformed saved floor")
-                                continue
-                            with self._queued_lock:
-                                self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
-                                self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [_first or utc_now_ms(), bool(_al)])
-                        except Exception as _e1:
-                            log_error("stale_floor_load", _e1)
+                    if _recs is not None and not isinstance(_recs, list):
+                        raise RuntimeError("stale_cursor_floors is not a list")
+                    _valid = []
+                    for _r in (_recs or []):  # validate EVERY saved entry before installing any: partly valid custody is unverified, never an empty floor
+                        _k, _w, _ts, _ids, _head, _first, _al = _r
+                        _ts, _first = canonical_cursor_ms(_ts), canonical_cursor_ms(_first)
+                        if (not (isinstance(_k, str) and _k and isinstance(_w, str) and _w == _w.lower() and _w and isinstance(_head, str) and _head
+                                 and isinstance(_ids, list) and _ids and all(isinstance(i, (str, int)) for i in _ids) and isinstance(_al, bool))
+                                or not _ts or str(_head) not in {str(i) for i in _ids}):
+                            raise RuntimeError("malformed saved stale floor")
+                        _valid.append((_k, _w, _ts, _ids, _head, _first, _al))
+                    for _k, _w, _ts, _ids, _head, _first, _al in _valid:
+                        with self._queued_lock:
+                            self.__dict__.setdefault("_stale_floor", {}).setdefault(_k, (_w, _ts, tuple(sorted(str(i) for i in _ids)), _head))
+                            self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [_first or utc_now_ms(), bool(_al)])
+                            if _k not in self.__dict__.setdefault("_stale_mut", {}):
+                                self.__dict__["_stale_mut_seq"] = self.__dict__.get("_stale_mut_seq", 0) + 1
+                                self.__dict__["_stale_mut"][_k] = self.__dict__["_stale_mut_seq"]
                     self.__dict__["_stale_loaded"] = True  # published only after the restore is complete; a read failure is retried
                 except Exception as _e:
                     log_error("stale_floor_load", _e)
@@ -14011,7 +14032,7 @@ class LiveCopyCore:
                     if not (self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[1]
                     and _now - int((self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[0]) >= int(STALE_HOLD_ALERT_SEC * 1000)]
             _claimed = self.__dict__.setdefault("_stale_alert_claimed", {})
-            _gen = {k: (int(self.__dict__["_stale_meta"][k][0]), v[2], v[3]) for k, v in _due}  # the hold generation = first_seen + exact membership + head
+            _gen = {k: (self.__dict__.get("_stale_mut") or {}).get(k, 0) for k, v in _due}  # the hold generation = its monotonic mutation id
             _due = [(k, v) for k, v in _due if _claimed.get(k) != _gen[k]]
             _claimed.update({k: _gen[k] for k, _v in _due})  # in-memory claim per generation: a concurrent evaluation cannot alert the same hold twice; NOT saved until the row is written
         _any = False
@@ -14023,8 +14044,7 @@ class LiveCopyCore:
                     engine_can_send=False, notes=f"severity=CRITICAL; stale hold has no outcome after {STALE_HOLD_ALERT_SEC:.0f}s; members={len(v[2])}; the provider may no longer return them")
                 with self._queued_lock:
                     _m = self.__dict__.get("_stale_meta", {}).get(k)
-                    _f = self.__dict__.get("_stale_floor", {}).get(k)
-                    if _m and _f and (int(_m[0]), _f[2], _f[3]) == _gen[k]:  # only the generation this append described is acknowledged
+                    if _m and (self.__dict__.get("_stale_mut") or {}).get(k, 0) == _gen[k]:  # only the generation this append described is acknowledged
                         _m[1] = True  # saved as alerted only AFTER the row exists (at-least-once across a crash)
                 _any = True
             except Exception as _e:
@@ -14052,8 +14072,11 @@ class LiveCopyCore:
             _old = self.__dict__.setdefault("_stale_floor", {}).get(_k)
             self.__dict__["_stale_floor"][_k] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
             _m = self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [utc_now_ms(), False])
-            if _old is not None and _old[2:] != (tuple(sorted(ids)), str(fill.leader_fill_id)):
-                _m[1] = False  # membership changed: this is a NEW hold to alert on (its age is kept); an old alert never described it
+            if _old is None or _old[2:] != (tuple(sorted(ids)), str(fill.leader_fill_id)):
+                self.__dict__["_stale_mut_seq"] = self.__dict__.get("_stale_mut_seq", 0) + 1  # every real mutation is a new generation, independent of age
+                self.__dict__.setdefault("_stale_mut", {})[_k] = self.__dict__["_stale_mut_seq"]
+                if _old is not None:
+                    _m[1] = False  # membership changed: a NEW hold to alert on (its age is kept); an old alert never described it
         self._persist_stale_floors()
         try:
             rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it
@@ -16305,10 +16328,14 @@ class LiveCopyCore:
                     summary.copy_account_status = "COPY_ACCOUNT_CUTOVER_CHECKPOINT_RETRY"
                     return {"status": summary.copy_account_status}
                 with RUNTIME_STATE_LOCK:
-                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    state_update = state_update if isinstance(state_update, dict) else {}
-                    state_update.update(self.dedupe.export())
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+                    try:
+                        state_update = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)
+                    except Exception as _ue:
+                        log_error("core_state_unreadable", _ue)
+                        state_update = None
+                    if state_update is not None:  # a failed WRITE still propagates (checkpoint retry); only an unreadable file is left alone
+                        state_update.update(self.dedupe.export())
+                        atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             if not hot and not baseline_just_set:
                 # Keep the small file authoritative even if it did not previously exist.
                 # Do not overwrite any new custody written earlier in this poll.
@@ -16320,20 +16347,28 @@ class LiveCopyCore:
                     summary.copy_account_status = "COPY_ACCOUNT_NONHOT_CHECKPOINT_RETRY"
                     return {"status": summary.copy_account_status}
                 with RUNTIME_STATE_LOCK:
-                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    state_update = state_update if isinstance(state_update, dict) else {}
-                    state_update["last_copy_poll_ms"] = next_cursor
-                    state_update.update(self.dedupe.export())
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+                    try:
+                        state_update = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)
+                    except Exception as _ue:
+                        log_error("core_state_unreadable", _ue)
+                        state_update = None
+                    if state_update is not None:
+                        state_update["last_copy_poll_ms"] = next_cursor
+                        state_update.update(self.dedupe.export())
+                        atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             with prof("copy_state_write"):
                 atomic_write_json(COPY_POLL_STATE_FILE, small, durable=bool(baseline_skipped_ids or baseline_promoted_ids))
             if not hot and baseline_just_set:  # existing mirror order for the first baseline only
                 with RUNTIME_STATE_LOCK:
-                    state_update = load_json(CORE_RUNTIME_STATE_FILE, {})
-                    state_update = state_update if isinstance(state_update, dict) else {}
-                    state_update["last_copy_poll_ms"] = next_cursor
-                    state_update.update(self.dedupe.export())
-                    atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
+                    try:
+                        state_update = load_state_for_rewrite(CORE_RUNTIME_STATE_FILE)
+                    except Exception as _ue:
+                        log_error("core_state_unreadable", _ue)
+                        state_update = None
+                    if state_update is not None:
+                        state_update["last_copy_poll_ms"] = next_cursor
+                        state_update.update(self.dedupe.export())
+                        atomic_write_json(CORE_RUNTIME_STATE_FILE, state_update)
             summary.last_copy_poll_age_ms = 0
             self._copy_last = stats
             return stats

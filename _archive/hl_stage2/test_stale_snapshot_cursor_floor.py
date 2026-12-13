@@ -3,6 +3,7 @@ cursor stays at or before the fill time, so the cursor must not pass a stale-def
 Red on the pin: the cursor moved past (fills were then never decided). Run: python test_stale_snapshot_cursor_floor.py"""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -482,6 +483,8 @@ def _replace_hold(e, key, ts_first):
         e.__dict__["_stale_alert_claimed"].pop(key, None) if isinstance(e.__dict__.get("_stale_alert_claimed"), dict) else e.__dict__.get("_stale_alert_claimed", set()).discard(key)
         e.__dict__["_stale_floor"][key] = fl
         e.__dict__["_stale_meta"][key] = [ts_first, False]
+        e.__dict__["_stale_mut_seq"] = e.__dict__.get("_stale_mut_seq", 0) + 1  # what the real registrar does for every mutation
+        e.__dict__.setdefault("_stale_mut", {})[key] = e.__dict__["_stale_mut_seq"]
 
 
 def test_an_old_alert_completion_never_acknowledges_a_replacement_generation():
@@ -559,6 +562,85 @@ def test_an_already_alerted_head_that_gains_members_alerts_again():
         _hold(e, _head_with("hm2", ["hm2b"]))
         core.LiveCopyCore._alert_stale_holds(e)
         assert len(rows) == 2, "a hold that gained members after its alert was never alerted as the new hold"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_no_shared_state_writer_replaces_an_unreadable_custody_file():
+    e = _engine()
+    _hold(e, _fill("sw1"))
+    path = core.CORE_RUNTIME_STATE_FILE
+    good = path.read_text(encoding="utf-8")
+    path.write_text("{ not json", encoding="utf-8")
+    try:
+        try:  # an actual successful NO-FILL poll cursor commit
+            core.persist_leader_poll_cursors(path, {W.lower(): T_FILL + 9_000_000}, [W], "POLL_OK", T_FILL + 9_000_000)
+        except Exception:
+            pass
+        assert path.read_text(encoding="utf-8") == "{ not json", "persist_leader_poll_cursors replaced the unreadable custody file with an advanced cursor"
+        e2 = _engine(reset=False)
+        e2.dedupe = SimpleNamespace(export=lambda: {"x": 1})
+        try:
+            core.LiveCopyCore._write_core_state(e2, {}, e2.dedupe, {})
+        except Exception:
+            pass
+        assert path.read_text(encoding="utf-8") == "{ not json", "_write_core_state rebuilt the unreadable custody file"
+    finally:
+        path.write_text(good, encoding="utf-8")
+    e3 = _engine(reset=False)
+    assert core.LiveCopyCore.leader_cursor_next(e3, W, T_FILL + 9_000_000) == T_FILL, "exact custody restored: the capped resume did not hold"
+
+
+def test_a_malformed_saved_floor_entry_is_unverified_custody_not_an_empty_floor():
+    e = _engine()
+    _hold(e, _fill("mf1"))
+    path = core.CORE_RUNTIME_STATE_FILE
+    st = core.load_json(path, {})
+    good = path.read_text(encoding="utf-8")
+    for bad in ({"not": "a list"}, [["k", W.lower(), T_FILL, [], "h", T_FILL, False]], [["k", W.lower(), T_FILL, ["h"], "h", T_FILL, "yes"]],
+                [["k", W.upper() + "X", T_FILL, ["h"], "h", T_FILL, False]], [["k", W.lower(), 0, ["h"], "h", T_FILL, False]], ["junk"]):
+        st["stale_cursor_floors"] = bad
+        path.write_text(json.dumps(st), encoding="utf-8")
+        e2 = _engine(reset=False)
+        core.LiveCopyCore._load_stale_floors(e2)
+        assert not e2.__dict__.get("_stale_loaded"), "partially invalid custody was published as loaded: %r" % (bad,)
+    path.write_text(good, encoding="utf-8")
+
+
+def test_h_to_hb_to_h_through_the_real_registrar_is_a_new_alert_each_time():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _head_with("hx1", []))
+        rows = []
+        e.audit.append_reconciliation = lambda *a, **k: rows.append(a)
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 1
+        _hold(e, _head_with("hx1", ["hx1b"]))
+        _hold(e, _head_with("hx1", []))  # the membership returns to H before any evaluation
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 2, "the recreated H aliased the old alerted H claim and was skipped"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_an_in_flight_h_completion_never_acknowledges_a_recreated_h():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _head_with("hx2", []))
+        key = next(iter(e.__dict__["_stale_floor"]))
+        rows = []
+        def append(*a, _e=e, **k):
+            rows.append(a)
+            if len(rows) == 1:
+                _hold(_e, _head_with("hx2", ["hx2b"]))
+                _hold(_e, _head_with("hx2", []))  # H -> H+B -> H while the first H alert is outstanding
+        e.audit.append_reconciliation = append
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert e.__dict__["_stale_meta"][key][1] is False, "the old H completion acknowledged the recreated H"
     finally:
         core.STALE_HOLD_ALERT_SEC = saved
 
