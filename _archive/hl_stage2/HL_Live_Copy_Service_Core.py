@@ -821,6 +821,7 @@ ORDER_INTENT_FIELDS = [
     "sleeve_id", "position_id", "position_direction_before", "wallet_position_before",
     "coin_net_before", "reduce_only_intended", "reduce_only_sent_planned",
     "marketable_bps", "max_close_adverse_diff_pct", "min_notional", "notes",
+    "leader_fill_time_ms", "expected_size", "sizing_inputs",
 ]
 
 SEND_ATTEMPT_FIELDS = [
@@ -3581,6 +3582,9 @@ class Intent:
     reduce_only_sent_planned: bool
     created_at_ms: int = 0
     notes: str = ""
+    leader_fill_time_ms: int = 0
+    expected_size: float = 0.0
+    sizing_inputs: str = ""
 
     @property
     def send_allowed(self) -> bool:
@@ -5005,6 +5009,9 @@ class AuditLogWriter:
             "max_close_adverse_diff_pct": "",
             "min_notional": "",
             "notes": intent.notes,
+            "leader_fill_time_ms": int(intent.leader_fill_time_ms or getattr(intent.fill, "timestamp_ms", 0) or 0),
+            "expected_size": intent.expected_size if intent.expected_size else intent.copy_size,
+            "sizing_inputs": intent.sizing_inputs,
         })
 
     def _note_fill_row(self, fid: Any, state: Any = "") -> None:
@@ -5401,11 +5408,33 @@ class IntentBuilder:
             sleeve["signed_size"] = previous_size
         return [close_intent, open_intent]
 
+    def _sizing_inputs_json(self, wallet: str, fill: LeaderFill, copy_notional: float, copy_size: float) -> str:
+        """ITEM 4: the sizing inputs that produced this intent's size, stored on the intent row so a per-fill
+        decision can be re-derived without the live config or the leader's historical equity."""
+        wc = self.cfg.wallet_cfg(wallet)
+        payload = {
+            "copy_mode": self.cfg.copy_mode(wallet),
+            "wallet_mode": self.cfg.wallet_mode(wallet),
+            "fixed_notional": self.cfg.fixed_notional(wallet),
+            "norm_base": fnum(wc.get("norm_base"), 0.0),
+            "leader_price": fnum(fill.price, 0.0),
+            "leader_size": fnum(fill.size, 0.0),
+            "leader_notional": fnum(fill.notional, 0.0),
+            "copy_notional": fnum(copy_notional, 0.0),
+            "copy_size": fnum(copy_size, 0.0),
+            "min_notional": self.cfg.min_notional(),
+            "max_order_notional": self.cfg.max_order_notional(),
+            "marketable_bps": self.cfg.marketable_bps(),
+            "max_wallet_exposure": self.cfg.max_wallet_exposure(wallet),
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
     def build(self, fill: LeaderFill, entry_block_reason: str = "") -> Intent:
         wallet = fill.leader_wallet
         coin = fill.coin
         wallet_mode = self.cfg.wallet_mode(wallet)
         copy_mode = self.cfg.copy_mode(wallet)
+        _sizing_inputs = self._sizing_inputs_json(wallet, fill, 0.0, 0.0)
         sleeve_id = self.ledger.sleeve_id(wallet, coin)
         before = self.ledger.wallet_coin_position(wallet, coin)
         direction_before = self.ledger.direction_from_size(before)
@@ -5423,6 +5452,7 @@ class IntentBuilder:
                 position_direction_before=direction_before, wallet_position_before=before,
                 coin_net_before=self.ledger.coin_net(coin), reduce_only_intended=False,
                 reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                leader_fill_time_ms=int(fill.timestamp_ms or 0), expected_size=0.0, sizing_inputs=_sizing_inputs,
                 notes=f"lifecycle={lifecycle};blocked_before_sizing=true",
             )
         copy_notional = self._copy_notional(wallet, fill)
@@ -5464,6 +5494,7 @@ class IntentBuilder:
                         sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
                         wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
                         reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                        leader_fill_time_ms=int(fill.timestamp_ms or 0), expected_size=0.0, sizing_inputs=_sizing_inputs,
                         notes="lifecycle=EXIT;UNRESOLVED_LEADER_REDUCTION",
                     )
                 if leader_reduction:
@@ -5483,6 +5514,7 @@ class IntentBuilder:
                     sleeve_id=sleeve_id, position_id="", position_direction_before=direction_before,
                     wallet_position_before=before, coin_net_before=self.ledger.coin_net(coin),
                     reduce_only_intended=False, reduce_only_sent_planned=False, created_at_ms=utc_now_ms(),
+                    leader_fill_time_ms=int(fill.timestamp_ms or 0), expected_size=0.0, sizing_inputs=_sizing_inputs,
                     notes="UNRESOLVED_START_POSITION",
                 )
         intent_id = stable_hash(["intent", fill.leader_fill_id, wallet, coin, fill.side, fill.timestamp_ms])
@@ -5506,6 +5538,7 @@ class IntentBuilder:
             self._coin_activity[canonical_coin_key(coin)] = utc_now_ms()
         reduce_only_intended = bool(is_reduce)
         reduce_only_sent_planned = False
+        _sizing_inputs = self._sizing_inputs_json(wallet, fill, copy_notional, copy_size)
         return Intent(
             intent_id=intent_id,
             fill=fill,
@@ -5524,6 +5557,7 @@ class IntentBuilder:
             reduce_only_intended=reduce_only_intended,
             reduce_only_sent_planned=reduce_only_sent_planned,
             created_at_ms=utc_now_ms(),
+            leader_fill_time_ms=int(fill.timestamp_ms or 0), expected_size=copy_size, sizing_inputs=_sizing_inputs,
             notes=f"lifecycle={lifecycle}" + (";CLOSE_SIZE_FALLBACK_INVALID_START_POSITION" if close_size_fallback else "")
                   + (";CLOSE_UNPROVEN_START_CAPPED_AT_FOLLOWER_POSITION" if unproven_start else "")
                   + (";rebuild_origin=true" if fill.source.upper() in {"WS_SNAPSHOT", "REBUILD", "REPLAY"} else "")
@@ -13238,6 +13272,7 @@ class LiveCopyCore:
             if key in self._queued_keys:
                 return True
         if self._already_handled(fill):  # a re-read duplicate costs nothing: no ledger work, no sleeve created
+            self._ensure_fill_decision_row(fill, "ALREADY_HANDLED", "dispatch skipped a fill already accepted with no durable decision row")
             return True
         is_close = self._is_close_fill(fill)
         with self._queued_lock:
@@ -13759,7 +13794,8 @@ class LiveCopyCore:
         elif send_status == "INTENT_NOT_SEND_ALLOWED" and not str(intent.decision or "").startswith("SEND_BLOCKED"):
             # A fill blocked before send_if_allowed (wallet OFF/CLO, symbol unavailable, etc.)
             # must still leave an audit row — never vanish silently.
-            if self.audit.has_fill_row(fill.leader_fill_id):
+            if (self.audit.has_fill_row(fill.leader_fill_id)
+                    and str(intent.decision or "") != "SYMBOL_UNAVAILABLE"):
                 return
             lifecycle = classify_send_lifecycle(intent)
             decision = str(intent.decision or "UNKNOWN")
@@ -13854,6 +13890,50 @@ class LiveCopyCore:
         with self._idem_lock:
             return self._guard_key(fill) in self._idem_accepted
 
+    _NON_FINAL_ROW_STATES = ("WALLET_ADMISSION_HELD", "REPLAY_DEFERRED", "FILL_PENDING", "FLIP_OPEN_NOT_DURABLE")
+
+    def _ensure_fill_decision_row(self, fill: LeaderFill, status: str, reason: str, intent: Optional[Intent] = None) -> bool:
+        """[B] A: every enabled leader fill ends as copied, replayed, limit plus diff, or a named skip.
+
+        A fill dropped as already handled, or one whose processing returned without a durable row, used to be
+        silent (the outage classifier counts it MISSING forever). This writes one named terminal row for it,
+        carrying the leader fill time, expected size and sizing inputs. Held/deferred states are not final and
+        pre-enable history stays silent, so those never get this row.
+        """
+        fid = str(getattr(fill, "leader_fill_id", "") or "").strip()
+        status = str(status or "UNKNOWN").strip().upper() or "UNKNOWN"
+        if not fid or status == "PRE_START_HISTORY_SILENT":
+            return False
+        if status.startswith(self._NON_FINAL_ROW_STATES) or any(s in status for s in self._NON_FINAL_ROW_STATES):
+            return False
+        try:
+            if self.dedupe.pre_enable(fill.leader_wallet, fill.timestamp_ms):
+                return False
+        except Exception:
+            pass
+        try:
+            if self.audit.has_durable_fill_row(fid):
+                return False
+        except Exception as exc:
+            log_error("fill_decision_row_precheck", exc)
+        state = ("SKIP_ALREADY_HANDLED_NO_DECISION_ROW" if status in {"ALREADY_HANDLED", "DEDUPED"}
+                 else "SKIP_" + re.sub(r"[^A-Z0-9_]+", "_", status).strip("_"))
+        try:
+            self.audit.append_reconciliation(
+                "SEND_TERMINAL", state,
+                leader_wallet=fill.leader_wallet, leader_fill_id=fid, coin=fill.coin,
+                intent_id=(intent.intent_id if intent is not None else ""),
+                action="RECORD_NO_ACTION_DECISION", reject_category=state, terminal_state=state,
+                engine_can_send="False",
+                notes=(f"status={status}; reason={reason}; leader_fill_time_ms={int(fill.timestamp_ms or 0)}; "
+                       f"expected_size={intent.expected_size if intent is not None else 0.0}; "
+                       f"sizing_inputs={intent.sizing_inputs if intent is not None else ''}; [B] A"),
+            )
+            return True
+        except Exception as exc:
+            log_error("fill_decision_row_write", exc)
+            return False
+
     def _process_leader_fill(self, fill: LeaderFill, summary: Optional[CycleSummary] = None, entry_block_reason: str = "") -> Tuple[bool, str, Optional[Intent]]:
         """Every fill ends in a row. An error while processing used to be only a log line: the fill (and any fills merged
         into it) were already marked handled, so without a row they vanished (outage test 14: 57 fills with no row)."""
@@ -13869,6 +13949,7 @@ class LiveCopyCore:
                     self._idem_accepted.add(self._guard_key(fill))
             self._fill_trace("proc_end", fill, {"status_of": _res})
             self._rows_for_merged_siblings(fill, _res)
+            self._ensure_fill_decision_row(fill, _res[1], "processing ended without a durable decision row")
             return _res
         except Exception as exc:
             log_error("process_leader_fill", exc)
@@ -15358,6 +15439,7 @@ class LiveCopyCore:
                     continue
                 if self._already_handled(fill):  # run 3: thousands of re-read fills per cycle starved the loop
                     summary.leader_fills_deduped += 1
+                    self._ensure_fill_decision_row(fill, "ALREADY_HANDLED", "poll re-read a fill already accepted with no durable decision row")
                     continue
                 if self.async_dispatch:  # loop mode: sends run on the workers, never in this loop
                     with self._queued_lock:
