@@ -353,6 +353,23 @@ def test_unresolved_hold_raises_one_named_alert_row_and_it_is_not_proof():
         core.STALE_HOLD_ALERT_SEC = saved
 
 
+def test_stale_rows_never_suppress_a_later_named_terminal_in_the_same_process():
+    d = Path(tempfile.mkdtemp(prefix="stale_rowed_"))
+    saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
+    core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = d / "reconciliation.csv", d / "send_attempts.csv"
+    core._DURABLE_FILL_CACHE.clear()
+    try:
+        a = core.AuditLogWriter()
+        for fid, st in (("rw1", "STALE_WS_SNAPSHOT_DEFERRED_TO_CURSOR"), ("rw2", "STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT")):
+            a.append_reconciliation("ALERT", st, leader_wallet=W, leader_fill_id=fid, terminal_state=st, severity="CRITICAL", engine_can_send=False, notes="x")
+            assert not a.has_fill_row(fid), "a stale non-terminal row entered has_fill_row and would suppress the real terminal on replay: " + st
+        a.append_reconciliation("SEND_TERMINAL", "ILLIQUID_SKIP", leader_wallet=W, leader_fill_id="rw3", terminal_state="ILLIQUID_SKIP", engine_can_send=False, notes="x")
+        assert a.has_fill_row("rw3"), "a real terminal must still count"
+    finally:
+        core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV = saved
+        core._DURABLE_FILL_CACHE.clear()
+
+
 def test_alert_row_state_is_never_durable_proof_in_the_real_audit_writer():
     d = Path(tempfile.mkdtemp(prefix="stale_alert_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
