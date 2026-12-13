@@ -474,6 +474,53 @@ def test_an_alert_claimed_but_not_yet_written_is_never_saved_as_alerted():
         core.STALE_HOLD_ALERT_SEC = saved
 
 
+def _replace_hold(e, key, ts_first):
+    """Release the floor under `key` and register a NEW generation of the same hold (same key, new first_seen)."""
+    with e._queued_lock:
+        fl = e.__dict__["_stale_floor"].pop(key)
+        e.__dict__["_stale_meta"].pop(key, None)
+        e.__dict__["_stale_alert_claimed"].pop(key, None) if isinstance(e.__dict__.get("_stale_alert_claimed"), dict) else e.__dict__.get("_stale_alert_claimed", set()).discard(key)
+        e.__dict__["_stale_floor"][key] = fl
+        e.__dict__["_stale_meta"][key] = [ts_first, False]
+
+
+def test_an_old_alert_completion_never_acknowledges_a_replacement_generation():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _fill("g1"))
+        key = next(iter(e.__dict__["_stale_floor"]))
+        def append(*a, _e=e, **k):  # the hold is replaced by a new generation while this append is outstanding
+            _replace_hold(_e, key, core.utc_now_ms() + 12345)
+        e.audit.append_reconciliation = append
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert e.__dict__["_stale_meta"][key][1] is False, "the old completion acknowledged the replacement generation (its alert would be suppressed after a restart)"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_a_completed_alert_claim_never_blocks_a_later_generation_of_the_same_hold():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _fill("g2"))
+        key = next(iter(e.__dict__["_stale_floor"]))
+        rows = []
+        e.audit.append_reconciliation = lambda *a, **k: rows.append(a)
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 1
+        with e._queued_lock:  # released, then the same native head holds again as a new generation
+            fl = e.__dict__["_stale_floor"].pop(key); e.__dict__["_stale_meta"].pop(key, None)
+            e.__dict__.get('_stale_alert_claimed', {}).pop(key, None)  # what the release path does
+            e.__dict__["_stale_floor"][key] = fl; e.__dict__["_stale_meta"][key] = [core.utc_now_ms() - 10, False]
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 2, "a completed claim of the old generation blocked the new generation's alert"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
 def test_stale_rows_never_suppress_a_later_named_terminal_in_the_same_process():
     d = Path(tempfile.mkdtemp(prefix="stale_rowed_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)

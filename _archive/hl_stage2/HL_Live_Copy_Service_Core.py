@@ -13937,6 +13937,7 @@ class LiveCopyCore:
                     if stale.get(k) == v:  # revalidate: a re-registered entry for the same key is not released by an old verdict
                         stale.pop(k, None)
                         self.__dict__.get("_stale_meta", {}).pop(k, None)
+                        self.__dict__.get("_stale_alert_claimed", {}).pop(k, None)  # a later generation of the same head can alert
             if done:
                 self._persist_stale_floors()
             if stale:
@@ -14001,9 +14002,10 @@ class LiveCopyCore:
             _due = [(k, v) for k, v in (self.__dict__.get("_stale_floor") or {}).items()
                     if not (self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[1]
                     and _now - int((self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[0]) >= int(STALE_HOLD_ALERT_SEC * 1000)]
-            _claimed = self.__dict__.setdefault("_stale_alert_claimed", set())
-            _due = [(k, v) for k, v in _due if k not in _claimed]
-            _claimed.update(k for k, _v in _due)  # in-memory claim: a concurrent evaluation cannot alert the same hold twice; NOT saved until the row is written
+            _claimed = self.__dict__.setdefault("_stale_alert_claimed", {})
+            _gen = {k: int(self.__dict__["_stale_meta"][k][0]) for k, _v in _due}  # the hold generation = its first_seen
+            _due = [(k, v) for k, v in _due if _claimed.get(k) != _gen[k]]
+            _claimed.update({k: _gen[k] for k, _v in _due})  # in-memory claim per generation: a concurrent evaluation cannot alert the same hold twice; NOT saved until the row is written
         _any = False
         for k, v in _due:
             try:
@@ -14012,11 +14014,14 @@ class LiveCopyCore:
                     action="STALE_HOLD_NO_OUTCOME", terminal_state="STALE_WS_SNAPSHOT_HOLD_UNRESOLVED_ALERT", severity="CRITICAL",
                     engine_can_send=False, notes=f"severity=CRITICAL; stale hold has no outcome after {STALE_HOLD_ALERT_SEC:.0f}s; members={len(v[2])}; the provider may no longer return them")
                 with self._queued_lock:
-                    (self.__dict__.get("_stale_meta", {}).get(k) or [0, False])[1] = True  # saved as alerted only AFTER the row exists (at-least-once across a crash)
+                    _m = self.__dict__.get("_stale_meta", {}).get(k)
+                    if _m and int(_m[0]) == _gen[k]:  # only the generation this append belonged to is acknowledged
+                        _m[1] = True  # saved as alerted only AFTER the row exists (at-least-once across a crash)
                 _any = True
             except Exception as _e:
                 with self._queued_lock:
-                    self.__dict__.get("_stale_alert_claimed", set()).discard(k)  # not written: retry on the next evaluation
+                    if self.__dict__.get("_stale_alert_claimed", {}).get(k) == _gen[k]:
+                        self.__dict__["_stale_alert_claimed"].pop(k, None)  # not written: retry on the next evaluation
                 log_error("stale_hold_alert", _e)
         if _any:
             self._persist_stale_floors()
