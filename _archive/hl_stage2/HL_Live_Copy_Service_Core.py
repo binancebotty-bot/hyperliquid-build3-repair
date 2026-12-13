@@ -14003,7 +14003,7 @@ class LiveCopyCore:
                     if not (self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[1]
                     and _now - int((self.__dict__.get("_stale_meta", {}).get(k) or [_now, True])[0]) >= int(STALE_HOLD_ALERT_SEC * 1000)]
             _claimed = self.__dict__.setdefault("_stale_alert_claimed", {})
-            _gen = {k: int(self.__dict__["_stale_meta"][k][0]) for k, _v in _due}  # the hold generation = its first_seen
+            _gen = {k: (int(self.__dict__["_stale_meta"][k][0]), v[2], v[3]) for k, v in _due}  # the hold generation = first_seen + exact membership + head
             _due = [(k, v) for k, v in _due if _claimed.get(k) != _gen[k]]
             _claimed.update({k: _gen[k] for k, _v in _due})  # in-memory claim per generation: a concurrent evaluation cannot alert the same hold twice; NOT saved until the row is written
         _any = False
@@ -14015,7 +14015,8 @@ class LiveCopyCore:
                     engine_can_send=False, notes=f"severity=CRITICAL; stale hold has no outcome after {STALE_HOLD_ALERT_SEC:.0f}s; members={len(v[2])}; the provider may no longer return them")
                 with self._queued_lock:
                     _m = self.__dict__.get("_stale_meta", {}).get(k)
-                    if _m and int(_m[0]) == _gen[k]:  # only the generation this append belonged to is acknowledged
+                    _f = self.__dict__.get("_stale_floor", {}).get(k)
+                    if _m and _f and (int(_m[0]), _f[2], _f[3]) == _gen[k]:  # only the generation this append described is acknowledged
                         _m[1] = True  # saved as alerted only AFTER the row exists (at-least-once across a crash)
                 _any = True
             except Exception as _e:
@@ -14040,8 +14041,11 @@ class LiveCopyCore:
         self._load_stale_floors()
         with self._queued_lock:
             _k = self._guard_key(fill)
-            self.__dict__.setdefault("_stale_floor", {})[_k] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
-            self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [utc_now_ms(), False])
+            _old = self.__dict__.setdefault("_stale_floor", {}).get(_k)
+            self.__dict__["_stale_floor"][_k] = (w, ts, tuple(sorted(ids)), str(fill.leader_fill_id))
+            _m = self.__dict__.setdefault("_stale_meta", {}).setdefault(_k, [utc_now_ms(), False])
+            if _old is not None and _old[2:] != (tuple(sorted(ids)), str(fill.leader_fill_id)):
+                _m[1] = False  # membership changed: this is a NEW hold to alert on (its age is kept); an old alert never described it
         self._persist_stale_floors()
         try:
             rewind_leader_poll_cursor(CORE_RUNTIME_STATE_FILE, w, ts)  # durable: a restart reads from the stale batch, not past it

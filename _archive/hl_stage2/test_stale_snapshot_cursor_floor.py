@@ -521,6 +521,48 @@ def test_a_completed_alert_claim_never_blocks_a_later_generation_of_the_same_hol
         core.STALE_HOLD_ALERT_SEC = saved
 
 
+def _head_with(fid, merged):
+    return SimpleNamespace(leader_wallet=W, leader_fill_id=fid, timestamp_ms=T_FILL, raw={"merged_fill_ids": list(merged)})
+
+
+def test_a_membership_change_by_real_registration_is_a_new_alert_not_acknowledged_by_the_old_one():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _head_with("hm1", []))  # head-only hold H
+        key = next(iter(e.__dict__["_stale_floor"]))
+        rows = []
+        def append(*a, _e=e, **k):
+            rows.append(a)
+            if len(rows) == 1:
+                _hold(_e, _head_with("hm1", ["hm1b"]))  # the REAL registration path: same head, H+B replaces H while the H-only alert is outstanding
+        e.audit.append_reconciliation = append
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert e.__dict__["_stale_meta"][key][1] is False, "the H-only alert acknowledged the H+B hold it never described"
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 2, "the changed hold H+B never got its own alert"
+        assert e.__dict__["_stale_meta"][key][1] is True
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
+def test_an_already_alerted_head_that_gains_members_alerts_again():
+    saved = core.STALE_HOLD_ALERT_SEC
+    core.STALE_HOLD_ALERT_SEC = 0.0
+    try:
+        e = _engine()
+        _hold(e, _head_with("hm2", []))
+        rows = []
+        e.audit.append_reconciliation = lambda *a, **k: rows.append(a)
+        core.LiveCopyCore._alert_stale_holds(e)
+        _hold(e, _head_with("hm2", ["hm2b"]))
+        core.LiveCopyCore._alert_stale_holds(e)
+        assert len(rows) == 2, "a hold that gained members after its alert was never alerted as the new hold"
+    finally:
+        core.STALE_HOLD_ALERT_SEC = saved
+
+
 def test_stale_rows_never_suppress_a_later_named_terminal_in_the_same_process():
     d = Path(tempfile.mkdtemp(prefix="stale_rowed_"))
     saved = (core.RECONCILIATION_CSV, core.SEND_ATTEMPTS_CSV)
