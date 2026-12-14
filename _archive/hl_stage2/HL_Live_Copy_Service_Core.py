@@ -3640,6 +3640,10 @@ class ConfigManager:
         except RuntimeError as exc:
             self.settings_fault = str(exc)
             self.config = {"wallets": {}, "global_controls": {}}
+        try:
+            self.backfill_missing_enabled_at_ms()
+        except Exception as exc:  # startup must never fail on the enable-time backfill
+            log_error("startup_enabled_at_backfill", exc)
         self._switch_on = True
 
     def retry_settings(self) -> bool:
@@ -3718,6 +3722,26 @@ class ConfigManager:
         cfg.setdefault("wallets", {})
         cfg.setdefault("global_controls", {})
         return cfg
+
+    def backfill_missing_enabled_at_ms(self) -> None:
+        """Startup: give every wallet record that lacks enabled_at_ms a durable enable time from the
+        timestamp it already carries (legacy enabled_at etc.), falling back to the engine run start,
+        and persist. A record that already has enabled_at_ms is never moved."""
+        wallets = self.config.get("wallets")
+        if not isinstance(wallets, dict):
+            return
+        state = load_json(CORE_RUNTIME_STATE_FILE, {})
+        run_start_ms = int(fnum(state.get("live_start_ms"), 0)) if isinstance(state, dict) else 0
+        changed = False
+        for wallet, cfg in wallets.items():
+            if not isinstance(cfg, dict) or int(fnum(cfg.get("enabled_at_ms"), 0)) > 0:
+                continue
+            ms = _enable_timestamp_ms(cfg) or run_start_ms
+            if ms > 0:
+                cfg["enabled_at_ms"] = int(ms)
+                changed = True
+        if changed:
+            atomic_write_json(self.config_path, self.config)
 
     @property
     def auto_send_enabled(self) -> bool:
@@ -4135,6 +4159,31 @@ DEDUPE_TAIL_LIMIT = 5000
 # would otherwise treat every id the tail dropped as unseen and re-copy it on a CLOSE_ONLY lane)
 DEDUPE_STATE_SCHEMA = 2
 DEDUPE_JSONL_COMPACT_LINES = 500_000
+
+
+def _enable_timestamp_ms(cfg: Any) -> int:
+    """The enable timestamp a wallet record already carries, in ms; 0 when it carries none.
+
+    Older records may name it enabled_at / enable_time (ms, seconds or ISO text), so a record that
+    lacks enabled_at_ms is not stamped "now" while it still knows when the wallet was enabled."""
+    if not isinstance(cfg, dict):
+        return 0
+    for key in ("enabled_at_ms", "enable_at_ms", "enabled_time_ms", "enable_time_ms"):
+        value = fnum(cfg.get(key), 0.0)
+        if value > 0:
+            return int(value)
+    for key in ("enabled_at", "enable_time", "enabled_since", "enabled_on"):
+        raw = cfg.get(key)
+        if raw is None or raw == "":
+            continue
+        value = fnum(raw, 0.0)
+        if value > 0:
+            return int(value if value >= 100_000_000_000 else value * 1000)
+        try:
+            return int(datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() * 1000)
+        except (TypeError, ValueError):
+            continue
+    return 0
 
 
 def apply_enable_flip(old_cfg: dict, new_cfg: dict, now_ms: int) -> dict:
